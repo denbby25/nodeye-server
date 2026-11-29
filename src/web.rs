@@ -135,6 +135,13 @@ enum Command {
         range: Range,
         probe: Option<Uuid>,
     },
+    HostProcesses {
+        agent: Uuid,
+        sort: crate::gateway::processes::Sort,
+        page: u32,
+        #[serde(default)]
+        refresh: bool,
+    },
     DockerInventory {
         agent: Uuid,
         kind: docker::Inventory,
@@ -231,6 +238,7 @@ impl Command {
         match self {
             Self::Subscribe { .. } => "subscribe",
             Self::ChartHistory { .. } => "chart_history",
+            Self::HostProcesses { .. } => "host_processes",
             Self::DockerInventory { .. } => "docker_inventory",
             Self::PruneDocker { .. } => "prune_docker",
             Self::PrepareServer => "prepare_server",
@@ -304,6 +312,7 @@ pub(crate) async fn serve<Auth>(
         logs: Vec::new(),
         events: sender,
     };
+    let mut processes = tokio::task::JoinSet::new();
     let mut history = tokio::task::JoinSet::new();
     let mut prunes = tokio::task::JoinSet::new();
     let mut ticks = tokio::time::interval(Duration::from_secs(1));
@@ -337,6 +346,9 @@ pub(crate) async fn serve<Auth>(
                         Err(error) => json!({"type":"snapshot.error","subscription":id,"code":error.1,"message":error.2}),
                     })
                 } else { None }
+            }
+            Some(Ok((id, result))) = processes.join_next(), if !processes.is_empty() => {
+                Some(reply(id, result))
             }
             Some(Ok((id, result))) = history.join_next(), if !history.is_empty() => {
                 Some(reply(id, result))
@@ -375,6 +387,17 @@ pub(crate) async fn serve<Auth>(
                                             let app = app.clone();
                                             history.spawn(async move {
                                                 let result = charts::history(&app, agent, range, probe).await;
+                                                command.log(result.as_ref().err());
+                                                (id, result)
+                                            });
+                                            continue;
+                                        }
+                                        command_reply(command, Err(Problem::LIMITED))
+                                    } else if let Command::HostProcesses { agent, sort, page, refresh } = request.command {
+                                        if processes.is_empty() {
+                                            let app = app.clone();
+                                            processes.spawn(async move {
+                                                let result = crate::gateway::processes::list(&app, agent, sort, page, refresh).await;
                                                 command.log(result.as_ref().err());
                                                 (id, result)
                                             });
@@ -508,6 +531,12 @@ async fn execute(
             range,
             probe,
         } => charts::history(app, agent, range, probe).await,
+        Command::HostProcesses {
+            agent,
+            sort,
+            page,
+            refresh,
+        } => crate::gateway::processes::list(app, agent, sort, page, refresh).await,
         Command::DockerInventory { agent, kind } => docker::inventory(app, agent, kind).await,
         Command::PruneDocker { agent, options } => {
             prune::run(app, actor, agent, request.id, options).await

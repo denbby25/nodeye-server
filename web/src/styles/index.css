@@ -16,6 +16,10 @@
   body {
     @apply min-h-svh w-full bg-background text-foreground has-[div[data-variant='inset']]:bg-sidebar;
   }
+  pre,
+  pre code {
+    font-family: var(--font-code);
+  }
 
   /* Override Radix scroll locking for sticky headers */
   body[data-scroll-locked] {

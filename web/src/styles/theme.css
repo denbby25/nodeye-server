@@ -62,8 +62,9 @@
 
 @theme {
   --font-sans: 'Inter', sans-serif;
-  /* Tailwind Preflight uses this token for code and keyboard shortcuts. */
+  /* Keep Tailwind's inline code and keyboard shortcuts in the UI font. */
   --font-mono: var(--font-sans);
+  --font-code: Menlo, ui-monospace, monospace;
 }
 
 @theme inline {

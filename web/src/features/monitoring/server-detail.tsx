@@ -14,6 +14,7 @@ import {
   ArrowUp,
   Bot,
   Box,
+  BrushCleaning,
   Clock3,
   Cpu,
   Globe,
@@ -39,6 +40,7 @@ import {
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { IconButton } from '@/components/action-button'
 import { ServerInstallation } from './agent-installation'
 import { AgentVersion } from './agent-version'
 import type { LiveClient } from './api'
@@ -57,24 +59,29 @@ import {
 } from './model'
 import { ServerContainers } from './server-containers'
 import { chartRange, chartRanges, useChartHistory } from './server-history'
+import { ServerProcesses } from './server-processes'
 import { ServerStorage } from './server-storage'
 import { AutoUpdatesForm } from './update-settings'
 import type { ContainerActions } from './use-container-actions'
 
 const chartGrid = 'grid min-w-0 gap-4 @min-[45rem]/content:grid-cols-2'
 const ServerCharts = lazy(() => import('./server-charts'))
-const inventoryTabs = [
-  ['volumes', 'Volumes'],
+const dockerResources = [
+  ['containers', 'Containers'],
   ['images', 'Images'],
+  ['volumes', 'Volumes'],
   ['networks', 'Networks'],
 ] as const
 const serverTabs = [
   ['dashboard', 'Dashboard'],
-  ['containers', 'Containers'],
-  ...inventoryTabs,
+  ['processes', 'Processes'],
   ['storage', 'Storage'],
+  ['docker', 'Docker'],
   ['settings', 'Settings'],
 ] as const
+const tabListClass = 'h-auto max-w-full flex-wrap justify-start'
+const tabClass =
+  'h-auto min-h-9 min-w-0 flex-[0_1_auto] px-1.5 text-xs wrap-anywhere whitespace-normal @min-[26rem]/content:px-2 @min-[26rem]/content:text-sm'
 const panelClass =
   'min-w-0 rounded-sm focus-visible:ring-2 focus-visible:ring-ring'
 
@@ -86,6 +93,7 @@ export function ServerDetailPage({
   live,
   containerActions,
   actions,
+  onPrune,
 }: {
   item?: Server
   snapshot?: Snapshot
@@ -94,6 +102,7 @@ export function ServerDetailPage({
   live?: LiveClient
   containerActions: ContainerActions
   actions?: ReactNode
+  onPrune: (trigger: HTMLButtonElement) => void
 }) {
   const heading = useRef<HTMLHeadingElement>(null)
   useEffect(() => {
@@ -106,8 +115,13 @@ export function ServerDetailPage({
     navigate(page)
   }
 
-  const tab =
-    selection.tab === 'installation'
+  const selectedResource = dockerResources.find(
+    ([value]) => value === selection.tab
+  )?.[0]
+  const resource = selectedResource ?? 'containers'
+  const tab = selectedResource
+    ? 'docker'
+    : selection.tab === 'installation'
       ? 'settings'
       : (serverTabs.find(([value]) => value === selection.tab)?.[0] ??
         'dashboard')
@@ -212,69 +226,71 @@ export function ServerDetailPage({
           />
         ))}
       {item && (
-        <>
-          <Card
-            className='overview-tile monitoring-tone gap-4 py-4'
-            data-tone='info'
-          >
-            <CardHeader className='px-4'>
-              <CardTitle className='flex flex-wrap items-center gap-2'>
-                <ServerIcon
-                  className='size-4 text-(--monitoring-info-text)'
-                  aria-hidden='true'
-                />
-                <h2>Host information</h2>
-              </CardTitle>
-            </CardHeader>
-            <CardContent className='grid min-w-0 gap-4 px-4'>
-              <dl className='grid min-w-0 gap-x-4 gap-y-4 @min-[20rem]/content:grid-cols-2 @min-[55rem]/content:grid-cols-4'>
-                {hostFacts.map(({ label, value, icon: Icon }) => (
-                  <div key={label} className='flex min-w-0 items-start gap-2.5'>
-                    <span
-                      className='overview-icon monitoring-tone'
-                      data-tone='info'
-                    >
-                      <Icon className='size-4' aria-hidden='true' />
-                    </span>
-                    <div className='grid min-w-0 gap-0.5'>
-                      <dt className='text-xs text-muted-foreground'>{label}</dt>
-                      <dd className='text-sm font-medium wrap-anywhere'>
-                        {value ?? '—'}
-                      </dd>
-                    </div>
-                  </div>
-                ))}
-              </dl>
-            </CardContent>
-          </Card>
-
-          <Tabs
-            value={tab}
-            onValueChange={(value) =>
-              navigate('servers', {
-                ...selection,
-                tab: value === 'dashboard' ? undefined : value,
-              })
-            }
-            activationMode='manual'
-            className='min-w-0 gap-4'
-          >
-            <TabsList
-              aria-label='Server details'
-              className='h-auto max-w-full flex-wrap justify-start'
-            >
-              {serverTabs.map(([value, label]) => (
-                <TabsTrigger
-                  key={value}
-                  value={value}
-                  className='h-auto min-h-9 min-w-0 flex-[0_1_auto] px-1.5 text-xs wrap-anywhere whitespace-normal @min-[26rem]/content:px-2 @min-[26rem]/content:text-sm'
+        <Tabs
+          value={tab}
+          onValueChange={(value) =>
+            navigate('servers', {
+              ...selection,
+              tab:
+                value === 'docker'
+                  ? 'containers'
+                  : value === 'dashboard'
+                    ? undefined
+                    : value,
+            })
+          }
+          activationMode='manual'
+          className='min-w-0 gap-4'
+        >
+          <TabsList aria-label='Server details' className={tabListClass}>
+            {serverTabs.map(([value, label]) => (
+              <TabsTrigger key={value} value={value} className={tabClass}>
+                {label}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+          <TabsContent value='dashboard' className={panelClass}>
+            {tab === 'dashboard' && (
+              <div className='grid min-w-0 gap-6'>
+                <Card
+                  className='overview-tile monitoring-tone gap-4 py-4'
+                  data-tone='info'
                 >
-                  {label}
-                </TabsTrigger>
-              ))}
-            </TabsList>
-            <TabsContent value='dashboard' className={panelClass}>
-              {tab === 'dashboard' && (
+                  <CardHeader className='px-4'>
+                    <CardTitle className='flex flex-wrap items-center gap-2'>
+                      <ServerIcon
+                        className='size-4 text-(--monitoring-info-text)'
+                        aria-hidden='true'
+                      />
+                      <h2>Host information</h2>
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className='grid min-w-0 gap-4 px-4'>
+                    <dl className='grid min-w-0 gap-x-4 gap-y-4 @min-[20rem]/content:grid-cols-2 @min-[55rem]/content:grid-cols-4'>
+                      {hostFacts.map(({ label, value, icon: Icon }) => (
+                        <div
+                          key={label}
+                          className='flex min-w-0 items-start gap-2.5'
+                        >
+                          <span
+                            className='overview-icon monitoring-tone'
+                            data-tone='info'
+                          >
+                            <Icon className='size-4' aria-hidden='true' />
+                          </span>
+                          <div className='grid min-w-0 gap-0.5'>
+                            <dt className='text-xs text-muted-foreground'>
+                              {label}
+                            </dt>
+                            <dd className='text-sm font-medium wrap-anywhere'>
+                              {value ?? '—'}
+                            </dd>
+                          </div>
+                        </div>
+                      ))}
+                    </dl>
+                  </CardContent>
+                </Card>
                 <ServerDashboard
                   item={item}
                   snapshot={snapshot}
@@ -282,30 +298,77 @@ export function ServerDetailPage({
                   selection={selection}
                   navigate={navigate}
                 />
-              )}
-            </TabsContent>
-            <TabsContent value='containers' className={panelClass}>
-              <ServerContainers
-                snapshot={snapshot}
-                count={item.containers}
-                serverOnline={item.online}
-                controls={containerActions}
-                openLogs={(container) =>
-                  navigate('servers', {
-                    agent: container.agent,
-                    container: container.id,
-                  })
-                }
+              </div>
+            )}
+          </TabsContent>
+          <TabsContent value='processes' className={panelClass}>
+            {tab === 'processes' && (
+              <ServerProcesses
+                agent={item.id}
+                online={item.online}
+                live={live}
               />
-            </TabsContent>
-            <TabsContent value='storage' className={panelClass}>
-              <ServerStorage filesystems={metrics?.filesystems} />
-            </TabsContent>
-            {inventoryTabs.map(([kind]) => (
-              <TabsContent key={kind} value={kind} className={panelClass}>
-                {tab === kind && (
+            )}
+          </TabsContent>
+          <TabsContent value='storage' className={panelClass}>
+            <ServerStorage filesystems={metrics?.filesystems} />
+          </TabsContent>
+          <TabsContent value='docker' className={panelClass}>
+            {tab === 'docker' && (
+              <div className='grid min-w-0 gap-3'>
+                <div className='flex min-w-0 flex-wrap items-center justify-between gap-2'>
+                  <div className='flex min-w-0 items-center gap-2'>
+                    <Select
+                      value={resource}
+                      onValueChange={(value) =>
+                        navigate('servers', { ...selection, tab: value })
+                      }
+                    >
+                      <SelectTrigger
+                        aria-label='Docker resource'
+                        className='w-44 min-w-0'
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {dockerResources.map(([value, label]) => (
+                          <SelectItem key={value} value={value}>
+                            {label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <IconButton
+                      icon={BrushCleaning}
+                      label='Prune Docker'
+                      aria-haspopup='dialog'
+                      variant='outline'
+                      className='shrink-0'
+                      onClick={(event) => onPrune(event.currentTarget)}
+                    />
+                  </div>
+                  {resource === 'containers' && (
+                    <span className='text-sm text-muted-foreground'>
+                      {item.containers.toLocaleString()} reported
+                    </span>
+                  )}
+                </div>
+                {resource === 'containers' ? (
+                  <ServerContainers
+                    snapshot={snapshot}
+                    serverOnline={item.online}
+                    controls={containerActions}
+                    openLogs={(container) =>
+                      navigate('servers', {
+                        agent: container.agent,
+                        container: container.id,
+                      })
+                    }
+                  />
+                ) : (
                   <DockerInventory
-                    kind={kind}
+                    key={resource}
+                    kind={resource}
                     agent={item.id}
                     live={live}
                     revision={snapshot?.docker_inventory_revision}
@@ -316,48 +379,48 @@ export function ServerDetailPage({
                     }
                   />
                 )}
-              </TabsContent>
-            ))}
-            <TabsContent value='settings' className={panelClass}>
-              <div className='grid min-w-0 gap-4'>
-                <Card>
-                  <CardHeader>
-                    <CardTitle>
-                      <h2>Container updates</h2>
-                    </CardTitle>
-                  </CardHeader>
-                  <CardContent className='min-w-0'>
-                    {snapshot?.auto_updates ? (
-                      <AutoUpdatesForm
-                        key={item.id + JSON.stringify(snapshot.auto_updates)}
-                        agent={item.id}
-                        settings={snapshot.auto_updates}
-                        containers={snapshot.containers ?? []}
-                        timeZone={snapshot.time_zone}
-                        live={live}
-                      />
-                    ) : (
-                      <Skeleton
-                        className='h-24'
-                        aria-label='Loading container update settings'
-                      />
-                    )}
-                  </CardContent>
-                </Card>
-                <Card>
-                  <CardContent className='min-w-0'>
-                    <ServerInstallation
-                      key={item.id}
+              </div>
+            )}
+          </TabsContent>
+          <TabsContent value='settings' className={panelClass}>
+            <div className='grid min-w-0 gap-4'>
+              <Card>
+                <CardHeader>
+                  <CardTitle>
+                    <h2>Container updates</h2>
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className='min-w-0'>
+                  {snapshot?.auto_updates ? (
+                    <AutoUpdatesForm
+                      key={item.id + JSON.stringify(snapshot.auto_updates)}
                       agent={item.id}
-                      origin={snapshot?.origin}
+                      settings={snapshot.auto_updates}
+                      containers={snapshot.containers ?? []}
+                      timeZone={snapshot.time_zone}
                       live={live}
                     />
-                  </CardContent>
-                </Card>
-              </div>
-            </TabsContent>
-          </Tabs>
-        </>
+                  ) : (
+                    <Skeleton
+                      className='h-24'
+                      aria-label='Loading container update settings'
+                    />
+                  )}
+                </CardContent>
+              </Card>
+              <Card>
+                <CardContent className='min-w-0'>
+                  <ServerInstallation
+                    key={item.id}
+                    agent={item.id}
+                    origin={snapshot?.origin}
+                    live={live}
+                  />
+                </CardContent>
+              </Card>
+            </div>
+          </TabsContent>
+        </Tabs>
       )}
     </div>
   )

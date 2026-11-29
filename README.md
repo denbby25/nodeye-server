@@ -72,6 +72,12 @@ Add a server in the console and run [Nodeye Agent](https://github.com/denbby25/n
 
 See [agent operation](docs/operation.md#agents) for enrollment and monitoring behavior.
 
+## Server details and alerts
+
+The server detail page uses a selector for Containers, Images, Volumes, and Networks under **Docker**. The **Processes** tab shows ten Linux host processes per page and defaults to sorting by name, with CPU and resident RAM also available. The console updates the current page once per second while the tab is visible and displays each process’s command line. Data comes from a compatible, connected agent.
+
+CPU, memory, storage, and swap alerts require 60 seconds at or above the configured threshold and 60 seconds below it to recover. Offline alerts require 60 seconds without telemetry and 60 seconds of resumed telemetry to recover. Uptime monitors use their own retry settings.
+
 ## Run locally in Docker
 
 To use a local image, build it from this checkout and replace the GHCR image name in either example with `nodeye-server:local`.

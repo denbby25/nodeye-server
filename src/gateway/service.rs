@@ -139,6 +139,14 @@ pub(crate) async fn accept_session(
                 uptime_push_url: hello
                     .uptime_push_url
                     .filter(|url| crate::uptime_settings::valid_push_url(url)),
+                host_processes: hello
+                    .capabilities
+                    .contains(&(wire::Capability::HostProcesses as i32)),
+                process_name_sort: hello
+                    .capabilities
+                    .contains(&(wire::Capability::HostProcessNameSort as i32)),
+                process_reads: Default::default(),
+                process_request: None,
                 active_prune: None,
                 samples: VecDeque::with_capacity(60),
                 inventory: None,
@@ -366,6 +374,9 @@ async fn drive(
                     through = last;
                 }
                 acknowledge(sender, boot, through)?;
+            }
+            Some(AgentPayload::HostProcessPage(page)) => {
+                app.gateway.finish_host_processes(agent, page);
             }
             Some(AgentPayload::Inventory(value)) => {
                 app.gateway.record_inventory(agent, value);

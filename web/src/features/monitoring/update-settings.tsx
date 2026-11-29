@@ -289,6 +289,7 @@ export function AutoUpdatesForm({
   timeZone?: string
   live?: LiveClient
 }) {
+  const [savedSettings, setSavedSettings] = useState(settings)
   const [enabled, setEnabled] = useState(settings.enabled)
   const [scheduled, setScheduled] = useState(settings.scheduled_at)
   const [all, setAll] = useState(settings.containers === null)
@@ -304,15 +305,26 @@ export function AutoUpdatesForm({
   )
   const [hour, minute] = scheduled.split(':')
   const invalid = enabled && !all && selected.length === 0
+  const savedContainers = savedSettings.containers
+  const scopeChanged = all
+    ? savedContainers !== null
+    : savedContainers === null ||
+      selected.length !== savedContainers.length ||
+      !savedContainers.every((name) => selected.includes(name))
+  const hasChanges =
+    enabled !== savedSettings.enabled ||
+    scheduled !== savedSettings.scheduled_at ||
+    scopeChanged
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (!live || busy || !hasChanges) return
     setValidate(true)
-    if (!live || busy || invalid) return
+    if (invalid) return
     setBusy(true)
     try {
-      await notify.promise(
-        live.request({
+      const saved = await notify.promise(
+        live.request<AutoUpdates>({
           op: 'save_auto_updates',
           agent,
           settings: {
@@ -326,6 +338,7 @@ export function AutoUpdatesForm({
           success: 'Server settings saved.',
         }
       )
+      setSavedSettings(saved)
     } catch {
       // The notification reports the failure.
     } finally {
@@ -335,14 +348,7 @@ export function AutoUpdatesForm({
 
   return (
     <form className='grid min-w-0 gap-4' onSubmit={save}>
-      <div className='flex min-w-0 items-start justify-between gap-3'>
-        <div className='grid min-w-0 gap-1'>
-          <Label htmlFor='auto-updates'>Container auto updates</Label>
-          <p id='auto-updates-help' className='text-sm text-muted-foreground'>
-            Pull available updates and recreate containers. Mounted volumes are
-            kept. Changes in a container’s writable layer are lost.
-          </p>
-        </div>
+      <div className='flex min-w-0 items-start gap-3'>
         <Switch
           id='auto-updates'
           checked={enabled}
@@ -350,6 +356,13 @@ export function AutoUpdatesForm({
           disabled={busy}
           aria-describedby='auto-updates-help'
         />
+        <div className='grid min-w-0 gap-1'>
+          <Label htmlFor='auto-updates'>Container auto updates</Label>
+          <p id='auto-updates-help' className='text-sm text-muted-foreground'>
+            Pull available updates and recreate containers. Mounted volumes are
+            kept. Changes in a container’s writable layer are lost.
+          </p>
+        </div>
       </div>
       {enabled && (
         <>
@@ -454,10 +467,10 @@ export function AutoUpdatesForm({
         type='submit'
         icon={Save}
         loading={busy}
-        disabled={!live}
+        disabled={!live || !hasChanges}
         className='h-auto min-h-9 max-w-full justify-self-start text-start whitespace-normal'
       >
-        Save update settings
+        Save settings
       </ActionButton>
     </form>
   )

@@ -7,24 +7,22 @@ export function InventoryPagination({
   pageCount,
   setPage,
   label,
+  disabled = false,
 }: {
   page: number
   pageCount: number
   setPage: (page: number) => void
   label: string
+  disabled?: boolean
 }) {
   if (pageCount === 0) return null
 
-  const pageNumbers = Array.from(
-    { length: pageCount },
-    (_, index) => index + 1
-  ).filter(
-    (number) =>
-      pageCount <= 7 ||
-      number === 1 ||
-      number === pageCount ||
-      Math.abs(number - page) <= 1
-  )
+  const pageNumbers =
+    pageCount <= 7
+      ? Array.from({ length: pageCount }, (_, index) => index + 1)
+      : [...new Set([1, page - 1, page, page + 1, pageCount])].filter(
+          (number) => number >= 1 && number <= pageCount
+        )
 
   return (
     <nav
@@ -42,7 +40,7 @@ export function InventoryPagination({
             size='icon'
             className='size-8'
             aria-label='Previous page'
-            disabled={page === 1}
+            disabled={disabled || page === 1}
             onClick={() => setPage(page - 1)}
           >
             <ChevronLeft aria-hidden='true' />
@@ -61,6 +59,7 @@ export function InventoryPagination({
                 className='min-w-8 px-2 tabular-nums'
                 aria-label={`Page ${number}`}
                 aria-current={number === page ? 'page' : undefined}
+                disabled={disabled}
                 onClick={() => setPage(number)}
               >
                 {number}
@@ -73,7 +72,7 @@ export function InventoryPagination({
             size='icon'
             className='size-8'
             aria-label='Next page'
-            disabled={page === pageCount}
+            disabled={disabled || page === pageCount}
             onClick={() => setPage(page + 1)}
           >
             <ChevronRight aria-hidden='true' />

@@ -317,6 +317,7 @@ function ServerName({
   return (
     <a
       href={monitoringPath(`/servers/${encodeURIComponent(item.id)}`)}
+      draggable={false}
       className={cn(
         'block min-w-0 rounded-sm underline-offset-4 hover:underline',
         className
@@ -326,7 +327,7 @@ function ServerName({
         if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
           return
         event.preventDefault()
-        if (!getSelection()?.toString()) select(item.id)
+        if (!event.detail || !getSelection()?.toString()) select(item.id)
       }}
     >
       {item.name}
@@ -370,6 +371,7 @@ function ServerCard({
   const online = status === 'Online'
   const trigger = useRef<HTMLButtonElement>(null)
   const opensDialog = useRef(false)
+  const pointerStart = useRef<{ x: number; y: number } | null>(null)
   const load = online ? formatLoad(item.load) : undefined
 
   function openAction(action: ServerActions['edit']) {
@@ -383,7 +385,25 @@ function ServerCard({
     <Card
       role='article'
       aria-label={item.name}
-      className='@container/server-card min-w-0 gap-0 py-0'
+      className='@container/server-card min-w-0 cursor-pointer gap-0 py-0'
+      onPointerDown={(event) => {
+        pointerStart.current = { x: event.clientX, y: event.clientY }
+      }}
+      onClick={(event) => {
+        const start = pointerStart.current
+        pointerStart.current = null
+        const target = event.target as Element
+        if (
+          event.defaultPrevented ||
+          !event.currentTarget.contains(target) ||
+          target.closest('a, [data-actions]') ||
+          getSelection()?.toString() ||
+          (start &&
+            Math.hypot(event.clientX - start.x, event.clientY - start.y) > 5)
+        )
+          return
+        select(item.id)
+      }}
     >
       <CardHeader className='flex items-start justify-between gap-2 rounded-t-xl border-b bg-muted/25 px-4 py-3 [.border-b]:pb-3'>
         <div className='flex min-w-0 items-start gap-2'>
@@ -404,7 +424,7 @@ function ServerCard({
             )}
           </div>
         </div>
-        <div className='flex shrink-0 items-center'>
+        <div className='flex shrink-0 items-center' data-actions>
           <IconButton
             icon={Bell}
             label='View server alerts'

@@ -590,6 +590,9 @@ test('server details fit long names, addresses, charts, and the time range on na
   ]
   const memory = { used: 1024, capacity: 2048 }
   const load = { one_minute: 0.78, five_minutes: 1.03, fifteen_minutes: 0.65 }
+  const processName = 'long-process-name-'.repeat(7)
+  const processCommand =
+    '/usr/bin/worker --config=' + 'long-config-path-'.repeat(10)
   const containerName = 'worker-'.repeat(14)
   const image = 'registry.example.com/' + 'image'.repeat(20)
   const volume = 'nodeye-data-'.repeat(14)
@@ -628,6 +631,29 @@ test('server details fit long names, addresses, charts, and the time range on na
     socket.onMessage((raw) => {
       const request = JSON.parse(String(raw))
       const replyId = request.id
+      if (request.op === 'host_processes') {
+        socket.send(
+          JSON.stringify({
+            type: 'reply',
+            id: replyId,
+            ok: true,
+            data: {
+              page: 1,
+              page_count: 12,
+              processes: [
+                {
+                  pid: 12345,
+                  name: processName,
+                  command_line: processCommand,
+                  cpu_percent: 97.9,
+                  memory_bytes: 50e9,
+                },
+              ],
+            },
+          })
+        )
+        return
+      }
       if (request.op === 'docker_inventory') {
         const names: Record<string, string> = {
           images: image,
@@ -640,7 +666,7 @@ test('server details fit long names, addresses, charts, and the time range on na
             type: 'reply',
             ok: true,
             data: {
-              limited: false,
+              limited: request.kind === 'volumes',
               items: [
                 {
                   id: `sha256:${id}`,
@@ -775,6 +801,31 @@ test('server details fit long names, addresses, charts, and the time range on na
   const heading = page.getByRole('heading', { name, exact: true })
   await heading.waitFor()
   const tabs = page.getByRole('tablist', { name: 'Server details' })
+  const dockerResource = page.getByRole('combobox', { name: 'Docker resource' })
+  const dockerPrune = page.getByRole('button', { name: 'Prune Docker' })
+  async function selectDockerResource(name: string) {
+    await dockerResource.click()
+    await page.getByRole('option', { name, exact: true }).click()
+  }
+  async function dockerTableFollowsSelector(table: Locator) {
+    const selector = (await dockerResource.boundingBox())!
+    const prune = (await dockerPrune.boundingBox())!
+    const inventory = (await table.boundingBox())!
+    const rootFontSize = await table.evaluate((element) =>
+      parseFloat(
+        getComputedStyle(element.ownerDocument.documentElement).fontSize
+      )
+    )
+    expect(inventory.y - (selector.y + selector.height)).toBeLessThanOrEqual(
+      rootFontSize * 0.75 + 2
+    )
+    const gap = prune.x - (selector.x + selector.width)
+    expect(gap).toBeGreaterThan(0)
+    expect(gap).toBeLessThanOrEqual(rootFontSize / 2 + 1)
+    expect(prune.y + prune.height / 2).toBeCloseTo(
+      selector.y + selector.height / 2
+    )
+  }
   async function tabsFit() {
     await expect
       .poll(() =>
@@ -899,7 +950,7 @@ test('server details fit long names, addresses, charts, and the time range on na
     await page.mouse.move(0, 0)
   }
 
-  await tabs.getByRole('tab', { name: 'Containers' }).click()
+  await tabs.getByRole('tab', { name: 'Docker' }).click()
   const desktopContainers = page.getByRole('region', {
     name: 'Docker container inventory',
   })
@@ -916,9 +967,11 @@ test('server details fit long names, addresses, charts, and the time range on na
   })
   await expect(desktopStorage).toBeVisible()
   await documentFits(page)
-  await tabs.getByRole('tab', { name: 'Volumes' }).click()
+  await tabs.getByRole('tab', { name: 'Docker' }).click()
+  await selectDockerResource('Volumes')
   const volumeTable = page.getByRole('table', { name: 'Docker volumes' })
   await expect(volumeTable.getByText(volume, { exact: true })).toBeVisible()
+  await dockerTableFollowsSelector(volumeTable)
   const nameAndPathWidth = await volumeTable
     .getByRole('columnheader', { name: /^(Name|Path)$/ })
     .evaluateAll((columns) =>
@@ -932,7 +985,7 @@ test('server details fit long names, addresses, charts, and the time range on na
   )
   await documentFits(page)
 
-  await tabs.getByRole('tab', { name: 'Images' }).click()
+  await selectDockerResource('Images')
   const imageTable = page.getByRole('table', { name: 'Docker images' })
   await expect(
     imageTable.getByRole('columnheader', { name: 'Image ID' })
@@ -973,7 +1026,7 @@ test('server details fit long names, addresses, charts, and the time range on na
       (element) => element.scrollWidth <= element.clientWidth + 1
     )
   ).toBe(true)
-  await tabs.getByRole('tab', { name: 'Containers' }).click()
+  await tabs.getByRole('tab', { name: 'Docker' }).click()
   const table = page.getByRole('region', { name: 'Docker container inventory' })
   const tableBox = await table.boundingBox()
   expect((tableBox?.x || 0) + (tableBox?.width || 0)).toBeLessThanOrEqual(321)
@@ -1050,11 +1103,13 @@ test('server details fit long names, addresses, charts, and the time range on na
     ['Images', image],
     ['Networks', network],
   ]) {
-    await tabs.getByRole('tab', { name: tab }).click()
-    const value = page
-      .getByRole('table', { name: `Docker ${tab.toLowerCase()}` })
-      .getByText(text, { exact: true })
+    await selectDockerResource(tab)
+    const inventory = page.getByRole('table', {
+      name: `Docker ${tab.toLowerCase()}`,
+    })
+    const value = inventory.getByText(text, { exact: true })
     await expect(value).toBeVisible()
+    await dockerTableFollowsSelector(inventory)
     await documentFits(page)
     expect(
       await value.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)
@@ -1120,10 +1175,27 @@ test('server details fit long names, addresses, charts, and the time range on na
     }
   }
 
+  await tabs.getByRole('tab', { name: 'Processes' }).click()
+  const processTable = page.getByRole('table', { name: 'Host processes' })
+  await expect(
+    processTable.getByText(processName, { exact: true })
+  ).toBeVisible()
+  await expect(
+    processTable.getByText(processCommand, { exact: true })
+  ).toBeVisible()
+  expect(
+    await processTable
+      .locator('td:visible')
+      .evaluateAll((cells) =>
+        cells.every((cell) => cell.scrollWidth <= cell.clientWidth + 1)
+      )
+  ).toBe(true)
+  await documentFits(page)
+
   await tabs.getByRole('tab', { name: 'Settings' }).click()
   const installation = page.getByRole('tabpanel', { name: 'Settings' })
   const saveSettings = installation.getByRole('button', {
-    name: 'Save update settings',
+    name: 'Save settings',
   })
   await saveSettings.scrollIntoViewIfNeeded()
   await expect(saveSettings).toBeInViewport()

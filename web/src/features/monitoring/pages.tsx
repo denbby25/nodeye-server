@@ -328,29 +328,57 @@ function ServerPage({
   navigate,
   containerActions,
 }: PageProps) {
+  const [pruneTrigger, setPruneTrigger] = useState<HTMLButtonElement>()
   const item = snapshot?.servers?.find(
     (server) => server.id === selection.agent?.toLowerCase()
   )
   return (
-    <ServerDetailPage
-      item={item}
-      snapshot={snapshot}
-      selection={selection}
-      navigate={navigate}
-      live={live}
-      containerActions={containerActions}
-      actions={
-        item && (
-          <ServerDetailActions
-            item={item}
-            live={live}
-            navigate={navigate}
-            pruneSupported={snapshot?.prune === true}
-            dockerAvailable={snapshot?.chart?.docker_available === true}
-          />
-        )
-      }
-    />
+    <>
+      <ServerDetailPage
+        item={item}
+        snapshot={snapshot}
+        selection={selection}
+        navigate={navigate}
+        live={live}
+        containerActions={containerActions}
+        onPrune={setPruneTrigger}
+        actions={
+          item && (
+            <ServerDetailActions
+              item={item}
+              live={live}
+              navigate={navigate}
+              pruneOpen={Boolean(pruneTrigger)}
+              onPrune={setPruneTrigger}
+            />
+          )
+        }
+      />
+      {item && pruneTrigger && (
+        <PruneDockerDialog
+          item={item}
+          live={live}
+          unavailable={
+            !live
+              ? 'Waiting for the console connection.'
+              : !item.online
+                ? 'The agent is offline.'
+                : snapshot?.prune !== true
+                  ? 'Update the agent to prune Docker.'
+                  : snapshot.chart?.docker_available !== true
+                    ? 'Docker inventory is unavailable on this server.'
+                    : undefined
+          }
+          close={() => setPruneTrigger(undefined)}
+          restoreFocus={(event) => {
+            if (pruneTrigger.isConnected) {
+              event.preventDefault()
+              pruneTrigger.focus()
+            }
+          }}
+        />
+      )}
+    </>
   )
 }
 
@@ -410,16 +438,16 @@ function ServerDetailActions({
   item,
   live,
   navigate,
-  pruneSupported,
-  dockerAvailable,
+  pruneOpen,
+  onPrune,
 }: {
   item: Server
   live?: LiveClient
   navigate: PageProps['navigate']
-  pruneSupported: boolean
-  dockerAvailable: boolean
+  pruneOpen: boolean
+  onPrune: (trigger: HTMLButtonElement) => void
 }) {
-  const [dialog, setDialog] = useState<'edit' | 'prune' | 'delete'>()
+  const [dialog, setDialog] = useState<'edit' | 'delete'>()
   const trigger = useRef<HTMLButtonElement>(null)
   const command = useCommand(live)
 
@@ -444,7 +472,7 @@ function ServerDetailActions({
         <DropdownMenuContent
           align='end'
           onCloseAutoFocus={(event) => {
-            if (dialog) event.preventDefault()
+            if (dialog || pruneOpen) event.preventDefault()
           }}
         >
           <DropdownMenuItem asChild>
@@ -472,7 +500,11 @@ function ServerDetailActions({
             <Pencil aria-hidden='true' />
             Edit server
           </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => setDialog('prune')}>
+          <DropdownMenuItem
+            onSelect={() => {
+              if (trigger.current) onPrune(trigger.current)
+            }}
+          >
             <BrushCleaning aria-hidden='true' />
             Prune Docker
           </DropdownMenuItem>
@@ -490,25 +522,6 @@ function ServerDetailActions({
         <ServerDialog
           editor={{ item }}
           live={live}
-          close={() => setDialog(undefined)}
-          restoreFocus={restoreFocus}
-        />
-      )}
-      {dialog === 'prune' && (
-        <PruneDockerDialog
-          item={item}
-          live={live}
-          unavailable={
-            !live
-              ? 'Waiting for the console connection.'
-              : !item.online
-                ? 'The agent is offline.'
-                : !pruneSupported
-                  ? 'Update the agent to prune Docker.'
-                  : !dockerAvailable
-                    ? 'Docker inventory is unavailable on this server.'
-                    : undefined
-          }
           close={() => setDialog(undefined)}
           restoreFocus={restoreFocus}
         />

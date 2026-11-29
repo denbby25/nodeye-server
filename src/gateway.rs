@@ -1,3 +1,4 @@
+pub(crate) mod processes;
 mod service;
 mod telemetry;
 mod traffic;
@@ -53,6 +54,10 @@ struct Link {
     image_checks: bool,
     uptime: bool,
     uptime_push_url: Option<String>,
+    host_processes: bool,
+    process_name_sort: bool,
+    process_reads: Arc<tokio::sync::Mutex<()>>,
+    process_request: Option<(Uuid, oneshot::Sender<wire::HostProcessPage>)>,
     active_prune: Option<(Uuid, oneshot::Sender<wire::DockerPruneResult>)>,
     samples: VecDeque<Arc<Value>>,
     inventory: Option<Arc<LiveInventory>>,

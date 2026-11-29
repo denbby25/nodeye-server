@@ -16,10 +16,10 @@ use crate::{
 };
 
 const PAGE_SIZE: usize = 25;
+const SERVER_CONFIRMATION: TimeDelta = TimeDelta::seconds(60);
+const MAX_SAMPLE_GAP: TimeDelta = TimeDelta::seconds(4);
 const FAILURE_CHECKS: u8 = 3;
 const RECOVERY_CHECKS: u8 = 2;
-const OFFLINE_FAILURE_CHECKS: u8 = 10;
-const OFFLINE_RECOVERY_CHECKS: u8 = 5;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -283,6 +283,8 @@ struct Condition {
     silenced_day: Option<NaiveDate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     limit: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_since: Option<DateTime<Utc>>,
 }
 
 #[derive(Deserialize)]
@@ -294,6 +296,7 @@ enum StoredCondition {
         last_alert: Option<NaiveDate>,
         silenced_day: Option<NaiveDate>,
         limit: Option<u8>,
+        pending_since: Option<DateTime<Utc>>,
     },
     Legacy(Option<NaiveDate>),
 }
@@ -307,12 +310,14 @@ impl From<StoredCondition> for Condition {
                 last_alert,
                 silenced_day,
                 limit,
+                pending_since,
             } => Self {
                 active,
                 streak,
                 last_alert,
                 silenced_day,
                 limit,
+                pending_since,
             },
             StoredCondition::Legacy(last_alert) => Self {
                 active: last_alert.is_some(),
@@ -345,17 +350,6 @@ impl Condition {
         reading: Option<bool>,
         enabled: bool,
     ) -> Option<ConditionAlert> {
-        self.observe_with(day, reading, enabled, FAILURE_CHECKS, RECOVERY_CHECKS)
-    }
-
-    fn observe_with(
-        &mut self,
-        day: AlertDay,
-        reading: Option<bool>,
-        enabled: bool,
-        failure_checks: u8,
-        recovery_checks: u8,
-    ) -> Option<ConditionAlert> {
         let Some(active) = reading else {
             self.streak = 0;
             return None;
@@ -365,20 +359,28 @@ impl Condition {
         } else {
             self.streak += 1;
             let required = if active {
-                failure_checks
+                FAILURE_CHECKS
             } else {
-                recovery_checks
+                RECOVERY_CHECKS
             };
             if self.streak >= required {
                 self.active = active;
                 self.streak = 0;
                 if !active {
-                    self.silenced_day = None;
-                    let alerted = self.last_alert.take().is_some();
-                    return (alerted && day.enabled && enabled).then_some(ConditionAlert::Recovery);
+                    return self.recovered(day, enabled);
                 }
             }
         }
+        self.problem(day, active, enabled)
+    }
+
+    fn recovered(&mut self, day: AlertDay, enabled: bool) -> Option<ConditionAlert> {
+        self.silenced_day = None;
+        let alerted = self.last_alert.take().is_some();
+        (alerted && day.enabled && enabled).then_some(ConditionAlert::Recovery)
+    }
+
+    fn problem(&mut self, day: AlertDay, active: bool, enabled: bool) -> Option<ConditionAlert> {
         if active
             && self.active
             && self.last_alert.is_none()
@@ -394,23 +396,44 @@ impl Condition {
     fn threshold(
         &mut self,
         day: AlertDay,
+        at: DateTime<Utc>,
         value: Option<f64>,
         rule: &Threshold,
     ) -> Option<(ConditionAlert, f64)> {
+        self.streak = 0;
         if self.limit != Some(rule.threshold) {
             self.limit = Some(rule.threshold);
-            self.streak = 0;
+            self.pending_since = None;
         }
-        self.observe(
-            day,
-            value.map(|value| value >= f64::from(rule.threshold)),
-            rule.enabled,
-        )
-        .zip(value)
+        let Some(value) = value else {
+            self.pending_since = None;
+            return None;
+        };
+        self.observe_duration(day, at, value >= f64::from(rule.threshold), rule.enabled)
+            .map(|alert| (alert, value))
+    }
+
+    fn observe_duration(
+        &mut self,
+        day: AlertDay,
+        at: DateTime<Utc>,
+        active: bool,
+        enabled: bool,
+    ) -> Option<ConditionAlert> {
+        if active == self.active {
+            self.pending_since = None;
+        } else if at - *self.pending_since.get_or_insert(at) >= SERVER_CONFIRMATION {
+            self.active = active;
+            self.pending_since = None;
+            if !active {
+                return self.recovered(day, enabled);
+            }
+        }
+        self.problem(day, active, enabled)
     }
 
     fn is_tracked(&self) -> bool {
-        self.active || self.streak > 0
+        self.active || self.streak > 0 || self.pending_since.is_some()
     }
 }
 
@@ -492,19 +515,26 @@ impl ServerEvaluator {
                 .map_err(|error| sqlx::Error::Decode(Box::new(error)))?
                 .unwrap_or_default();
             let mut messages = Vec::new();
-            let offline = server.last_seen_at <= now - TimeDelta::seconds(4);
-            if server.state.is_none() && offline {
+            let offline = now - server.last_seen_at >= MAX_SAMPLE_GAP;
+            let previous_online = seen.online_at;
+            if server.state.is_none() && now - server.last_seen_at >= SERVER_CONFIRMATION {
                 // Start tracking existing outages without recording them on the first day.
                 baseline.offline.active = true;
                 baseline.offline.silenced_day = Some(day.date);
             } else if offline || is_new_observation(&mut seen.online_at, server.last_seen_at) {
-                match baseline.offline.observe_with(
-                    day,
-                    Some(offline),
-                    settings.server_offline,
-                    OFFLINE_FAILURE_CHECKS,
-                    OFFLINE_RECOVERY_CHECKS,
-                ) {
+                if offline && !baseline.offline.active {
+                    baseline.offline.pending_since = Some(server.last_seen_at);
+                } else if !offline
+                    && previous_online
+                        .is_none_or(|last| server.last_seen_at - last >= MAX_SAMPLE_GAP)
+                {
+                    baseline.offline.pending_since = None;
+                }
+                let at = if offline { now } else { server.last_seen_at };
+                match baseline
+                    .offline
+                    .observe_duration(day, at, offline, settings.server_offline)
+                {
                     Some(ConditionAlert::Problem) => {
                         messages.push(format!("{} is offline", server.name));
                     }
@@ -515,12 +545,24 @@ impl ServerEvaluator {
                 }
             }
             if offline {
-                baseline.reset_resource_streaks();
+                baseline.reset_resource_confirmation();
+                baseline.reset_container_streaks();
             } else if let Some(sample) = gateway.latest(id) {
+                let previous = seen.sample_at;
                 if let Some(at) = observed_at(&sample)
                     && is_new_observation(&mut seen.sample_at, at)
                 {
-                    baseline.host(day, &settings, &server.name, &sample["host"], &mut messages);
+                    if previous.is_none_or(|last| at - last >= MAX_SAMPLE_GAP) {
+                        baseline.reset_resource_confirmation();
+                    }
+                    baseline.host(
+                        day,
+                        at,
+                        &settings,
+                        &server.name,
+                        &sample["host"],
+                        &mut messages,
+                    );
                     if sample["docker_available"] == true
                         && let Some(inventory) = gateway.inventory(id)
                         && observed_at(&inventory.data).is_some_and(|observed| observed <= at)
@@ -533,7 +575,8 @@ impl ServerEvaluator {
                     }
                 }
             } else {
-                baseline.reset_resource_streaks();
+                baseline.reset_resource_confirmation();
+                baseline.reset_container_streaks();
             }
             observations.insert(id, seen);
             let after = serde_json::to_string(&baseline).expect("serializable alert state");
@@ -581,6 +624,7 @@ impl ServerState {
     fn host(
         &mut self,
         day: AlertDay,
+        at: DateTime<Utc>,
         settings: &Settings,
         name: &str,
         host: &Value,
@@ -601,7 +645,7 @@ impl ServerState {
                 "swap",
             ),
         ] {
-            if let Some((alert, value)) = state.threshold(day, value, rule) {
+            if let Some((alert, value)) = state.threshold(day, at, value, rule) {
                 messages.push(alert.usage_message(format_args!("{name} {label} usage"), value));
             }
         }
@@ -614,7 +658,7 @@ impl ServerState {
                 };
                 let mut state = previous.remove(path).unwrap_or_default();
                 if let Some((alert, value)) =
-                    state.threshold(day, used_percentage(disk), &settings.storage)
+                    state.threshold(day, at, used_percentage(disk), &settings.storage)
                 {
                     messages
                         .push(alert.usage_message(format_args!("{name} storage at {path}"), value));
@@ -626,7 +670,7 @@ impl ServerState {
             // A missing mount has no recovery reading. Keep its daily limit without retaining old mounts.
             self.storage
                 .extend(previous.into_iter().filter_map(|(path, mut state)| {
-                    state.streak = 0;
+                    state.pending_since = None;
                     state
                         .last_alert
                         .filter(|last| *last >= day.date)
@@ -634,7 +678,7 @@ impl ServerState {
                 }));
         } else {
             for state in self.storage.values_mut() {
-                state.streak = 0;
+                state.pending_since = None;
             }
         }
     }
@@ -705,14 +749,13 @@ impl ServerState {
         }
     }
 
-    fn reset_resource_streaks(&mut self) {
-        self.cpu.streak = 0;
-        self.memory.streak = 0;
-        self.swap.streak = 0;
-        for state in self.storage.values_mut() {
-            state.streak = 0;
+    fn reset_resource_confirmation(&mut self) {
+        for state in [&mut self.cpu, &mut self.memory, &mut self.swap]
+            .into_iter()
+            .chain(self.storage.values_mut())
+        {
+            state.pending_since = None;
         }
-        self.reset_container_streaks();
     }
 
     fn reset_container_streaks(&mut self) {
@@ -832,11 +875,18 @@ mod tests {
                 {"path": "/data", "used": 95, "capacity": 100}
             ]
         });
-        for _ in 0..2 {
-            state.host(day, &settings, "Server", &host, &mut messages);
-            assert!(messages.is_empty());
+        let start: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        for second in 0..=60 {
+            state.host(
+                day,
+                start + TimeDelta::seconds(second),
+                &settings,
+                "Server",
+                &host,
+                &mut messages,
+            );
+            assert_eq!(messages.len(), if second == 60 { 5 } else { 0 });
         }
-        state.host(day, &settings, "Server", &host, &mut messages);
         assert_eq!(
             messages,
             [
@@ -847,38 +897,50 @@ mod tests {
                 "Server storage at /data is at 95.0%",
             ]
         );
-        for (value, expected) in [
-            (98, 5),
-            (94, 5),
-            (96, 5),
-            (94, 5),
-            (94, 7),
-            (93, 7),
-            (95, 7),
-            (97, 7),
-            (99, 9),
-        ] {
+        for second in 61..=244 {
+            let value = match second {
+                61..=119 | 121..=181 => 94,
+                _ => 95,
+            };
             host["cpu"] = json!(value);
             host["filesystems"][0]["used"] = json!(value);
-            state.host(day, &settings, "Server", &host, &mut messages);
+            state.host(
+                day,
+                start + TimeDelta::seconds(second),
+                &settings,
+                "Server",
+                &host,
+                &mut messages,
+            );
+            let expected = match second {
+                61..=180 => 5,
+                181..=241 => 7,
+                _ => 9,
+            };
             assert_eq!(messages.len(), expected);
         }
         assert_eq!(messages[5], "Server CPU usage is back to normal (94.0%)");
         assert_eq!(messages[6], "Server storage at / is back to normal (94.0%)");
-        assert_eq!(messages[7], "Server CPU usage is at 99.0%");
-        assert_eq!(messages[8], "Server storage at / is at 99.0%");
+        assert_eq!(messages[7], "Server CPU usage is at 95.0%");
+        assert_eq!(messages[8], "Server storage at / is at 95.0%");
         let next_day = AlertDay {
             date: day.date.succ_opt().unwrap(),
             ..day
         };
-        state.host(next_day, &settings, "Server", &host, &mut messages);
-        state.host(next_day, &settings, "Server", &host, &mut messages);
-        assert_eq!(messages.len(), 9);
+        let tomorrow = start + TimeDelta::days(1);
         host["memory"]["used"] = json!(75);
         host["swap"]["used"] = json!(80);
         host["filesystems"][1]["used"] = json!(85);
-        for _ in 0..3 {
-            state.host(next_day, &settings, "Server", &host, &mut messages);
+        for second in 0..=60 {
+            state.host(
+                next_day,
+                tomorrow + TimeDelta::seconds(second),
+                &settings,
+                "Server",
+                &host,
+                &mut messages,
+            );
+            assert_eq!(messages.len(), if second == 60 { 12 } else { 9 });
         }
         assert_eq!(
             messages[9..],
@@ -966,23 +1028,30 @@ mod tests {
             date: "2026-01-01".parse().unwrap(),
             enabled: true,
         };
-        for reading in [Some(99.0), Some(99.0), None, Some(99.0), Some(99.0)] {
-            assert_eq!(state.threshold(day, reading, &rule), None);
+        let start: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        for second in 0..=180 {
+            let reading = match second {
+                59 => None,
+                120 => {
+                    rule.threshold = 96;
+                    Some(99.0)
+                }
+                _ => Some(99.0),
+            };
+            let expected = (second == 180).then_some((ConditionAlert::Problem, 99.0));
+            assert_eq!(
+                state.threshold(day, start + TimeDelta::seconds(second), reading, &rule),
+                expected
+            );
         }
-        rule.threshold = 96;
-        assert_eq!(state.threshold(day, Some(99.0), &rule), None);
-        assert_eq!(state.threshold(day, Some(99.0), &rule), None);
-        assert_eq!(
-            state.threshold(day, Some(99.0), &rule),
-            Some((ConditionAlert::Problem, 99.0))
-        );
-        assert_eq!(state.threshold(day, Some(94.0), &rule), None);
-        assert_eq!(state.threshold(day, None, &rule), None);
-        assert_eq!(state.threshold(day, Some(94.0), &rule), None);
-        rule.enabled = false;
-        assert_eq!(state.threshold(day, Some(94.0), &rule), None);
-        rule.enabled = true;
-        assert_eq!(state.threshold(day, Some(94.0), &rule), None);
+        for second in 181..=302 {
+            let reading = (second != 240).then_some(94.0);
+            let expected = (second == 301).then_some((ConditionAlert::Recovery, 94.0));
+            assert_eq!(
+                state.threshold(day, start + TimeDelta::seconds(second), reading, &rule),
+                expected
+            );
+        }
     }
 
     #[tokio::test]
@@ -1033,51 +1102,21 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        let start: DateTime<Utc> = "2026-01-01T15:59:40Z".parse().unwrap();
+        let start: DateTime<Utc> = "2026-01-01T15:58:00Z".parse().unwrap();
         let mut evaluator = ServerEvaluator::default();
         evaluator.evaluate(&db, &gateway, start).await.unwrap();
         assert!(recent(&db, Tz::UTC).await.unwrap().is_empty());
-        for (offset, seen, expected) in [
-            (1, Some(1), 0),
-            (2, Some(2), 0),
-            (3, Some(3), 0),
-            (4, Some(4), 0),
-            (5, Some(5), 0),
-            (6, None, 0),
-            (7, None, 0),
-            (8, None, 0),
-            (9, None, 0),
-            (10, None, 0),
-            (11, None, 0),
-            (12, None, 0),
-            (13, None, 0),
-            (14, None, 0),
-            (15, None, 0),
-            (16, None, 0),
-            (17, None, 0),
-            (18, None, 1),
-            (19, None, 1),
-            (20, None, 1),
-            (21, None, 1),
-            (22, Some(22), 1),
-            (23, Some(23), 1),
-            (24, Some(24), 1),
-            (25, Some(25), 1),
-            (26, Some(26), 2),
-            (27, None, 2),
-            (28, None, 2),
-            (29, None, 2),
-            (30, None, 2),
-            (31, None, 2),
-            (32, None, 2),
-            (33, None, 2),
-            (34, None, 2),
-            (35, None, 2),
-            (36, None, 2),
-            (37, None, 2),
-            (38, None, 2),
-            (39, None, 3),
-        ] {
+        for offset in 1..=313 {
+            let seen = match offset {
+                1..=61 | 122..=180 | 185..=253 => Some(offset),
+                _ => None,
+            };
+            let expected = match offset {
+                1..=120 => 0,
+                121..=244 => 1,
+                245..=312 => 2,
+                _ => 3,
+            };
             if let Some(seen) = seen {
                 sqlx::query("UPDATE agent SET last_seen_at=?1 WHERE id=?2")
                     .bind(time_zone::sqlite_instant(start + TimeDelta::seconds(seen)))
@@ -1091,7 +1130,7 @@ mod tests {
                 .await
                 .unwrap();
             let history = recent(&db, Tz::UTC).await.unwrap();
-            assert_eq!(history.len(), expected);
+            assert_eq!(history.len(), expected, "second {offset}");
             assert!(history.iter().all(|item| item.entry.source == "SERVER"));
         }
         let history = recent(&db, Tz::UTC).await.unwrap();

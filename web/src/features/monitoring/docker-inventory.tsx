@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Download, HardDrive, Layers, Network } from 'lucide-react'
+import { Download } from 'lucide-react'
 import { notify } from '@/lib/notifications'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -13,13 +13,12 @@ import {
 } from '@/components/ui/table'
 import { IconButton } from '@/components/action-button'
 import type { LiveClient } from './api'
-import { SectionHeading, Status, TruncatedValue } from './components'
+import { Status, TruncatedValue } from './components'
 import { InventoryPagination } from './inventory-pagination'
 import { bytes } from './model'
 import { useInventoryPage } from './use-inventory-page'
 
 type Kind = 'volumes' | 'images' | 'networks'
-const inventoryIcons = { volumes: HardDrive, images: Layers, networks: Network }
 type Inventory = {
   items: {
     id: string
@@ -182,27 +181,6 @@ export function DockerInventory({
   const heading = `Docker ${kind}`
   return (
     <section aria-label={heading} className='grid min-w-0 gap-3'>
-      <div className='flex min-w-0 flex-wrap items-center justify-between gap-2'>
-        <SectionHeading icon={inventoryIcons[kind]}>{heading}</SectionHeading>
-        {inventory && (!fresh || error) && (
-          <span className='text-xs text-muted-foreground'>
-            Last reported inventory
-          </span>
-        )}
-      </div>
-      {error && (
-        <Alert>
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
-      )}
-      {inventory?.limited && (
-        <Alert>
-          <AlertDescription>
-            Showing up to {inventory.items.length}{' '}
-            {images ? 'image entries' : kind}.
-          </AlertDescription>
-        </Alert>
-      )}
       <div className='min-w-0 rounded-lg border'>
         <Table aria-label={heading} className='table-fixed'>
           <TableHeader className='bg-muted/45'>
@@ -342,6 +320,19 @@ export function DockerInventory({
         </Table>
       </div>
       <InventoryPagination {...pagination} label={`${heading} pages`} />
+      {error && (
+        <Alert>
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+      {inventory?.limited && (
+        <Alert>
+          <AlertDescription>
+            Showing up to {inventory.items.length}{' '}
+            {images ? 'image entries' : kind}.
+          </AlertDescription>
+        </Alert>
+      )}
     </section>
   )
 }

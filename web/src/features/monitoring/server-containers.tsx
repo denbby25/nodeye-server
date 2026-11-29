@@ -1,6 +1,5 @@
 import { useRef, useState } from 'react'
 import {
-  Box,
   CircleArrowUp,
   Ellipsis,
   FileText,
@@ -34,7 +33,7 @@ import {
 } from '@/components/ui/tooltip'
 import { IconButton } from '@/components/action-button'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { SectionHeading, Status, TruncatedValue } from './components'
+import { Status, TruncatedValue } from './components'
 import { InventoryPagination } from './inventory-pagination'
 import {
   bytes,
@@ -107,13 +106,11 @@ const actionCell =
 
 export function ServerContainers({
   snapshot,
-  count,
   serverOnline,
   controls,
   openLogs,
 }: {
   snapshot?: Snapshot
-  count: number
   serverOnline: boolean
   controls: ContainerActions
   openLogs: (container: Container) => void
@@ -145,22 +142,7 @@ export function ServerContainers({
   )
   const confirmation = selected && actions[selected.action]
   return (
-    <section aria-labelledby='server-containers' className='grid min-w-0 gap-3'>
-      <div className='flex flex-wrap items-center justify-between gap-2'>
-        <SectionHeading id='server-containers' icon={Box}>
-          Docker containers
-        </SectionHeading>
-        <span className='text-sm text-muted-foreground'>
-          {count.toLocaleString()} reported
-        </span>
-      </div>
-      {snapshot?.limited && (
-        <Alert>
-          <AlertDescription>
-            Showing the first 500 containers on this server.
-          </AlertDescription>
-        </Alert>
-      )}
+    <section aria-label='Docker containers' className='grid min-w-0 gap-3'>
       {rows?.length ? (
         <div className='min-w-0 rounded-lg border [&_[data-slot=table-container]]:rounded-lg [&_[data-slot=table-container]]:focus-visible:outline-2 [&_[data-slot=table-container]]:focus-visible:-outline-offset-2 [&_[data-slot=table-container]]:focus-visible:outline-ring'>
           <Table
@@ -409,6 +391,13 @@ export function ServerContainers({
         </div>
       )}
       <InventoryPagination {...pagination} label='Docker container pages' />
+      {snapshot?.limited && (
+        <Alert>
+          <AlertDescription>
+            Showing the first 500 containers on this server.
+          </AlertDescription>
+        </Alert>
+      )}
       <ConfirmDialog
         open={Boolean(selected)}
         onOpenChange={(open) => {
