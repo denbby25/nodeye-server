@@ -1,0 +1,26 @@
+# Only the inputs consumed by the Dockerfile belong in the build context.
+**
+!Dockerfile
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!proto/nodeye/agent/v1/*.proto
+!migrations/*.sql
+!metrics-migrations/*.sql
+!src/*.rs
+!src/gateway/*.rs
+!src/web/*.rs
+!src/cloudflare-cidrs.txt
+!web/package.json
+!web/package-lock.json
+!web/tsconfig.json
+!web/tsconfig.app.json
+!web/tsconfig.node.json
+!web/vite.config.ts
+!web/index.html
+!web/public/**
+!web/src/**
+!LICENSE-MIT
+!LICENSE-APACHE
+**/.*/**
+**/secrets/**

@@ -1,0 +1,21 @@
+services:
+  nodeye-server:
+    image: nodeye-server:local
+    build: .
+    restart: unless-stopped
+    environment:
+      NODEYE_SERVER_ORIGIN: ${NODEYE_SERVER_ORIGIN:-}
+      NODEYE_CLOUD_API_URL: ${NODEYE_CLOUD_API_URL:-https://api.nodeye.app}
+      NODEYE_SERVER_ALLOWED_ORIGINS: "${NODEYE_SERVER_ALLOWED_ORIGINS-*}"
+      NODEYE_CLOUDFLARE_CIDRS: "${NODEYE_CLOUDFLARE_CIDRS:-}"
+      NODEYE_SERVER_INSECURE_LOCAL: "true"
+      NODEYE_LOG_LEVEL: ${NODEYE_LOG_LEVEL:-info}
+    ports:
+      - "${NODEYE_SERVER_PUBLISH_ADDR:-127.0.0.1}:4100:4100"
+    volumes:
+      - server-data:/var/lib/nodeye
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+volumes:
+  server-data:

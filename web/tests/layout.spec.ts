@@ -1,0 +1,1756 @@
+import {
+  test,
+  expect,
+  type BrowserContext,
+  type Locator,
+  type Page,
+} from '@playwright/test'
+
+let cookies: Awaited<ReturnType<BrowserContext['cookies']>> | undefined
+
+async function signIn(page: Page) {
+  if (cookies) {
+    await page.context().addCookies(cookies)
+    return
+  }
+  const password = process.env.NODEYE_LAYOUT_PASSWORD
+  if (!password)
+    throw new Error(
+      'Set NODEYE_LAYOUT_PASSWORD for the local test installation.'
+    )
+  const response = await page.request.post('/api/v1/session', {
+    headers: { 'x-nodeye-client': 'v1' },
+    data: { password },
+  })
+  if (!response.ok())
+    throw new Error(
+      `Could not sign in to the layout server (${response.status()}).`
+    )
+  cookies = await page.context().cookies()
+}
+
+async function documentFits(page: Page) {
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth + 1
+      )
+    )
+    .toBe(true)
+}
+
+async function rightDrawerFits(drawer: Locator, width: number, height: number) {
+  await expect
+    .poll(async () => {
+      const bounds = await drawer.boundingBox()
+      return (
+        bounds !== null &&
+        bounds.x >= 0 &&
+        Math.abs(bounds.x + bounds.width - width) <= 1 &&
+        Math.abs(bounds.y) <= 1 &&
+        Math.abs(bounds.height - height) <= 1
+      )
+    })
+    .toBe(true)
+}
+
+test('long container log lines scroll within the log viewer', async ({
+  page,
+}) => {
+  await signIn(page)
+  const agent = '979ed3da-13f4-448a-b11f-592327debc38'
+  const container = 'a'.repeat(64)
+  const stream = 'a989bc50-8141-4f42-a5f2-6c0a1344dda4'
+  const longLine = 'unbroken-log-payload'.repeat(150)
+  const messages = [longLine, 'Short log line', 'Untimestamped output']
+  await page.routeWebSocket('**/api/v1/live', (socket) => {
+    socket.onMessage((raw) => {
+      const { id, op } = JSON.parse(String(raw))
+      const data =
+        op === 'open_logs'
+          ? { stream }
+          : {
+              time_zone: 'Asia/Manila',
+              containers: [
+                {
+                  id: container,
+                  agent,
+                  name: 'edge-log-source-'.repeat(9),
+                  server_name: 'server-'.repeat(9),
+                  fresh: true,
+                },
+              ],
+            }
+      socket.send(JSON.stringify({ id, type: 'reply', ok: true, data }))
+      if (op === 'open_logs') {
+        socket.send(
+          JSON.stringify({
+            type: 'log.chunk',
+            stream,
+            text: `2026-11-22T16:11:11.123456789Z ${messages[0]}\n2026-11-22T18:08:08Z ${messages[1]}\n${messages[2]}\n`,
+            channel: 1,
+          })
+        )
+      }
+    })
+  })
+  await page.goto(`/containers/${container}/logs?agent=${agent}`)
+  const output = page.getByLabel('Container log output')
+  await expect(output).toContainText(longLine)
+  await expect(output).toHaveCSS('white-space', 'pre')
+  await expect(output).toHaveCSS('overflow-x', 'auto')
+  await expect(output).toHaveCSS('font-variant-numeric', 'tabular-nums')
+  await expect(output.locator('time').first().locator('..')).toHaveCSS(
+    'border-inline-end-width',
+    '1px'
+  )
+
+  for (const [width, height, fontSize] of [
+    [1440, 900, 100],
+    [844, 390, 100],
+    [768, 1024, 100],
+    [375, 740, 100],
+    [320, 740, 200],
+  ]) {
+    await page.setViewportSize({ width, height })
+    await page.evaluate((size) => {
+      document.documentElement.style.fontSize = `${size}%`
+    }, fontSize)
+    await documentFits(page)
+    expect(
+      await output.evaluate((node) => node.scrollWidth > node.clientWidth)
+    ).toBe(true)
+    const [first, ...otherColumns] = await Promise.all(
+      messages.map(async (message) =>
+        output.getByText(message, { exact: true }).boundingBox()
+      )
+    )
+    expect(first).not.toBeNull()
+    for (const bounds of otherColumns) {
+      expect(bounds?.x).toBe(first?.x)
+      expect(bounds?.width).toBe(first?.width)
+    }
+    for (const control of [
+      page.getByRole('searchbox', { name: 'Search logs' }),
+      page.getByRole('switch', { name: 'Timestamps' }),
+      page.getByRole('button', { name: 'Pause' }),
+      page.getByRole('button', { name: 'Download' }),
+    ]) {
+      const bounds = (await control.boundingBox())!
+      expect(bounds.x).toBeGreaterThanOrEqual(0)
+      expect(bounds.x + bounds.width).toBeLessThanOrEqual(width + 1)
+    }
+  }
+})
+
+async function copyBlockFits(scope: Locator, title: string) {
+  const code = scope
+    .getByLabel(title, { exact: true })
+    .and(scope.locator('pre'))
+  const copy = scope.getByRole('button', { name: `Copy ${title}` })
+  await copy.scrollIntoViewIfNeeded()
+  await expect(copy).toBeInViewport()
+  await expect(code).toHaveCSS('white-space', 'pre')
+  await expect(code).toHaveCSS('overflow-x', 'auto')
+  expect(
+    await code.evaluate((node) => node.scrollWidth > node.clientWidth)
+  ).toBe(true)
+  const codeBox = (await code.boundingBox())!
+  const copyBox = (await copy.boundingBox())!
+  const blockBox = (await code.locator('xpath=..').boundingBox())!
+  expect(Math.abs(codeBox.x - blockBox.x)).toBeLessThanOrEqual(1.5)
+  expect(copyBox.x).toBeGreaterThanOrEqual(codeBox.x + codeBox.width - 1)
+  expect(copyBox.x + copyBox.width).toBeLessThanOrEqual(
+    blockBox.x + blockBox.width
+  )
+  expect(copyBox.y).toBeGreaterThanOrEqual(codeBox.y - 1)
+  expect(copyBox.y + copyBox.height).toBeLessThan(codeBox.y + codeBox.height)
+}
+
+test('overview fits phone, tablet, landscape, and desktop widths', async ({
+  page,
+}) => {
+  await signIn(page)
+  await page.routeWebSocket('**/api/v1/live', (socket) => {
+    socket.onMessage((raw) => {
+      const { id } = JSON.parse(String(raw))
+      socket.send(
+        JSON.stringify({
+          id,
+          type: 'reply',
+          ok: true,
+          data: {
+            counts: {
+              servers: 4,
+              online: 1,
+              checks: 16,
+              uptime: 12,
+              checks_down: 2,
+              checks_pending: 1,
+              checks_paused: 1,
+              alerts: 5,
+              containers: 32,
+            },
+            unread_alerts: 3,
+            servers: [
+              {
+                enabled: true,
+                online: true,
+                cpu: 42,
+                memory: { used: 12e9, capacity: 32e9 },
+              },
+              { enabled: true, online: false, last_seen_at: '2026-11-24' },
+              { enabled: true, online: false, last_seen_at: null },
+              { enabled: false, online: false, last_seen_at: '2026-11-23' },
+            ],
+            alerts: [
+              {
+                id: 1,
+                source: 'UPTIME',
+                created_at: '2026-11-24T00:00:00Z',
+                timestamp: '11/24/26, 8:00:00 AM',
+                message: `Uptime check is down for ${'unbroken-monitor-name-'.repeat(10)}`,
+              },
+            ],
+          },
+        })
+      )
+    })
+  })
+  await page.goto('/overview')
+  const health = page.getByRole('region', { name: 'Server health' })
+  const alerts = page.getByRole('region', { name: 'Recent alerts' })
+  await health.getByText('Enrolled servers').waitFor()
+  for (const [width, height, fontSize = 100] of [
+    [320, 740],
+    [390, 844],
+    [768, 1024],
+    [1024, 768],
+    [1440, 900],
+    [844, 390],
+    [320, 740, 200],
+  ]) {
+    await page.setViewportSize({ width, height })
+    await page.evaluate((size) => {
+      document.documentElement.style.fontSize = `${size}%`
+    }, fontSize)
+    await documentFits(page)
+    await expect
+      .poll(() =>
+        page
+          .locator('.monitoring-overview [data-slot="card"]')
+          .evaluateAll((cards) =>
+            cards.every((card) => card.scrollWidth <= card.clientWidth + 1)
+          )
+      )
+      .toBe(true)
+  }
+  expect((await alerts.boundingBox())!.y).toBeGreaterThan(
+    (await health.boundingBox())!.y
+  )
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = ''
+  })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await expect
+    .poll(async () => {
+      const [alertsBounds, healthBounds] = await Promise.all([
+        alerts.boundingBox(),
+        health.boundingBox(),
+      ])
+      return alertsBounds!.y - healthBounds!.y
+    })
+    .toBeCloseTo(0, 0)
+  expect((await alerts.boundingBox())!.x).toBeGreaterThan(
+    (await health.boundingBox())!.x
+  )
+  const logo = page.locator('[data-sidebar="header"] img').first()
+  await expect(logo).toBeVisible()
+  const box = await logo.boundingBox()
+  expect(box?.height).toBe(box?.width)
+})
+
+test('add server overlay fits narrow screens and enlarged text', async ({
+  page,
+}) => {
+  await signIn(page)
+  await page.setViewportSize({ width: 320, height: 740 })
+  await page.routeWebSocket('**/api/v1/live', (socket) => {
+    socket.onMessage((raw) => {
+      const { id, op } = JSON.parse(String(raw))
+      socket.send(
+        JSON.stringify({
+          id,
+          type: 'reply',
+          ok: true,
+          data:
+            op === 'prepare_server'
+              ? {
+                  agent: id,
+                  token: `${id}.${'a'.repeat(43)}`,
+                  origin: 'http://127.0.0.1:44100',
+                }
+              : { servers: [] },
+        })
+      )
+    })
+  })
+  await page.goto('/servers')
+  await page.getByRole('button', { name: 'Add server' }).click()
+  await page.addStyleTag({ content: 'html { font-size: 200%; }' })
+  const dialog = page.getByRole('dialog', { name: 'Add server' })
+  await dialog.getByLabel('Server name').fill('Edge ingestion host')
+  const save = dialog.getByRole('button', { name: 'Save', exact: true })
+  await expect(save).toBeInViewport()
+  await documentFits(page)
+  await copyBlockFits(dialog, 'Enrollment token')
+  for (const method of ['Docker Compose', 'Docker run']) {
+    await dialog.getByRole('tab', { name: method }).click()
+    await copyBlockFits(dialog.getByRole('tabpanel', { name: method }), method)
+    await expect(save).toBeInViewport()
+  }
+  const bounds = await dialog.boundingBox()
+  expect(bounds?.x).toBeGreaterThanOrEqual(0)
+  expect((bounds?.x || 0) + (bounds?.width || 0)).toBeLessThanOrEqual(321)
+  expect(bounds?.y).toBeGreaterThanOrEqual(0)
+  expect((bounds?.y || 0) + (bounds?.height || 0)).toBeLessThanOrEqual(741)
+})
+
+test('server metrics fit in table and grid layouts', async ({ page }) => {
+  await signIn(page)
+  const ip = '2001:db8:ed00:1234:fe12:beef:9876:abcd'
+  await page.routeWebSocket('**/api/v1/live', (socket) => {
+    socket.onMessage((raw) => {
+      const { id } = JSON.parse(String(raw))
+      socket.send(
+        JSON.stringify({
+          id,
+          type: 'reply',
+          ok: true,
+          data: {
+            servers: [
+              {
+                id: '979ed3da-13f4-448a-b11f-592327debc38',
+                name: 'nodeye-edge-ingestion-hostname-'.repeat(3),
+                enabled: true,
+                online: true,
+                ip_address: ip,
+                storage: {
+                  path: '/',
+                  used: 202_371_776_512,
+                  capacity: 500_107_862_016,
+                },
+                cpu: 18.4,
+                memory: { used: 4_660_000_000, capacity: 8_590_000_000 },
+                network_rates: { receive_rate: 5242880, transmit_rate: 786432 },
+                uptime_seconds: 12_345 * 86_400 + 23 * 3_600,
+              },
+              {
+                id: '7b4ee038-c171-4693-8b15-08f7092be730',
+                name: 'Backup host',
+                enabled: true,
+                online: false,
+              },
+              {
+                id: 'a989bc50-8141-4f42-a5f2-6c0a1344dda4',
+                name: 'NAS host',
+                enabled: true,
+                online: false,
+              },
+            ],
+          },
+        })
+      )
+    })
+  })
+
+  await page.goto('/servers')
+  const row = page.getByRole('row', { name: /nodeye-edge-ingestion-hostname/ })
+  await row.waitFor()
+  const table = page.getByRole('region', { name: 'Servers table' })
+  const nameHeader = table.getByRole('columnheader', {
+    name: 'Server',
+    exact: true,
+  })
+  const storageHeader = table.getByRole('columnheader', {
+    name: 'Storage used',
+  })
+  const netHeader = table.getByRole('columnheader', {
+    name: 'Net',
+    exact: true,
+  })
+  const cpuHeader = table.getByRole('columnheader', { name: 'CPU' })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const nameWidth = (await nameHeader.boundingBox())?.width ?? 0
+  const netWidth = (await netHeader.boundingBox())?.width ?? 0
+  const cpuWidth = (await cpuHeader.boundingBox())?.width ?? 0
+  await page.setViewportSize({ width: 1920, height: 900 })
+  await expect
+    .poll(async () => (await cpuHeader.boundingBox())?.width)
+    .toBeGreaterThan(cpuWidth)
+  expect((await nameHeader.boundingBox())?.width).toBeCloseTo(nameWidth, 0)
+  expect((await netHeader.boundingBox())?.width).toBeCloseTo(netWidth, 0)
+  expect((await storageHeader.boundingBox())?.width).toBeCloseTo(
+    (await cpuHeader.boundingBox())!.width,
+    0
+  )
+  await expect(cpuHeader).toHaveCSS('text-align', 'start')
+  await expect(storageHeader).toHaveCSS('text-align', 'start')
+  await expect(netHeader).toHaveCSS('text-align', 'end')
+  await expect(table.getByRole('columnheader', { name: 'Uptime' })).toHaveCSS(
+    'text-align',
+    'end'
+  )
+  expect((await netHeader.boundingBox())!.x).toBeGreaterThan(
+    (await storageHeader.boundingBox())!.x
+  )
+  const lastAction = row.getByRole('button', { name: 'Delete server' })
+  for (const [width, height] of [
+    [1440, 900],
+    [1024, 768],
+    [768, 1024],
+    [844, 390],
+    [390, 844],
+    [320, 740],
+  ]) {
+    await page.setViewportSize({ width, height })
+    await documentFits(page)
+    await expect(
+      row.getByText(ip, { exact: true }).filter({ visible: true })
+    ).toBeVisible()
+    await lastAction.scrollIntoViewIfNeeded()
+    await expect(lastAction).toBeInViewport()
+  }
+  const enlargedText = await page.addStyleTag({
+    content: 'html { font-size: 200%; }',
+  })
+  await documentFits(page)
+  expect(
+    await table.evaluate((region) => region.scrollWidth > region.clientWidth)
+  ).toBe(true)
+  await lastAction.scrollIntoViewIfNeeded()
+  await expect(lastAction).toBeInViewport()
+  await expect(
+    row.getByRole('button', { name: 'View server alerts' })
+  ).toBeInViewport()
+  const dot = row.getByRole('img', { name: 'Online' })
+  expect(
+    await dot.evaluate((item) => {
+      const link = item.nextElementSibling
+      return (
+        link?.tagName === 'A' &&
+        item.getBoundingClientRect().right <= link.getBoundingClientRect().left
+      )
+    })
+  ).toBe(true)
+  const rateIcons = row
+    .getByRole('cell', { name: /Receive.*Transmit/ })
+    .locator('svg')
+  expect(
+    await rateIcons.evaluateAll(([receive, transmit]) => {
+      const upper = receive.parentElement?.getBoundingClientRect()
+      const lower = transmit.parentElement?.getBoundingClientRect()
+      return (
+        !!upper &&
+        !!lower &&
+        Math.abs(upper.right - lower.right) < 1 &&
+        upper.bottom <= lower.top &&
+        [receive, transmit].every((icon) => {
+          const rate = icon.nextElementSibling?.getBoundingClientRect()
+          return !!rate && rate.right <= icon.getBoundingClientRect().left
+        })
+      )
+    })
+  ).toBe(true)
+  const bars = row.locator('.utilization-fill')
+  await expect(bars).toHaveCount(3)
+  const [cpuWidths, ...otherWidths] = await bars.evaluateAll((fills) =>
+    fills.map((fill) => [
+      fill.closest('td')!.getBoundingClientRect().width,
+      fill.parentElement!.getBoundingClientRect().width,
+    ])
+  )
+  for (const [columnWidth, barWidth] of otherWidths) {
+    expect(columnWidth).toBeCloseTo(cpuWidths[0], 1)
+    expect(barWidth).toBeCloseTo(cpuWidths[1], 1)
+  }
+  const uptime = row.getByText('12345d 23h', { exact: true })
+  await expect(uptime).toHaveCSS('text-align', 'end')
+  expect(
+    await uptime.evaluate(
+      (value) =>
+        value.scrollWidth <= value.clientWidth &&
+        value.getBoundingClientRect().height <=
+          parseFloat(getComputedStyle(value).lineHeight) + 1
+    )
+  ).toBe(true)
+  expect(
+    await bars.evaluateAll((fills) =>
+      fills.every((fill) => {
+        const track = fill.parentElement
+        const value = track?.previousElementSibling
+        const detail = track?.nextElementSibling
+        if (
+          !track ||
+          !value ||
+          value.previousElementSibling ||
+          detail?.nextElementSibling
+        )
+          return false
+        const trackBounds = track.getBoundingClientRect()
+        const valueBounds = value.getBoundingClientRect()
+        return (
+          trackBounds.width > 0 &&
+          valueBounds.bottom <= trackBounds.top &&
+          (!detail ||
+            detail.getBoundingClientRect().top >= trackBounds.bottom) &&
+          [value, ...(detail ? [detail] : [])].every(
+            (line) =>
+              line.getBoundingClientRect().height <=
+              parseFloat(getComputedStyle(line).lineHeight) + 1
+          )
+        )
+      })
+    )
+  ).toBe(true)
+  expect(
+    await row
+      .locator('td:visible')
+      .evaluateAll((cells) =>
+        cells.every((cell) => cell.scrollWidth <= cell.clientWidth + 1)
+      )
+  ).toBe(true)
+
+  await page.getByRole('button', { name: 'View', exact: true }).click()
+  await page.getByRole('menuitemradio', { name: 'Grid' }).click()
+  const grid = page.getByRole('region', { name: 'Servers grid' })
+  const cards = grid.getByRole('article')
+  await expect(cards).toHaveCount(3)
+  await documentFits(page)
+  expect(
+    await cards.evaluateAll((items) =>
+      items.every((item) => item.scrollWidth <= item.clientWidth + 1)
+    )
+  ).toBe(true)
+  const cardPositions = () =>
+    cards.evaluateAll((items) =>
+      items.map((item) => {
+        const { x, y } = item.getBoundingClientRect()
+        return { x, y }
+      })
+    )
+  const [firstCard, secondCard] = await cardPositions()
+  expect(secondCard.y).toBeGreaterThan(firstCard.y)
+
+  await enlargedText.evaluate((style) => style.remove())
+  await page.setViewportSize({ width: 1024, height: 768 })
+  await documentFits(page)
+  await expect
+    .poll(async () => {
+      const [first, second, third] = await cardPositions()
+      return (
+        second.x > first.x &&
+        Math.abs(second.y - first.y) < 1 &&
+        third.y > second.y
+      )
+    })
+    .toBe(true)
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await documentFits(page)
+  await expect
+    .poll(async () => {
+      const [first, second, third] = await cardPositions()
+      return (
+        second.x > first.x &&
+        third.x > second.x &&
+        Math.abs(second.y - first.y) < 1 &&
+        Math.abs(third.y - first.y) < 1
+      )
+    })
+    .toBe(true)
+})
+
+test('server details fit long names, addresses, charts, and the time range on narrow screens', async ({
+  page,
+}) => {
+  await signIn(page)
+  const agent = '979ed3da-13f4-448a-b11f-592327debc38'
+  const name = 'edge-server-with-a-long-unbroken-inventory-name-'.repeat(2)
+  const primaryIp = '2001:db8:ffff:ffff:ffff:ffff:ffff:ffff'
+  const addresses = [
+    { interface: 'eth0', address: primaryIp },
+    { interface: 'docker0', address: '172.17.0.1' },
+  ]
+  const observed = '2026-08-20T01:00:00Z'
+  const storagePath = '/mnt/' + 'long-storage-volume-'.repeat(9)
+  const filesystems = [
+    { path: '/', capacity: 1e12, used: 380e9, available: 600e9 },
+    { path: storagePath, capacity: 4e12, used: 2e12, available: 2e12 },
+  ]
+  const memory = { used: 1024, capacity: 2048 }
+  const load = { one_minute: 0.78, five_minutes: 1.03, fifteen_minutes: 0.65 }
+  const containerName = 'worker-'.repeat(14)
+  const image = 'registry.example.com/' + 'image'.repeat(20)
+  const volume = 'nodeye-data-'.repeat(14)
+  const mountpoint = `/var/lib/docker/volumes/${volume}/_data`
+  const network = 'nodeye-network-'.repeat(14)
+  const networkIpV6 = '2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff'
+  const pools = [
+    { subnet: '172.22.0.0/16', gateway: '172.22.0.1' },
+    {
+      subnet: '2001:db8:aaaa:bbbb:cccc:dddd:eeee:0/112',
+      gateway: '2001:db8:aaaa:bbbb:cccc:dddd:eeee:1',
+    },
+  ]
+  const id = '7'.repeat(64)
+  const chart = {
+    time: observed,
+    cpu: 24,
+    memory,
+    load,
+    bandwidth: { receive_rate: 2048, transmit_rate: 1024 },
+    containers: [
+      [id, containerName, 0.02, 1_000_000, 2048, 1024],
+      ...Array.from({ length: 32 }, (_, index) => [
+        `worker-${index}`,
+        `worker-${index}-with-a-long-unbroken-name`,
+        (index + 3) / 100,
+        1_000_000,
+        2048,
+        1024,
+      ]),
+    ],
+    docker_available: true,
+  }
+
+  await page.routeWebSocket('**/api/v1/live', (socket) => {
+    socket.onMessage((raw) => {
+      const request = JSON.parse(String(raw))
+      const replyId = request.id
+      if (request.op === 'docker_inventory') {
+        const names: Record<string, string> = {
+          images: image,
+          volumes: volume,
+          networks: network,
+        }
+        socket.send(
+          JSON.stringify({
+            id: replyId,
+            type: 'reply',
+            ok: true,
+            data: {
+              limited: false,
+              items: [
+                {
+                  id: `sha256:${id}`,
+                  name: names[request.kind],
+                  driver: 'local',
+                  scope: 'local',
+                  size: 123_456_789,
+                  unused: request.kind === 'images',
+                  containers: [containerName, 'another-container'],
+                  mountpoint,
+                  pools: request.kind === 'networks' ? pools : undefined,
+                },
+                ...Array.from(
+                  { length: request.kind === 'networks' ? 0 : 10 },
+                  (_, index) => ({
+                    id: String(index),
+                    name: `resource-${index}`,
+                    driver: 'local',
+                    scope: 'local',
+                    size: 1024,
+                    update_available: request.kind === 'images' && index === 0,
+                  })
+                ),
+              ],
+            },
+          })
+        )
+        return
+      }
+      socket.send(
+        JSON.stringify({
+          id: replyId,
+          type: 'reply',
+          ok: true,
+          data:
+            request.op === 'chart_history'
+              ? {
+                  start: Date.parse(observed) - 60_000,
+                  end: Date.parse(observed),
+                  step: 1,
+                  frames: [
+                    ...[3, 2, 1].map((seconds) => ({
+                      ...chart,
+                      cpu: chart.cpu - seconds,
+                      time: new Date(
+                        Date.parse(observed) - seconds * 1000
+                      ).toISOString(),
+                    })),
+                    chart,
+                  ],
+                }
+              : {
+                  servers: [
+                    {
+                      id: agent,
+                      name,
+                      enabled: true,
+                      online: true,
+                      last_seen_at: observed,
+                      host: { name, os: 'Linux', engine: '29.0', cpus: 4 },
+                      agent_version: '1.0.0',
+                      containers: 11,
+                    },
+                  ],
+                  detail: {
+                    metrics: { cpu: 24, memory, addresses, load, filesystems },
+                    observed_at: observed,
+                  },
+                  grpc_traffic: {
+                    received_bytes: 4567890,
+                    sent_bytes: 123456789,
+                  },
+                  chart,
+                  time_zone: 'Asia/Manila',
+                  docker_summary: {
+                    running: 10,
+                    total: 11,
+                    images: {
+                      unused: 22,
+                      reclaimable_bytes: 2_600_000_000,
+                      reclaimable_max_bytes: 2_700_000_000,
+                    },
+                    volumes: { unused: 3, reclaimable_bytes: 0 },
+                    updates: 0,
+                    updates_checked_at: '2026-08-19T23:58:12Z',
+                  },
+                  auto_updates: {
+                    enabled: true,
+                    scheduled_at: '03:00',
+                    containers: [containerName],
+                  },
+                  origin: 'http://127.0.0.1:44100',
+                  controls: true,
+                  recreate: true,
+                  prune: true,
+                  containers: [
+                    {
+                      id,
+                      agent,
+                      name: containerName,
+                      addresses: [
+                        { ip: '172.22.0.2', network: 'bridge' },
+                        { ip: networkIpV6, network },
+                      ],
+                      ports: [
+                        { ip: '0.0.0.0', port: 443 },
+                        { ip: '0.0.0.0', port: 8080 },
+                        { ip: '10.5.0.59', port: 4000 },
+                      ],
+                      image,
+                      image_update: true,
+                      state: 'running',
+                      health: 'healthy',
+                      fresh: true,
+                    },
+                    ...Array.from({ length: 10 }, (_, index) => ({
+                      id: String(index),
+                      agent,
+                      name: `container-${index}`,
+                      image: `image-${index}`,
+                      state: 'running',
+                      fresh: true,
+                    })),
+                  ],
+                },
+        })
+      )
+    })
+  })
+
+  await page.goto(`/servers/${agent}`)
+  const heading = page.getByRole('heading', { name, exact: true })
+  await heading.waitFor()
+  const tabs = page.getByRole('tablist', { name: 'Server details' })
+  async function tabsFit() {
+    await expect
+      .poll(() =>
+        tabs.evaluate((list) => {
+          const bounds = list.getBoundingClientRect()
+          return [...list.querySelectorAll('[role=tab]')].every((tab) => {
+            const box = tab.getBoundingClientRect()
+            return (
+              box.left >= bounds.left &&
+              box.right <= bounds.right + 1 &&
+              tab.scrollWidth <= tab.clientWidth + 1
+            )
+          })
+        })
+      )
+      .toBe(true)
+  }
+  const chartCard = (title: string) =>
+    page.locator('[data-slot=card]').filter({
+      has: page.getByRole('heading', { name: title, exact: true }),
+    })
+  const loadChart = chartCard('Load average')
+  const storageChart = chartCard('Storage')
+  const dockerStats = page.getByRole('region', { name: 'Docker statistics' })
+  const statFooters = dockerStats.locator('[data-slot=card-content] p + p')
+  await loadChart.locator('.recharts-surface').waitFor()
+  await storageChart.locator('.recharts-pie-sector').first().waitFor()
+  for (const [width, height] of [
+    [320, 740],
+    [390, 844],
+    [768, 1024],
+    [1024, 768],
+    [1440, 900],
+    [844, 390],
+  ]) {
+    await page.setViewportSize({ width, height })
+    await documentFits(page)
+    await tabsFit()
+    await expect
+      .poll(() =>
+        statFooters.evaluateAll((footers) =>
+          footers.every(
+            (footer) => footer.scrollWidth <= footer.clientWidth + 1
+          )
+        )
+      )
+      .toBe(true)
+  }
+
+  async function imageIdFits(label: Locator) {
+    await expect(label).toHaveCSS('white-space', 'nowrap')
+    await expect(label).toHaveCSS('text-overflow', 'ellipsis')
+    expect(
+      await label.evaluate((node) => node.scrollWidth > node.clientWidth)
+    ).toBe(true)
+    await label.scrollIntoViewIfNeeded()
+    await label.focus()
+    const tooltip = page.getByRole('tooltip', { name: `sha256:${id}` })
+    await expect(tooltip).toBeInViewport()
+    await documentFits(page)
+    await page.keyboard.press('Escape')
+  }
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const storageBox = (await storageChart.boundingBox())!
+  const loadBox = (await loadChart.boundingBox())!
+  expect(storageBox.x + storageBox.width).toBeLessThan(loadBox.x)
+  expect(Math.abs(storageBox.y - loadBox.y)).toBeLessThan(1)
+  expect(Math.abs(storageBox.width - loadBox.width)).toBeLessThan(1)
+
+  async function hoverMetric(title: string) {
+    const plot = chartCard(title).locator('.recharts-cartesian-grid')
+    await plot.scrollIntoViewIfNeeded()
+    const box = (await plot.boundingBox())!
+    await page.mouse.move(box.x + box.width - 12, box.y + box.height / 2)
+    return box
+  }
+
+  const metrics = page.getByRole('dialog', { name: 'Docker CPU usage' })
+  for (const [width, height] of [
+    [1440, 900],
+    [390, 740],
+  ]) {
+    await page.setViewportSize({ width, height })
+    const box = await hoverMetric('Docker CPU usage')
+    await expect(metrics).toBeVisible()
+    await expect(metrics).toBeInViewport({ ratio: 0.99 })
+    const popoverBox = (await metrics.boundingBox())!
+    const cardBox = (await chartCard('Docker CPU usage').boundingBox())!
+    expect(popoverBox.height).toBeGreaterThan(box.height)
+    expect(
+      popoverBox.y < cardBox.y ||
+        popoverBox.y + popoverBox.height > cardBox.y + cardBox.height
+    ).toBe(true)
+    await page.mouse.move(
+      popoverBox.x + popoverBox.width / 2,
+      popoverBox.y + popoverBox.height / 2
+    )
+    await page.mouse.wheel(0, 1500)
+    await expect(
+      metrics.getByText(containerName, { exact: true })
+    ).toBeInViewport()
+    await documentFits(page)
+    await page.keyboard.press('Escape')
+    await expect(metrics).toBeHidden()
+    await page.mouse.move(0, 0)
+  }
+  await page.setViewportSize({ width: 1440, height: 900 })
+
+  for (const title of [
+    'CPU usage',
+    'Memory usage',
+    'Docker memory usage',
+    'Load average',
+    'Bandwidth',
+    'Docker network I/O',
+  ]) {
+    await hoverMetric(title)
+    await expect(page.getByRole('dialog', { name: title })).toBeInViewport({
+      ratio: 0.99,
+    })
+    await page.mouse.move(0, 0)
+  }
+
+  await tabs.getByRole('tab', { name: 'Containers' }).click()
+  const desktopContainers = page.getByRole('region', {
+    name: 'Docker container inventory',
+  })
+  await expect(desktopContainers).toBeVisible()
+  expect(
+    await desktopContainers.evaluate(
+      (node) => node.scrollWidth <= node.clientWidth + 1
+    )
+  ).toBe(true)
+
+  await tabs.getByRole('tab', { name: 'Storage', exact: true }).click()
+  const desktopStorage = page.getByRole('table', {
+    name: 'Mounted storage metrics',
+  })
+  await expect(desktopStorage).toBeVisible()
+  await documentFits(page)
+  await tabs.getByRole('tab', { name: 'Volumes' }).click()
+  const volumeTable = page.getByRole('table', { name: 'Docker volumes' })
+  await expect(volumeTable.getByText(volume, { exact: true })).toBeVisible()
+  const nameAndPathWidth = await volumeTable
+    .getByRole('columnheader', { name: /^(Name|Path)$/ })
+    .evaluateAll((columns) =>
+      columns.reduce(
+        (width, column) => width + column.getBoundingClientRect().width,
+        0
+      )
+    )
+  expect(nameAndPathWidth).toBeGreaterThan(
+    (await volumeTable.boundingBox())!.width / 2
+  )
+  await documentFits(page)
+
+  await tabs.getByRole('tab', { name: 'Images' }).click()
+  const imageTable = page.getByRole('table', { name: 'Docker images' })
+  await expect(
+    imageTable.getByRole('columnheader', { name: 'Image ID' })
+  ).toBeVisible()
+  await imageIdFits(
+    imageTable
+      .getByRole('cell', { name: `sha256:${id}`, exact: true })
+      .getByText(`sha256:${id}`, { exact: true })
+  )
+
+  await page.setViewportSize({ width: 320, height: 740 })
+  await page.addStyleTag({ content: 'html { font-size: 200%; }' })
+  await tabs.getByRole('tab', { name: 'Dashboard' }).click()
+  const stackedStorageBox = (await storageChart.boundingBox())!
+  const stackedLoadBox = (await loadChart.boundingBox())!
+  expect(stackedStorageBox.y + stackedStorageBox.height).toBeLessThan(
+    stackedLoadBox.y
+  )
+  await tabs.getByRole('tab', { name: 'Storage', exact: true }).click()
+  const storageList = page.getByRole('list', {
+    name: 'Mounted storage metrics',
+  })
+  const storageListBox = (await storageList.boundingBox())!
+  expect(storageListBox.x + storageListBox.width).toBeLessThanOrEqual(321)
+  const storageMount = storageList.getByRole('heading', {
+    name: storagePath,
+    exact: true,
+  })
+  expect(
+    await storageMount.evaluate(
+      (node) => node.scrollWidth <= node.clientWidth + 1
+    )
+  ).toBe(true)
+  await documentFits(page)
+  await tabsFit()
+  expect(
+    await heading.evaluate(
+      (element) => element.scrollWidth <= element.clientWidth + 1
+    )
+  ).toBe(true)
+  await tabs.getByRole('tab', { name: 'Containers' }).click()
+  const table = page.getByRole('region', { name: 'Docker container inventory' })
+  const tableBox = await table.boundingBox()
+  expect((tableBox?.x || 0) + (tableBox?.width || 0)).toBeLessThanOrEqual(321)
+  const containerIp = table.getByText(networkIpV6, { exact: true })
+  await containerIp.scrollIntoViewIfNeeded()
+  expect(
+    await containerIp.evaluate(
+      (node) => node.scrollWidth <= node.clientWidth + 1
+    )
+  ).toBe(true)
+  await documentFits(page)
+  const updateIcon = table.getByRole('img', { name: 'Image update available' })
+  await updateIcon.scrollIntoViewIfNeeded()
+  await expect(updateIcon).toBeInViewport()
+  const imageLabel = table.getByText(image, { exact: true })
+  await expect(imageLabel).toHaveCSS('white-space', 'nowrap')
+  await expect(imageLabel).toHaveCSS('text-overflow', 'ellipsis')
+  expect(
+    await imageLabel.evaluate(
+      (element) => element.scrollWidth > element.clientWidth
+    )
+  ).toBe(true)
+  await imageLabel.scrollIntoViewIfNeeded()
+  await imageLabel.focus()
+  const imageTooltip = page.getByRole('tooltip', { name: image })
+  await expect(imageTooltip).toBeInViewport()
+  await page.keyboard.press('Escape')
+
+  await table
+    .getByRole('button', { name: `Actions for ${containerName}` })
+    .click()
+  const menu = await page.getByRole('menu').boundingBox()
+  expect(menu?.x).toBeGreaterThanOrEqual(0)
+  expect((menu?.x || 0) + (menu?.width || 0)).toBeLessThanOrEqual(321)
+  await page.keyboard.press('Escape')
+
+  async function paginationFits(heading: string, pageCount = 2) {
+    const pagination = page.getByRole('navigation', {
+      name: `Docker ${heading} pages`,
+    })
+    await expect(pagination.getByText(`Page 1 of ${pageCount}`)).toBeVisible()
+    await expect
+      .poll(() =>
+        pagination.evaluate((nav) =>
+          Array.from(nav.querySelectorAll('span, button')).every((node) => {
+            const bounds = node.getBoundingClientRect()
+            return (
+              bounds.left >= 0 &&
+              bounds.right <= innerWidth + 1 &&
+              node.scrollWidth <= node.clientWidth + 1
+            )
+          })
+        )
+      )
+      .toBe(true)
+  }
+  await paginationFits('container')
+
+  for (const [tab, text] of [
+    ['Volumes', volume],
+    ['Images', image],
+    ['Networks', network],
+  ]) {
+    await tabs.getByRole('tab', { name: tab }).click()
+    const value = page
+      .getByRole('table', { name: `Docker ${tab.toLowerCase()}` })
+      .getByText(text, { exact: true })
+    await expect(value).toBeVisible()
+    await documentFits(page)
+    expect(
+      await value.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)
+    ).toBe(true)
+    await paginationFits(tab.toLowerCase(), tab === 'Networks' ? 1 : 2)
+    if (tab === 'Networks') {
+      const networkTable = page.getByRole('table', { name: 'Docker networks' })
+      for (const { subnet } of pools) {
+        const cell = networkTable.getByText(subnet, { exact: true })
+        expect(
+          await cell.evaluate(
+            (node) => node.scrollWidth <= node.clientWidth + 1
+          )
+        ).toBe(true)
+      }
+    }
+    if (tab !== 'Networks') {
+      const row = page.getByRole('row').filter({
+        has: page.getByText(text, { exact: true }),
+      })
+      const size = row.getByRole('cell', { name: '123.5 MB', exact: true })
+      await expect(size).toBeVisible()
+      expect(
+        await size.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)
+      ).toBe(true)
+      if (tab === 'Images') {
+        const update = page.getByRole('button', {
+          name: 'Pull update for resource-0',
+        })
+        await update.scrollIntoViewIfNeeded()
+        await expect(update).toBeInViewport()
+        await imageIdFits(
+          row
+            .getByText(`sha256:${id}`, { exact: true })
+            .filter({ visible: true })
+        )
+        const badge = row.getByText('Unused', { exact: true })
+        await badge.scrollIntoViewIfNeeded()
+        await expect(badge).toBeInViewport()
+        expect(
+          await badge.evaluate(
+            (node) => node.scrollWidth <= node.clientWidth + 1
+          )
+        ).toBe(true)
+      }
+    }
+    if (tab === 'Volumes') {
+      const names = page
+        .getByRole('table', { name: 'Docker volumes' })
+        .getByRole('listitem')
+      const first = (await names.first().boundingBox())!
+      const second = (await names.last().boundingBox())!
+      expect(second.y).toBeGreaterThanOrEqual(first.y + first.height - 1)
+      expect(
+        await names
+          .first()
+          .evaluate((node) => node.scrollWidth <= node.clientWidth + 1)
+      ).toBe(true)
+      const path = page.getByRole('cell', { name: mountpoint, exact: true })
+      expect(
+        await path.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)
+      ).toBe(true)
+    }
+  }
+
+  await tabs.getByRole('tab', { name: 'Settings' }).click()
+  const installation = page.getByRole('tabpanel', { name: 'Settings' })
+  const saveSettings = installation.getByRole('button', {
+    name: 'Save update settings',
+  })
+  await saveSettings.scrollIntoViewIfNeeded()
+  await expect(saveSettings).toBeInViewport()
+  const containerChoice = installation.getByRole('checkbox', {
+    name: containerName,
+  })
+  const choiceLabel = containerChoice.locator('..')
+  expect(
+    await choiceLabel.evaluate(
+      (node) => node.scrollWidth <= node.clientWidth + 1
+    )
+  ).toBe(true)
+  await documentFits(page)
+  for (const method of ['Docker run', 'Docker Compose']) {
+    await copyBlockFits(installation, method)
+    await documentFits(page)
+  }
+
+  await tabs.getByRole('tab', { name: 'Dashboard' }).click()
+  await page.getByRole('combobox', { name: 'Chart range' }).click()
+  const ranges = await page.getByRole('listbox').boundingBox()
+  expect(ranges?.x).toBeGreaterThanOrEqual(0)
+  expect((ranges?.x || 0) + (ranges?.width || 0)).toBeLessThanOrEqual(321)
+  await page.keyboard.press('Escape')
+
+  const ip = await page.getByText(primaryIp, { exact: true }).boundingBox()
+  expect(ip?.x).toBeGreaterThanOrEqual(0)
+  expect((ip?.x || 0) + (ip?.width || 0)).toBeLessThanOrEqual(321)
+
+  const actions = page.getByRole('button', { name: 'Server actions' })
+  await actions.click()
+  await page.getByRole('menuitem', { name: 'Prune Docker' }).click()
+  const prune = page.getByRole('alertdialog', { name: 'Prune Docker?' })
+  await expect(prune).toBeVisible()
+  const pruneBox = (await prune.boundingBox())!
+  expect(pruneBox.x).toBeGreaterThanOrEqual(0)
+  expect(pruneBox.x + pruneBox.width).toBeLessThanOrEqual(321)
+  const pruneButton = prune.getByRole('button', { name: 'Prune Docker' })
+  await pruneButton.scrollIntoViewIfNeeded()
+  await expect(pruneButton).toBeInViewport()
+  await documentFits(page)
+  await prune.getByRole('button', { name: 'Cancel' }).click()
+
+  await actions.click()
+  const serverMenu = await page.getByRole('menu').boundingBox()
+  expect(serverMenu?.x).toBeGreaterThanOrEqual(0)
+  expect((serverMenu?.x || 0) + (serverMenu?.width || 0)).toBeLessThanOrEqual(
+    321
+  )
+  await page.getByRole('menuitem', { name: 'Edit server' }).click()
+  const edit = page.getByRole('dialog', { name: 'Edit server' })
+  await edit.waitFor()
+  await documentFits(page)
+  const editBox = await edit.boundingBox()
+  expect(editBox?.x).toBeGreaterThanOrEqual(0)
+  expect((editBox?.x || 0) + (editBox?.width || 0)).toBeLessThanOrEqual(321)
+})
+
+test('account forms and the profile menu fit at enlarged text sizes', async ({
+  page,
+}) => {
+  await signIn(page)
+  await page.goto('/account')
+  const buttons = ['Save display name', 'Change password']
+
+  for (const [width, height, fontSize] of [
+    [1440, 900, 100],
+    [1024, 768, 100],
+    [768, 1024, 100],
+    [844, 390, 200],
+    [390, 740, 100],
+    [320, 740, 200],
+  ]) {
+    await page.setViewportSize({ width, height })
+    await page.evaluate((size) => {
+      document.documentElement.style.fontSize = `${size}%`
+    }, fontSize)
+    for (const name of buttons) {
+      const button = page.getByRole('button', { name, exact: true })
+      await button.scrollIntoViewIfNeeded()
+      const bounds = (await button.boundingBox())!
+      expect(bounds.x).toBeGreaterThanOrEqual(0)
+      expect(bounds.x + bounds.width).toBeLessThanOrEqual(width + 1)
+      expect(
+        await button.evaluate(
+          (node) => node.scrollWidth <= node.clientWidth + 1
+        )
+      ).toBe(true)
+    }
+    await documentFits(page)
+  }
+
+  await page.getByRole('button', { name: /Profile menu for/ }).click()
+  const menu = page.getByRole('menu')
+  const bounds = (await menu.boundingBox())!
+  expect(bounds.x).toBeGreaterThanOrEqual(0)
+  expect(bounds.x + bounds.width).toBeLessThanOrEqual(321)
+  await expect(menu.getByRole('menuitem', { name: 'Account' })).toBeInViewport()
+})
+
+test('general settings and the timezone picker fit at enlarged text sizes', async ({
+  page,
+}) => {
+  await signIn(page)
+  await page.routeWebSocket('**/api/v1/live', (socket) => {
+    socket.onMessage((raw) => {
+      const { id, op } = JSON.parse(String(raw))
+      const data =
+        op === 'time_zones'
+          ? ['UTC', 'America/Argentina/ComodRivadavia']
+          : {
+              general: {
+                time_zone: 'UTC',
+                image_update_checker: true,
+                audit_retention_days: 90,
+                alert_retention_days: 90,
+              },
+            }
+      socket.send(JSON.stringify({ id, type: 'reply', ok: true, data }))
+    })
+  })
+  await page.goto('/settings')
+  const trigger = page.getByRole('button', { name: 'Timezone' })
+  for (const [width, height] of [
+    [320, 740],
+    [844, 390],
+    [1440, 900],
+  ]) {
+    await page.setViewportSize({ width, height })
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = '200%'
+    })
+    await trigger.click()
+    const dialog = page.getByRole('dialog', { name: 'Choose a timezone' })
+    const option = dialog.getByRole('button', {
+      name: 'America/Argentina/ComodRivadavia',
+    })
+    await option.scrollIntoViewIfNeeded()
+    await expect(option).toBeInViewport()
+    const bounds = (await dialog.boundingBox())!
+    expect(bounds.x).toBeGreaterThanOrEqual(0)
+    expect(bounds.x + bounds.width).toBeLessThanOrEqual(width + 1)
+    expect(bounds.y).toBeGreaterThanOrEqual(0)
+    expect(bounds.y + bounds.height).toBeLessThanOrEqual(height + 1)
+    expect(
+      await option.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)
+    ).toBe(true)
+    await page.keyboard.press('Escape')
+    await documentFits(page)
+  }
+})
+
+test('audit records and the date filter fit narrow screens and enlarged text', async ({
+  page,
+}) => {
+  await signIn(page)
+  const action = `${'Administrator'.repeat(6)} updated the installation`
+  const address = '2001:db8:1234:5678:aaaa:bbbb:cccc:dddd'
+  await page.routeWebSocket('**/api/v1/live', (socket) => {
+    socket.onMessage((message) => {
+      const { id, op } = JSON.parse(String(message))
+      const data =
+        op === 'audit_log'
+          ? {
+              entries: [
+                {
+                  id: '1',
+                  created_at: '2026-11-24T01:02:03Z',
+                  timestamp: '2026-11-24 09:02:03',
+                  action,
+                  module: 'AUTHENTICATION',
+                  ip_address: address,
+                },
+              ],
+              modules: ['AUTHENTICATION', 'SETTINGS'],
+              next_cursor: 'next',
+              time_zone: 'Asia/Manila',
+              local_date: '2026-11-24',
+            }
+          : {}
+      socket.send(JSON.stringify({ type: 'reply', id, ok: true, data }))
+    })
+  })
+  await page.goto('/audit-logs')
+  const table = page.getByRole('table')
+  await expect(table.getByText(action)).toBeVisible()
+
+  for (const [width, height, fontSize] of [
+    [1440, 900, 100],
+    [1024, 768, 100],
+    [768, 1024, 100],
+    [844, 390, 100],
+    [390, 844, 100],
+    [320, 740, 100],
+    [320, 740, 200],
+  ]) {
+    await page.setViewportSize({ width, height })
+    await page.evaluate((size) => {
+      document.documentElement.style.fontSize = `${size}%`
+    }, fontSize)
+    await documentFits(page)
+    const actionHeader = table.getByRole('columnheader', { name: 'Action' })
+    await expect
+      .poll(
+        () =>
+          actionHeader.evaluate((header) => {
+            const timestamp = header.previousElementSibling!
+            return (
+              header.getBoundingClientRect().width -
+              timestamp.getBoundingClientRect().width
+            )
+          }),
+        {
+          message: `Action is wider than Timestamp at ${width}px with ${fontSize}% text`,
+        }
+      )
+      .toBeGreaterThan(0)
+    if (width >= 1024) {
+      await page.evaluate(() => document.fonts.ready.then(() => undefined))
+      const module = table.getByRole('cell', {
+        name: 'AUTHENTICATION',
+        exact: true,
+      })
+      await expect
+        .poll(() =>
+          module.locator('[data-slot="badge"]').evaluate((badge) => {
+            const label = document.createRange()
+            label.selectNodeContents(badge)
+            return label.getClientRects().length
+          })
+        )
+        .toBe(1)
+    }
+    if (width === 1440) {
+      const timestamp = await table.locator('time').boundingBox()
+      const actionColumn = await actionHeader.boundingBox()
+      expect(actionColumn!.x - (timestamp!.x + timestamp!.width)).toBeLessThan(
+        32
+      )
+    }
+    await expect(
+      table.getByText(address).filter({ visible: true })
+    ).toBeVisible()
+    expect(
+      await table.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)
+    ).toBe(true)
+
+    const from = page.getByRole('button', { name: 'Date and time from' })
+    await from.click()
+    const picker = page.getByRole('dialog', { name: 'Date and time from' })
+    await expect(picker.getByRole('grid')).toBeVisible()
+    const bounds = (await picker.boundingBox())!
+    expect(bounds.x).toBeGreaterThanOrEqual(0)
+    expect(bounds.x + bounds.width).toBeLessThanOrEqual(width + 1)
+    expect(
+      await picker.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)
+    ).toBe(true)
+    await page.keyboard.press('Escape')
+    await expect(picker).toBeHidden()
+  }
+})
+
+test('alert messages, pagination, and settings fit narrow and enlarged layouts', async ({
+  page,
+}) => {
+  await signIn(page)
+  const message = `Storage on ${'mount-point'.repeat(12)} reached 95.0%`
+  const highUsage = { enabled: true, threshold: 95 }
+  await page.routeWebSocket('**/api/v1/live', (socket) => {
+    socket.onMessage((messageReceived) => {
+      const { id, op } = JSON.parse(String(messageReceived))
+      const data =
+        op === 'alert_settings'
+          ? {
+              enabled: true,
+              server_offline: true,
+              cpu: highUsage,
+              memory: { enabled: true, threshold: 90 },
+              storage: highUsage,
+              swap: highUsage,
+              container_unhealthy: true,
+              container_restart: true,
+            }
+          : {
+              alerts: [
+                {
+                  id: 1,
+                  created_at: '2026-11-24T01:02:03Z',
+                  timestamp: '2026-11-24 09:02:03',
+                  message,
+                  source: 'SERVER',
+                },
+              ],
+              next_cursor: null,
+              time_zone: 'Asia/Manila',
+            }
+      socket.send(JSON.stringify({ type: 'reply', id, ok: true, data }))
+    })
+  })
+  await page.goto('/alerts')
+  const table = page.getByRole('table')
+  const messageCell = table.getByRole('cell').filter({ hasText: message })
+  const pagination = page.getByRole('navigation', { name: 'Table pagination' })
+  for (const [width, height, fontSize] of [
+    [1440, 900, 100],
+    [768, 1024, 100],
+    [844, 390, 100],
+    [390, 844, 100],
+    [320, 740, 200],
+  ]) {
+    await page.setViewportSize({ width, height })
+    await page.evaluate((size) => {
+      document.documentElement.style.fontSize = `${size}%`
+    }, fontSize)
+    await expect(messageCell).toBeVisible()
+    await documentFits(page)
+    await expect
+      .poll(() =>
+        messageCell.evaluate((cell) => cell.scrollWidth <= cell.clientWidth + 1)
+      )
+      .toBe(true)
+    await expect
+      .poll(() =>
+        pagination.evaluate((nav) => nav.scrollWidth <= nav.clientWidth + 1)
+      )
+      .toBe(true)
+    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'Alert settings' })
+    await rightDrawerFits(dialog, width, height)
+    const save = dialog.getByRole('button', { name: 'Save settings' })
+    await save.scrollIntoViewIfNeeded()
+    await expect(save).toBeInViewport()
+    await expect
+      .poll(() =>
+        dialog.evaluate((modal) => modal.scrollWidth <= modal.clientWidth + 1)
+      )
+      .toBe(true)
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+  }
+})
+
+test('the unread alerts count fits the sidebar at enlarged text sizes', async ({
+  page,
+}) => {
+  await signIn(page)
+  await page.routeWebSocket('**/api/v1/live', (socket) => {
+    socket.onMessage((message) => {
+      const { id, op } = JSON.parse(String(message))
+      const data =
+        op === 'audit_log'
+          ? { entries: [], modules: [], next_cursor: null }
+          : { unread_alerts: 12345 }
+      socket.send(
+        JSON.stringify({
+          type: 'reply',
+          id,
+          ok: true,
+          data,
+        })
+      )
+    })
+  })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/audit-logs')
+  for (const [width, height] of [
+    [1440, 900],
+    [320, 740],
+  ]) {
+    await page.setViewportSize({ width, height })
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = '200%'
+    })
+    if (width === 320) {
+      await page.getByRole('button', { name: 'Toggle Sidebar' }).click()
+    }
+    const link = page.getByRole('link', { name: /^Alerts,/ })
+    const badge = page.locator('[data-sidebar="menu-badge"]')
+    await expect(badge).toBeVisible()
+    await documentFits(page)
+    await expect
+      .poll(() =>
+        link.getByText('Alerts', { exact: true }).evaluate((label) => {
+          const text = document.createRange()
+          text.selectNodeContents(label)
+          return text.getClientRects().length
+        })
+      )
+      .toBe(1)
+    await expect
+      .poll(async () => {
+        const label = await link
+          .getByText('Alerts', { exact: true })
+          .boundingBox()
+        const count = await badge.boundingBox()
+        if (!label || !count) return false
+        return (
+          label.x + label.width <= count.x && count.x + count.width <= width
+        )
+      })
+      .toBe(true)
+  }
+})
+
+test('uptime list, detail, and monitor drawers fit narrow viewports', async ({
+  page,
+}) => {
+  await signIn(page)
+  const agent = '979ed3da-13f4-448a-b11f-592327debc38'
+  const name = 'private-service-'.repeat(12)
+  const serverName = 'monitoring-agent-'.repeat(6)
+  const probeId = '599cb39a-13c5-408a-b798-fde22875e72c'
+  await page.routeWebSocket('**/api/v1/live', (socket) => {
+    socket.onMessage((raw) => {
+      const { id, op } = JSON.parse(String(raw))
+      const data =
+        op === 'uptime_docker_targets'
+          ? [{ name, state: 'exited' }]
+          : {
+              server_options: [{ id: agent, name: serverName }],
+              uptime_events: [
+                {
+                  probe: probeId,
+                  name,
+                  status: 'down',
+                  observed_at: '2026-11-24T09:11:22Z',
+                  timestamp: '2026-11-24 17:11:22',
+                  message: 'ContainerHealthCheckTimedOut'.repeat(8),
+                },
+              ],
+              uptime_summary: { average_ms: 10, month: 67, year: 89 },
+              history: [
+                {
+                  observed_at: '2026-11-24T09:11:22Z',
+                  timestamp: '2026-11-24 17:11:22',
+                  success: true,
+                  latency_ms: 10,
+                },
+              ],
+              probes: [
+                {
+                  id: probeId,
+                  name,
+                  target: name,
+                  kind: 'docker',
+                  agent_id: agent,
+                  agent_name: serverName,
+                  interval_seconds: 30,
+                  enabled: true,
+                  status: 'maintenance',
+                  maintenance: true,
+                  latency_ms: 10,
+                  availability: 100,
+                  heartbeats: ['up', 'down', 'pending'],
+                },
+                {
+                  id: '28338249-3c75-48bf-a314-381a53c456d7',
+                  name: 'Agent',
+                  target: 'nodeye-agent',
+                  kind: 'docker',
+                  agent_id: agent,
+                  agent_name: serverName,
+                  interval_seconds: 30,
+                  enabled: true,
+                  status: 'maintenance',
+                  maintenance: true,
+                  availability: 0,
+                  heartbeats: Array(24).fill('down'),
+                },
+              ],
+            }
+      socket.send(JSON.stringify({ id, type: 'reply', ok: true, data }))
+    })
+  })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/uptime')
+  const list = page.getByRole('navigation', { name: 'Uptime monitors' })
+  const monitor = list.getByRole('link').filter({ hasText: name })
+  await expect(monitor).toBeVisible()
+  await list
+    .getByRole('checkbox', { name: `Select ${name}`, exact: true })
+    .check()
+  const stats = page.getByLabel('Monitor status counts')
+  const filters = page.getByRole('group', { name: 'Monitor filters' })
+  const search = filters.getByRole('searchbox', { name: 'Search monitors' })
+  const status = filters.getByRole('combobox', {
+    name: 'Filter monitors by status',
+  })
+  await status.click()
+  await page.getByRole('option', { name: 'Silenced' }).click()
+  const pauseSelected = page.getByRole('button', { name: 'Pause selected' })
+  const desktopCards = await Promise.all(
+    (await stats.locator('dt').all()).map((card) => card.boundingBox())
+  )
+  expect(desktopCards).toHaveLength(5)
+  expect(new Set(desktopCards.map((card) => card!.y)).size).toBe(1)
+  const statusBounds = (await status.boundingBox())!
+  const bulkBounds = (await pauseSelected.boundingBox())!
+  const searchBounds = (await search.boundingBox())!
+  const listBounds = (await list.boundingBox())!
+  const eventsBounds = (await page.getByRole('table').boundingBox())!
+  const filtersBounds = (await filters.boundingBox())!
+  expect(searchBounds.x).toBeLessThan(listBounds.x)
+  expect(bulkBounds.x).toBeGreaterThan(eventsBounds.x)
+  expect(filtersBounds.y + filtersBounds.height).toBeLessThan(eventsBounds.y)
+  expect(bulkBounds.y + bulkBounds.height / 2).toBeCloseTo(
+    searchBounds.y + searchBounds.height / 2
+  )
+  expect(bulkBounds.x).toBeGreaterThan(statusBounds.x + statusBounds.width)
+  expect(bulkBounds.y + bulkBounds.height / 2).toBeCloseTo(
+    statusBounds.y + statusBounds.height / 2
+  )
+
+  const viewports = [
+    [1440, 900, 100],
+    [844, 390, 100],
+    [768, 1024, 100],
+    [390, 740, 100],
+    [320, 740, 200],
+  ]
+  for (const [width, height, fontSize] of viewports) {
+    await page.setViewportSize({ width, height })
+    await page.evaluate((size) => {
+      document.documentElement.style.fontSize = `${size}%`
+    }, fontSize)
+    await documentFits(page)
+    const listBounds = (await list.boundingBox())!
+    const actions = (await pauseSelected.boundingBox())!
+    expect(actions.y + actions.height).toBeLessThan(listBounds.y)
+    await expect
+      .poll(() =>
+        list.locator('[data-slot="badge"]').evaluateAll((badges) => {
+          const positions = badges.map((badge) => {
+            const { width } = badge.getBoundingClientRect()
+            const { x } = badge.nextElementSibling!.getBoundingClientRect()
+            return `${width}:${x}`
+          })
+          return badges.length === 2 && new Set(positions).size === 1
+        })
+      )
+      .toBe(true)
+    const [full, sparse] = await list
+      .getByRole('img', { name: /Recent checks/ })
+      .evaluateAll((strips) =>
+        strips.map((strip) =>
+          Array.from(strip.children, (bar) => {
+            const { x, width, height } = bar.getBoundingClientRect()
+            return { x, width, height }
+          })
+        )
+      )
+    expect(full).toHaveLength(24)
+    expect(sparse).toEqual(full)
+    expect(full.every((bar) => bar.width > 0 && bar.height > 0)).toBe(true)
+  }
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = '100%'
+  })
+  await monitor.click()
+  const detail = page.getByRole('region', { name, exact: true })
+  await expect(detail.getByRole('img', { name: /Recent checks/ })).toBeVisible()
+  const heading = (await detail.getByRole('heading', { name }).boundingBox())!
+  const statsBounds = (await stats.boundingBox())!
+  expect(statsBounds.y + statsBounds.height).toBeLessThan(heading.y)
+  const edit = (await detail
+    .getByRole('button', { name: 'Edit' })
+    .boundingBox())!
+  expect(edit.x).toBeGreaterThan(heading.x + heading.width)
+  expect(edit.y + edit.height / 2).toBeCloseTo(heading.y + heading.height / 2)
+  for (const [width, height, fontSize] of viewports) {
+    await page.setViewportSize({ width, height })
+    await page.evaluate((size) => {
+      document.documentElement.style.fontSize = `${size}%`
+    }, fontSize)
+    await documentFits(page)
+  }
+
+  await detail.getByRole('button', { name: 'Edit' }).click()
+  const editor = page.getByRole('dialog', { name: 'Edit monitor' })
+  for (const [width, height, fontSize] of [...viewports, [320, 360, 200]]) {
+    await page.setViewportSize({ width, height })
+    await page.evaluate((size) => {
+      document.documentElement.style.fontSize = `${size}%`
+    }, fontSize)
+    await rightDrawerFits(editor, width, height)
+    await documentFits(page)
+    const footer = editor.locator('[data-slot=sheet-footer]')
+    const nameInput = editor.getByRole('textbox', { name: 'Name', exact: true })
+    const muteLabel = editor.getByText('Mute alerts and events', {
+      exact: true,
+    })
+    await nameInput.scrollIntoViewIfNeeded()
+    const footerBounds = (await footer.boundingBox())!
+    expect(footerBounds.y + footerBounds.height).toBeCloseTo(height)
+    await muteLabel.scrollIntoViewIfNeeded()
+    await expect(muteLabel).toBeInViewport()
+    expect(await footer.boundingBox()).toEqual(footerBounds)
+    for (const label of ['Cancel', 'Save monitor']) {
+      await expect(editor.getByRole('button', { name: label })).toBeInViewport({
+        ratio: 1,
+      })
+    }
+  }
+  await editor.getByRole('button', { name: 'Cancel' }).click()
+  await page.getByRole('button', { name: 'Back to monitors' }).click()
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = '100%'
+  })
+  await page.getByRole('button', { name: 'Add monitor' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Add monitor' })
+  await dialog.getByRole('combobox', { name: 'Monitor type' }).click()
+  await page.getByRole('option', { name: 'Docker container' }).click()
+
+  for (const [width, height, fontSize] of [
+    [1440, 900, 100],
+    [768, 1024, 100],
+    [390, 740, 100],
+    [320, 740, 200],
+  ]) {
+    await page.setViewportSize({ width, height })
+    await page.evaluate((size) => {
+      document.documentElement.style.fontSize = `${size}%`
+    }, fontSize)
+    await documentFits(page)
+    await rightDrawerFits(dialog, width, height)
+    const select = dialog.getByRole('combobox', { name: 'Docker container' })
+    await select.scrollIntoViewIfNeeded()
+    await expect(select).toBeInViewport()
+    await select.click()
+    const option = page.getByRole('option', { name, exact: true })
+    await expect(option).toBeInViewport()
+    expect(
+      await option.evaluate(
+        (element) => element.scrollWidth <= element.clientWidth + 1
+      )
+    ).toBe(true)
+    await option.click()
+    await expect(
+      dialog.getByRole('button', { name: 'Save monitor' })
+    ).toBeInViewport()
+  }
+})

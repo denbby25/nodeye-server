@@ -1,0 +1,14 @@
+services:
+  nodeye-server:
+    environment:
+      NODEYE_SERVER_ORIGIN: ${NODEYE_SERVER_ORIGIN:?Set the public HTTPS origin including its port if needed}
+      NODEYE_SERVER_INSECURE_LOCAL: "false"
+      NODEYE_SERVER_TLS_CERT: /run/nodeye-tls/fullchain.pem
+      NODEYE_SERVER_TLS_KEY: /run/nodeye-tls/privkey.pem
+    ports: !override
+      - "${NODEYE_SERVER_PUBLISH_ADDR:-0.0.0.0}:${NODEYE_SERVER_PUBLISH_PORT:-443}:4100"
+    volumes:
+      - type: bind
+        source: ${NODEYE_SERVER_TLS_DIR:?Set the directory containing fullchain.pem and privkey.pem}
+        target: /run/nodeye-tls
+        read_only: true

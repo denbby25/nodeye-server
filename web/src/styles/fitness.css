@@ -1,0 +1,151 @@
+/* Fit-only additions. Upstream typography, colors, spacing and radii are retained. */
+/* Inter is bundled locally with Fontsource. */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('@fontsource-variable/inter/files/inter-latin-wght-normal.woff2')
+    format('woff2-variations');
+}
+.admin-workspace
+  :where(
+    main,
+    section,
+    article,
+    [data-slot='card'],
+    [data-slot='card-content'],
+    [data-slot='card-header']
+  ) {
+  min-width: 0;
+}
+.admin-workspace
+  :where(
+    h1,
+    h2,
+    h3,
+    p,
+    dd,
+    dt,
+    label,
+    [data-slot='card-title'],
+    [data-slot='card-description']
+  ) {
+  overflow-wrap: anywhere;
+}
+.admin-workspace [data-slot='button']:not([aria-label]),
+[data-slot='alert-dialog-footer'] [data-slot='button'],
+[data-slot='dialog-footer'] [data-slot='button'] {
+  height: auto;
+  min-height: 2.25rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+[data-slot='dialog-content'],
+[data-slot='alert-dialog-content'],
+[data-slot='sheet-content'] {
+  overflow-wrap: anywhere;
+  max-height: calc(100dvh - 2rem);
+  overflow-y: auto;
+}
+[data-slot='sheet-content'] {
+  max-height: 100dvh;
+}
+[data-slot='select-content'],
+[data-slot='dropdown-menu-content'] {
+  max-width: calc(100vw - 2rem);
+}
+[data-slot='select-trigger'] {
+  height: auto;
+  min-height: 2.25rem;
+}
+[data-slot='select-trigger'] [data-slot='select-value'] {
+  white-space: normal;
+  text-align: start;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+[data-slot='table-head'],
+[data-slot='table-cell'] {
+  overflow-wrap: anywhere;
+}
+[data-sonner-toast] {
+  overflow-wrap: anywhere;
+}
+.admin-workspace [data-slot='sidebar-menu-button'] {
+  min-height: 2rem;
+  height: auto;
+}
+.admin-workspace [data-slot='sidebar-menu-button'][data-size='lg'] {
+  min-height: 3rem;
+}
+.admin-workspace [data-slot='sidebar-menu-button'] > span:last-child {
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+}
+.admin-workspace .recharts-responsive-container {
+  min-width: 0 !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+.admin-workspace [data-actions] > div {
+  flex-wrap: wrap;
+}
+[data-slot='table-head'] {
+  white-space: normal;
+}
+
+.admin-workspace [data-slot='button']:not([aria-label]) {
+  max-width: 100%;
+}
+
+.admin-workspace [data-slot='tabs-list'] {
+  display: inline-flex;
+  flex-wrap: wrap;
+  height: auto;
+  max-width: 100%;
+}
+
+.admin-workspace [data-slot='tabs-trigger'] {
+  min-width: 0;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.admin-workspace [data-slot='table'] :is(th, td) {
+  padding-inline: min(0.5rem, 8px);
+}
+
+.admin-workspace [data-slot='table'] :is(th, td):first-child {
+  padding-inline-start: min(1rem, 16px);
+}
+
+[data-sidebar='sidebar'][data-mobile='true'] {
+  max-width: calc(100vw - 16px);
+}
+
+.admin-workspace [data-slot='sidebar-trigger'] {
+  padding-inline: 0;
+  min-width: 1.75rem;
+}
+
+.admin-workspace [data-slot='switch'] {
+  width: 32px;
+  height: min(1.15rem, 19px);
+}
+
+.admin-workspace [data-slot='switch-thumb'] {
+  width: 16px;
+  height: 16px;
+}

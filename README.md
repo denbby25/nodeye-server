@@ -1,0 +1,93 @@
+# Nodeye Server
+
+Nodeye Server is the self-hosted instance of [Nodeye](https://nodeye.app/). It provides the monitoring dashboard, agent enrollment, uptime checks, alerts, and audit history for your infrastructure.
+
+Visit [nodeye.app](https://nodeye.app/) for the hosted service.
+
+## Install with Docker
+
+The image serves the console and API on port 4100 over HTTP by default. Keep the data volume when replacing the container so setup, sessions, agent enrollments, and history are retained.
+
+### Docker run
+
+```sh
+docker run -d --name nodeye-server --restart unless-stopped \
+  -p 4100:4100 \
+  -v nodeye-server-data:/var/lib/nodeye \
+  ghcr.io/denbby25/nodeye-server:latest
+
+docker logs -f nodeye-server
+```
+
+Open `http://127.0.0.1:4100` and complete setup. Enter the operator name and password on the first visit. Later sign-ins require only the password.
+
+For agents on other hosts, set `NODEYE_SERVER_ORIGIN` to the address they can reach. To use HTTPS, use an HTTPS origin and provide a certificate chain and private key with `NODEYE_SERVER_TLS_CERT` and `NODEYE_SERVER_TLS_KEY`. The container user needs read access to both files.
+
+### Docker Compose
+
+Save this as `compose.yaml`.
+
+```yaml
+services:
+  server:
+    image: ghcr.io/denbby25/nodeye-server:latest
+    container_name: nodeye-server
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4100:4100"
+    volumes:
+      - nodeye-server-data:/var/lib/nodeye
+
+volumes:
+  nodeye-server-data:
+    name: nodeye-server-data
+```
+
+```sh
+docker compose up -d
+docker compose logs -f server
+```
+
+Set `NODEYE_SERVER_ORIGIN` to the origin you use to reach the server, and publish the port on that interface. The image accepts plain HTTP for self-hosted use; use HTTPS when the console is reachable outside a trusted network.
+
+Use a numbered image tag such as `1.0.0` to pin the installation to that release. See the [installation guide](docs/installation.md) for HTTPS, storage, backups, and source builds.
+
+### Basic Docker environment variables
+
+| Variable                        | Value or default                                                                          |
+| ------------------------------- | ----------------------------------------------------------------------------------------- |
+| `NODEYE_SERVER_ORIGIN`          | Public origin used for setup links and enrollment commands. Defaults to `http://127.0.0.1:4100`. |
+| `NODEYE_SERVER_ADDR`            | Listen address. The image uses `0.0.0.0:4100`.                                            |
+| `NODEYE_SERVER_TLS_CERT`        | PEM certificate chain for HTTPS.                                                          |
+| `NODEYE_SERVER_TLS_KEY`         | PEM private key for HTTPS.                                                                |
+| `NODEYE_SERVER_DATABASE_PATH`   | System SQLite file. The image uses `/var/lib/nodeye/server.sqlite3`.                      |
+| `NODEYE_SERVER_ALLOWED_ORIGINS` | Set to `*` to accept the dashboard from other hostnames. Defaults to the configured origin. |
+| `NODEYE_LOG_LEVEL`              | Defaults to `info`. Use `debug` for diagnostics.                                          |
+
+See the [configuration reference](docs/configuration.md) for all settings.
+
+## Connect agents
+
+Add a server in the console and run [Nodeye Agent](https://github.com/denbby25/nodeye-agent) on the host. The console generates the enrollment command with the server URL and token. The agent opens an outbound connection, so no inbound agent ports are required.
+
+See [agent operation](docs/operation.md#agents) for enrollment and monitoring behavior.
+
+## Run locally in Docker
+
+To use a local image, build it from this checkout and replace the GHCR image name in either example with `nodeye-server:local`.
+
+```sh
+docker build -t nodeye-server:local .
+```
+
+## Documentation
+
+- [Installation](docs/installation.md)
+- [Configuration](docs/configuration.md)
+- [Operation](docs/operation.md)
+- [Reporting a security issue](SECURITY.md)
+- [Building and contributing](CONTRIBUTING.md)
+
+## License
+
+Available under the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option.

@@ -1,0 +1,276 @@
+@import '../../styles/index.css';
+@import '../../styles/fitness.css';
+
+@source './';
+@source '../../components';
+
+/* Dockby's green, gold, red and blue status families, with readable text shades. */
+:root {
+  --monitoring-success-bg: #f6ffed;
+  --monitoring-success-border: #b7eb8f;
+  --monitoring-success-text: #237804;
+  --monitoring-warning-bg: #fffbe6;
+  --monitoring-warning-border: #ffe58f;
+  --monitoring-warning-text: #874d00;
+  --monitoring-usage-amber: #c46a06;
+  --monitoring-danger-bg: #fff1f0;
+  --monitoring-danger-border: #ffa39e;
+  --monitoring-danger-text: #a8071a;
+  --monitoring-info-bg: #e6f4ff;
+  --monitoring-info-border: #91caff;
+  --monitoring-info-text: #0958d9;
+  --monitoring-cpu: #2475d7;
+  --monitoring-memory: #118579;
+  --monitoring-receive: #2475d7;
+  --monitoring-transmit: #118579;
+}
+
+.dark {
+  --monitoring-success-bg: #162312;
+  --monitoring-success-border: #274916;
+  --monitoring-success-text: #8fd460;
+  --monitoring-warning-bg: #2b2111;
+  --monitoring-warning-border: #594214;
+  --monitoring-warning-text: #e8b339;
+  --monitoring-usage-amber: var(--monitoring-warning-text);
+  --monitoring-danger-bg: #2a1215;
+  --monitoring-danger-border: #58181c;
+  --monitoring-danger-text: #f37370;
+  --monitoring-info-bg: #111a2c;
+  --monitoring-info-border: #15325b;
+  --monitoring-info-text: #65a9f3;
+  --monitoring-cpu: #6da8f5;
+  --monitoring-memory: #54c8b7;
+  --monitoring-receive: #6da8f5;
+  --monitoring-transmit: #54c8b7;
+}
+
+.monitoring-tone {
+  --tone-bg: var(--muted);
+  --tone-border: var(--border);
+  --tone-text: var(--muted-foreground);
+}
+
+.monitoring-tone[data-tone='success'] {
+  --tone-bg: var(--monitoring-success-bg);
+  --tone-border: var(--monitoring-success-border);
+  --tone-text: var(--monitoring-success-text);
+}
+
+.monitoring-tone[data-tone='warning'] {
+  --tone-bg: var(--monitoring-warning-bg);
+  --tone-border: var(--monitoring-warning-border);
+  --tone-text: var(--monitoring-warning-text);
+}
+
+.monitoring-tone[data-tone='danger'] {
+  --tone-bg: var(--monitoring-danger-bg);
+  --tone-border: var(--monitoring-danger-border);
+  --tone-text: var(--monitoring-danger-text);
+}
+
+.monitoring-tone[data-tone='info'] {
+  --tone-bg: var(--monitoring-info-bg);
+  --tone-border: var(--monitoring-info-border);
+  --tone-text: var(--monitoring-info-text);
+}
+
+.monitoring-status,
+.overview-icon {
+  color: var(--tone-text);
+  background-color: var(--tone-bg);
+  border-color: var(--tone-border);
+}
+
+.overview-icon {
+  display: grid;
+  flex-shrink: 0;
+  width: 2rem;
+  height: 2rem;
+  place-items: center;
+  border-width: 1px;
+  border-radius: var(--radius-md);
+}
+
+.overview-tile {
+  background-image: linear-gradient(
+    155deg,
+    color-mix(in oklab, var(--tone-bg) 54%, var(--card)),
+    var(--card) 65%
+  );
+  box-shadow: var(--shadow-sm);
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+a.overview-tile:hover {
+  border-color: var(--tone-border);
+  box-shadow: var(--shadow-md);
+}
+
+.monitoring-overview a:focus-visible,
+.monitoring-drawer-body:focus-visible {
+  outline: 2px solid var(--monitoring-info-text);
+  outline-offset: 2px;
+}
+
+.monitoring-drawer-body:focus-visible {
+  outline-offset: -2px;
+}
+
+.monitoring-drawer-footer [data-slot='button'] {
+  height: auto;
+  min-height: max(36px, 1.75rem);
+  max-width: 100%;
+  padding-block: min(0.5rem, 8px);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.server-records [data-slot='table'] {
+  min-width: 70rem;
+}
+
+.server-records [data-slot='table-head']:first-child {
+  width: 11rem;
+}
+
+.server-records [data-slot='table-head']:is(:nth-child(2), :nth-last-child(2)) {
+  width: 11.5%;
+}
+
+.server-records [data-slot='table-head']:nth-last-child(3) {
+  width: 7.75rem;
+}
+
+.server-records
+  :is([data-slot='table-head'], [data-slot='table-cell']):is(
+    :nth-last-child(2),
+    :nth-last-child(3)
+  ) {
+  text-align: end;
+}
+
+.server-records [data-slot='table-head']:last-child {
+  width: 8rem;
+}
+
+.server-records [data-slot='table-container']:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
+.server-records [data-slot='table-cell']:has(.utilization-fill) {
+  vertical-align: top;
+}
+
+.audit-records [data-slot='table-cell'] {
+  vertical-align: top;
+}
+
+.audit-records [data-slot='table-head']:first-child {
+  width: 38%;
+}
+
+.audit-records
+  :is([data-slot='table-head'], [data-slot='table-cell']):first-child {
+  padding-inline-end: 0.5rem;
+}
+
+.audit-records
+  :is([data-slot='table-head'], [data-slot='table-cell']):nth-child(2) {
+  padding-inline-start: 0.5rem;
+}
+
+@container records (width >= 30rem) {
+  .audit-records [data-slot='table-head']:first-child {
+    width: 26%;
+  }
+
+  .audit-records [data-slot='table-head']:nth-child(3) {
+    width: 23%;
+  }
+
+  .audit-records [data-slot='table-head']:nth-child(4) {
+    width: 17%;
+  }
+}
+
+@container records (width >= 50rem) {
+  .audit-records [data-slot='table-head']:first-child {
+    width: 11.5rem;
+  }
+
+  .audit-records [data-slot='table-head']:nth-child(3) {
+    width: 11.5rem;
+  }
+
+  .audit-records [data-slot='table-head']:nth-child(4) {
+    width: 12rem;
+  }
+}
+
+[data-metric='cpu'] {
+  --metric-accent: var(--monitoring-cpu);
+}
+
+[data-metric='memory'] {
+  --metric-accent: var(--monitoring-memory);
+}
+
+[data-metric='storage'] {
+  --metric-accent: var(--monitoring-info-text);
+}
+
+.monitoring-trend [data-slot='card-title'] svg {
+  color: var(--metric-accent);
+}
+
+.utilization-fill {
+  background-color: var(--metric-accent);
+}
+
+.utilization-fill[data-usage='blue'] {
+  --metric-accent: var(--monitoring-info-text);
+}
+
+.utilization-fill[data-usage='green'] {
+  --metric-accent: var(--monitoring-success-text);
+}
+
+.utilization-fill[data-usage='amber'] {
+  --metric-accent: var(--monitoring-usage-amber);
+}
+
+.utilization-fill[data-usage='red'] {
+  --metric-accent: var(--monitoring-danger-text);
+}
+
+:root {
+  --monitoring-chart-violet: #7750bc;
+  --monitoring-chart-rose: #bd3d74;
+}
+
+.dark {
+  --monitoring-chart-violet: #b18aee;
+  --monitoring-chart-rose: #ef79a5;
+}
+
+.alert-records [data-slot='table-cell'] {
+  vertical-align: top;
+}
+
+.alert-records [data-slot='table-head']:first-child {
+  width: 37%;
+}
+
+@container records (width >= 30rem) {
+  .alert-records [data-slot='table-head']:first-child {
+    width: 12rem;
+  }
+
+  .alert-records [data-slot='table-head']:last-child {
+    width: 7rem;
+  }
+}

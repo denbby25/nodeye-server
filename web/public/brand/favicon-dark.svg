@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 64 64"><defs><clipPath id="rounded"><rect width="64" height="64" rx="14"/></clipPath></defs><g clip-path="url(#rounded)">
+  
+  <defs>
+    <linearGradient id="tile" x2="78%" y2="100%">
+      <stop stop-color="#174453"/>
+      <stop offset="1" stop-color="#081923"/>
+    </linearGradient>
+    <linearGradient id="nodes" gradientUnits="userSpaceOnUse" x1="14" y1="48" x2="50" y2="16">
+      <stop stop-color="#70E6C2"/>
+      <stop offset="1" stop-color="#C8FFE5"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" fill="url(#tile)"/>
+  <path d="M13 28v-8a7 7 0 0 1 7-7h8m23 23v8a7 7 0 0 1-7 7h-8"
+        fill="none" stroke="#77C9C1" stroke-width="3.5" stroke-linecap="round"/>
+  <g fill="url(#nodes)">
+    <path d="M17 45 42 23.33" fill="none" stroke="url(#nodes)" stroke-width="5.5"/>
+    <rect x="10.5" y="38.5" width="13" height="13" rx="4"/>
+    <rect x="25.5" y="25.5" width="13" height="13" rx="4"/>
+    <path fill-rule="evenodd" d="M44 11.5h6a4.5 4.5 0 0 1 4.5 4.5v6a4.5 4.5 0 0 1-4.5 4.5
+                                  h-6a4.5 4.5 0 0 1-4.5-4.5v-6a4.5 4.5 0 0 1 4.5-4.5Z
+                                  M45.5 16h3a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1-1.5 1.5
+                                  h-3a1.5 1.5 0 0 1-1.5-1.5v-3a1.5 1.5 0 0 1 1.5-1.5Z"/>
+  </g>
+</g></svg>
