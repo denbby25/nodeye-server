@@ -89,7 +89,7 @@ export function AlertsPage({
             </div>,
             <Badge
               variant='secondary'
-              className='h-auto max-w-full wrap-anywhere whitespace-normal'
+              className='h-auto [overflow-wrap:normal] whitespace-normal'
             >
               {alert.source}
             </Badge>,

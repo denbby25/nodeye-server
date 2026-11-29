@@ -64,7 +64,6 @@ pub async fn save(
     if edit.probe.is_none() && previous.is_some() {
         return Ok(json!({"id":id}));
     }
-    require_uptime(&mut tx).await?;
     let agent = match edit.server {
         Some(server) => server.agent.map(|value| value.hyphenated()),
         None => previous.as_ref().and_then(|value| value.agent_id),
@@ -240,9 +239,6 @@ pub async fn set_enabled(
         return Err(Problem::INVALID);
     }
     let mut tx = app.db.begin_with("BEGIN IMMEDIATE").await?;
-    if enabled {
-        require_uptime(&mut tx).await?;
-    }
     let action = if enabled {
         "Resumed uptime check"
     } else {
@@ -315,20 +311,6 @@ pub(crate) async fn remove(
     Ok(Value::Null)
 }
 
-async fn require_uptime(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<(), Problem> {
-    let allowed: bool = sqlx::query_scalar("SELECT uptime_monitoring FROM current_entitlement")
-        .fetch_one(&mut **tx)
-        .await?;
-    if !allowed {
-        return Err(Problem(
-            axum::http::StatusCode::FORBIDDEN,
-            "plan_uptime_unavailable",
-            "This plan does not include uptime monitoring.",
-        ));
-    }
-    Ok(())
-}
-
 fn invalid(message: &'static str) -> Problem {
     Problem(
         axum::http::StatusCode::BAD_REQUEST,
@@ -372,8 +354,7 @@ pub async fn online_agents<'db>(
 pub async fn assignments(db: &SqlitePool, agent: Uuid) -> Result<Vec<UptimeMonitor>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (String, i32, String, i32, Option<String>)>(
         "SELECT p.id,p.version,p.target,p.interval_seconds,p.settings FROM uptime_probe p JOIN agent a ON a.id=p.agent_id
-         WHERE p.agent_id=?1 AND p.enabled AND a.ready AND a.enabled
-           AND (SELECT uptime_monitoring FROM current_entitlement) ORDER BY p.id",
+         WHERE p.agent_id=?1 AND p.enabled AND a.ready AND a.enabled ORDER BY p.id",
     )
     .bind(agent.hyphenated())
     .fetch_all(db)
@@ -435,7 +416,6 @@ pub async fn accept(
         alert_day=CASE WHEN ?4 IS NOT NULL AND (successes>=1 OR status='pending') THEN NULL ELSE alert_day END
         WHERE id=?1 AND version=?2 AND agent_id=?3 AND enabled AND
             (last_checked_at IS NULL OR last_checked_at<?5)
-            AND (SELECT uptime_monitoring FROM current_entitlement)
             AND EXISTS(SELECT 1 FROM agent WHERE id=?3 AND ready AND enabled)
         RETURNING name,status,maintenance,alert_day,certificate_alert_day,
             coalesce(settings->>'certificate_alert_days',0) AS certificate_alert_days",

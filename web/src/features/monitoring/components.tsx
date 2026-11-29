@@ -167,7 +167,7 @@ export function Status({
   return (
     <Badge
       className={cn(
-        'monitoring-status monitoring-tone max-w-full justify-start whitespace-normal capitalize',
+        'monitoring-status monitoring-tone justify-start [overflow-wrap:normal] whitespace-normal capitalize',
         tone && 'rounded-full'
       )}
       variant='outline'
@@ -179,7 +179,7 @@ export function Status({
           className='size-1.5 shrink-0 rounded-full bg-current'
         />
       )}
-      <span className='min-w-0 [overflow-wrap:anywhere]'>{children}</span>
+      <span className='min-w-0'>{children}</span>
     </Badge>
   )
 }

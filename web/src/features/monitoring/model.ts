@@ -7,7 +7,6 @@ export type Page =
   | 'servers'
   | 'uptime'
   | 'alerts'
-  | 'plans'
   | 'audit-logs'
   | 'account'
   | 'settings'
@@ -166,17 +165,6 @@ export type ProbeResult = {
   success: boolean
   latency_ms: number | null
 }
-export type Plan = {
-  id: number
-  name: string
-  description: string
-  price: number
-  billing: 'FREE' | 'MONTHLY' | 'ONE_TIME'
-  serverCount: number | null
-  uptimeMonitoring: boolean
-  pushNotifications: boolean
-}
-
 export type GeneralSettings = {
   time_zone: string
   image_update_checker: boolean
@@ -199,7 +187,6 @@ export type DockerUsage = {
 export type Snapshot = {
   observed_at?: string
   time_zone?: string
-  plan_name?: string
   general?: GeneralSettings
   auto_updates?: AutoUpdates
   docker_inventory_revision?: string | null
@@ -237,7 +224,6 @@ export type Snapshot = {
   grpc_traffic?: { received_bytes: number; sent_bytes: number } | null
   history?: History[] | ProbeResult[]
   installation?: { id: string; name: string }
-  plans?: Plan[]
   origin?: string
   version?: string
 }

@@ -70,12 +70,11 @@ pub(crate) async fn create(
     let ready = name.is_some();
     let token = token(id, cloud);
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    if ready {
-        require_server_slot(&mut tx).await?;
-    } else if sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent WHERE NOT ready")
-        .fetch_one(&mut *tx)
-        .await?
-        >= 64
+    if !ready
+        && sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent WHERE NOT ready")
+            .fetch_one(&mut *tx)
+            .await?
+            >= 64
     {
         return Err(Problem::LIMITED);
     }
@@ -111,25 +110,6 @@ pub(crate) async fn create(
         log::info!("Enrolled server {id}");
     }
     Ok(json!({"agent":id,"token":token,"origin":origin}))
-}
-
-async fn require_server_slot(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<(), Problem> {
-    let limit: Option<i32> = sqlx::query_scalar("SELECT server_count FROM current_entitlement")
-        .fetch_one(&mut **tx)
-        .await?;
-    if let Some(limit) = limit {
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM agent WHERE ready")
-            .fetch_one(&mut **tx)
-            .await?;
-        if count >= i64::from(limit) {
-            return Err(Problem(
-                axum::http::StatusCode::CONFLICT,
-                "plan_server_limit",
-                "This plan’s server limit has been reached.",
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn token(agent: Uuid, cloud: Option<&crate::CloudEnrollment>) -> String {
@@ -204,7 +184,6 @@ pub(crate) async fn activate(
             ))
         };
     }
-    require_server_slot(&mut tx).await?;
     sqlx::query("UPDATE agent SET name=?2,ready=1 WHERE id=?1 AND NOT ready")
         .bind(agent.hyphenated())
         .bind(name)
@@ -364,7 +343,7 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn activation_enforces_current_entitlement_and_falls_back_after_expiry() {
+    async fn enrollment_and_activation_allow_more_than_three_servers() {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!().run(&db).await.unwrap();
         sqlx::query(
@@ -382,23 +361,16 @@ mod tests {
         }
         let id = Uuid::new_v4();
         create(&db, origin, actor, id, None, None).await.unwrap();
-        assert_eq!(
-            activate(&db, actor, id, "Four").await.unwrap_err().1,
-            "plan_server_limit"
-        );
-        sqlx::query("INSERT INTO cloud_entitlement VALUES (1,'LIFETIME','Lifetime',NULL,TRUE,unixepoch()+3600)")
-            .execute(&db).await.unwrap();
         activate(&db, actor, id, "Four").await.unwrap();
-        sqlx::query("UPDATE cloud_entitlement SET valid_until=unixepoch()")
-            .execute(&db)
+        create(&db, origin, actor, Uuid::new_v4(), Some("Five"), None)
             .await
             .unwrap();
         assert_eq!(
-            create(&db, origin, actor, Uuid::new_v4(), Some("Five"), None)
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent WHERE ready")
+                .fetch_one(&db)
                 .await
-                .unwrap_err()
-                .1,
-            "plan_server_limit"
+                .unwrap(),
+            5
         );
     }
 }

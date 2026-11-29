@@ -6,11 +6,9 @@ import {
   Ellipsis,
   Pencil,
   Plus,
-  Receipt,
-  RotateCw,
+  LifeBuoy,
   Save,
   Settings2,
-  ShieldCheck,
   Trash2,
   Unplug,
   X,
@@ -50,13 +48,7 @@ import {
   type RecordTableSubscription,
 } from './components'
 import { CopyBlock } from './copy-block'
-import {
-  type Page,
-  type Plan,
-  type Selection,
-  type Server,
-  type Snapshot,
-} from './model'
+import { type Page, type Selection, type Server, type Snapshot } from './model'
 import { Overview } from './overview'
 import { PruneDockerDialog } from './prune-docker-dialog'
 import { ServerDetailPage } from './server-detail'
@@ -92,16 +84,6 @@ export function ConsolePages(props: PageProps & { page: Page }) {
       return <UptimePage {...props} />
     case 'alerts':
       return <AlertsPage {...props} />
-    case 'plans':
-      return (
-        <>
-          <Title
-            title='Plans'
-            description={`Compare available ${monitoring.name} plans.`}
-          />
-          <PlanCatalog plans={props.snapshot?.plans} />
-        </>
-      )
     case 'audit-logs':
       return (
         <Suspense
@@ -557,23 +539,14 @@ function ServerDetailActions({
 const settingsSections = [
   { id: 'general', label: 'General', icon: Settings2 },
   { id: 'connections', label: 'Connections', icon: Unplug },
-  { id: 'license', label: 'License status', icon: ShieldCheck },
-  { id: 'restore', label: 'Restore purchases', icon: RotateCw },
-  { id: 'support', label: 'Purchase and support IDs', icon: Receipt },
+  { id: 'support', label: 'Support', icon: LifeBuoy },
 ] as const
 
 function SettingsPage({ snapshot, selection, live, navigate }: PageProps) {
-  const sections = monitoring.hosted
-    ? settingsSections.filter(({ id }) => id !== 'license' && id !== 'restore')
-    : settingsSections
   const selected =
-    sections.find((section) => section.id === selection.section) ||
+    settingsSections.find((section) => section.id === selection.section) ||
     settingsSections[0]
   const installation = snapshot?.installation
-  const unavailable = {
-    restore:
-      'Restore a purchase through the client and account used to make it.',
-  } as Record<string, string>
   return (
     <>
       <Title
@@ -586,7 +559,7 @@ function SettingsPage({ snapshot, selection, live, navigate }: PageProps) {
       />
       <div className='grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(12rem,16rem)_minmax(0,1fr)]'>
         <div className='grid gap-1' aria-label='Settings sections'>
-          {sections.map(({ id, label, icon }) => (
+          {settingsSections.map(({ id, label, icon }) => (
             <ActionButton
               key={id}
               icon={icon}
@@ -645,24 +618,8 @@ function SettingsPage({ snapshot, selection, live, navigate }: PageProps) {
                 )}
               </>
             )}
-            {selected.id === 'license' && (
-              <Facts items={[['Current plan', snapshot?.plan_name]]} />
-            )}
-            {selected.id in unavailable && (
-              <p className='text-sm text-muted-foreground'>
-                {unavailable[selected.id]}
-              </p>
-            )}
-            {selected.id === 'support' && (
-              <>
-                <p className='text-sm text-muted-foreground'>
-                  Use the installation ID when contacting support. Purchase IDs
-                  are available in the app that made the purchase.
-                </p>
-                {installation && (
-                  <CopyBlock title='Installation ID' text={installation.id} />
-                )}
-              </>
+            {selected.id === 'support' && installation && (
+              <CopyBlock title='Installation ID' text={installation.id} />
             )}
           </CardContent>
         </Card>
@@ -731,55 +688,5 @@ function ServerUrlForm({ url, live }: { url: string; live?: LiveClient }) {
         Save server URL
       </ActionButton>
     </form>
-  )
-}
-
-const planPrice = new Intl.NumberFormat(undefined, {
-  style: 'currency',
-  currency: monitoring.currency,
-})
-
-function PlanCatalog({ plans }: { plans?: Plan[] }) {
-  if (!plans) return <Skeleton className='h-32' aria-label='Loading plans' />
-  if (!plans.length)
-    return (
-      <p className='text-sm text-muted-foreground'>No plans are available.</p>
-    )
-
-  return (
-    <ul className='grid min-w-0 gap-3 @2xl/content:grid-cols-2'>
-      {plans.map((plan) => (
-        <li
-          key={plan.id}
-          className='grid min-w-0 content-start gap-3 rounded-md border p-4'
-        >
-          <h2 className='font-semibold wrap-anywhere'>{plan.name}</h2>
-          <p className='text-sm wrap-anywhere text-muted-foreground'>
-            {plan.description}
-          </p>
-          <p className='text-lg font-semibold'>
-            {planPrice.format(plan.price)}
-            {plan.billing !== 'FREE' && (
-              <span className='text-sm font-normal text-muted-foreground'>
-                {plan.billing === 'MONTHLY' ? ' / month' : ' once'}
-              </span>
-            )}
-          </p>
-          <Facts
-            items={[
-              ['Servers', plan.serverCount ?? 'Unlimited'],
-              [
-                'Uptime monitoring',
-                plan.uptimeMonitoring ? 'Included' : 'Unavailable',
-              ],
-              [
-                'Push notifications',
-                plan.pushNotifications ? 'Included' : 'Unavailable',
-              ],
-            ]}
-          />
-        </li>
-      ))}
-    </ul>
   )
 }

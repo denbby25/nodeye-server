@@ -89,7 +89,6 @@ pub(crate) async fn accept_session(
     }
 
     let mut inbound = AgentInbound::new(request.into_inner());
-    enforce_plan(app, agent).await?;
     let hello = match inbound.receive(5).await? {
         Some(AgentPayload::Hello(hello))
             if hello.agent_id == agent.to_string() && hello.poll_interval_ms == 1_000 =>
@@ -202,27 +201,6 @@ fn parse_token(token: &str) -> Option<(Uuid, &str)> {
     Some((Uuid::parse_str(id).ok()?, token))
 }
 
-async fn enforce_plan(app: &App, agent: Uuid) -> Result<(), Status> {
-    let allowed: bool = sqlx::query_scalar(
-        "SELECT id IN (
-            SELECT id FROM agent WHERE ready AND enabled
-            ORDER BY priority DESC, enrolled_at, id
-            LIMIT (SELECT coalesce(server_count, -1) FROM current_entitlement)
-         ) FROM agent WHERE id=?1 AND ready AND enabled",
-    )
-    .bind(agent.hyphenated())
-    .fetch_optional(&app.db)
-    .await
-    .map_err(database)?
-    .ok_or_else(unauthenticated)?;
-    if !allowed {
-        return Err(Status::resource_exhausted(
-            "this enrollment is outside the current plan’s server limit",
-        ));
-    }
-    Ok(())
-}
-
 fn unauthenticated() -> Status {
     Status::unauthenticated("invalid or disabled agent credential")
 }
@@ -289,10 +267,6 @@ async fn drive(
     let supports_uptime = app.gateway.uptime_agents().contains(&agent);
     let mut sync_uptime = tokio::time::interval(Duration::from_secs(1));
     sync_uptime.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let plan_interval = Duration::from_secs(10);
-    let mut recheck_plan =
-        tokio::time::interval_at(tokio::time::Instant::now() + plan_interval, plan_interval);
-    recheck_plan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut recover_prune = tokio::time::interval(Duration::from_secs(5));
     recover_prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_prune = String::new();
@@ -305,10 +279,6 @@ async fn drive(
             _ = sender.closed() => return Ok(()),
             Ok(()) = log_zone.changed() => {
                 watch_telemetry(sender, log_zone.borrow_and_update().name())?;
-                continue;
-            }
-            _ = recheck_plan.tick() => {
-                enforce_plan(app, agent).await?;
                 continue;
             }
             _ = sync_uptime.tick(), if supports_uptime => {

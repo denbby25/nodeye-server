@@ -6,8 +6,7 @@ use serde_json::{Value, json};
 use uuid::{Uuid, fmt::Hyphenated};
 
 use crate::{
-    App, alerts, auth::Problem, charts, enrollment, monitor, operations::exact_docker_id, plans,
-    settings,
+    App, alerts, auth::Problem, charts, enrollment, monitor, operations::exact_docker_id, settings,
 };
 
 #[derive(Deserialize)]
@@ -39,10 +38,7 @@ pub(super) enum View {
         list: alerts::Filters,
     },
     Account,
-    Settings {
-        #[serde(default)]
-        plans: bool,
-    },
+    Settings,
 }
 
 const SERVER_PAGE_SIZE: usize = 10;
@@ -104,7 +100,7 @@ pub(super) async fn snapshot(app: &App, view: &View) -> Result<Value, Problem> {
             Ok(page)
         }
         View::Account => Ok(json!({})),
-        View::Settings { plans } => {
+        View::Settings => {
             let (settings, origin): (Value, String) = sqlx::query_as(
                 "SELECT json_object('id',id,'name',name),
                     COALESCE(server_url, ?1) FROM local_instance",
@@ -113,18 +109,10 @@ pub(super) async fn snapshot(app: &App, view: &View) -> Result<Value, Problem> {
             .fetch_one(&app.db)
             .await?;
             let general = settings::general(&app.db).await?;
-            let mut data = json!({"installation":settings,"origin":origin,"general":general});
-            if *plans {
-                data["plans"] = json!(plans::list(&app.db).await?);
-            }
-            Ok(data)
+            Ok(json!({"installation":settings,"origin":origin,"general":general}))
         }
     }?;
     if let Value::Object(body) = &mut data {
-        let plan: String = sqlx::query_scalar("SELECT name FROM current_entitlement")
-            .fetch_one(&app.db)
-            .await?;
-        body.insert("plan_name".into(), json!(plan));
         body.insert("time_zone".into(), json!(time_zone));
         body.insert(
             "unread_alerts".into(),

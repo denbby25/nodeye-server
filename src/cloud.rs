@@ -7,7 +7,7 @@ use ring::{
     digest::{SHA256, digest},
     signature::{Ed25519KeyPair, KeyPair},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::SqlitePool;
 use tokio::time::sleep;
 use url::Url;
@@ -68,15 +68,6 @@ pub(crate) async fn report(app: App, client: Client, origin: Url) {
                 60
             }
             Ok(response) if response.status() == StatusCode::GONE => {
-                if sqlx::query("DELETE FROM cloud_entitlement")
-                    .execute(db)
-                    .await
-                    .is_err()
-                {
-                    log::warn!("Could not clear the revoked plan for instance {id}");
-                    sleep(Duration::from_secs(60)).await;
-                    continue;
-                }
                 log::warn!("Cloud reporting was revoked for instance {id}");
                 return;
             }
@@ -147,13 +138,7 @@ async fn send_check_in(
         signature: signature(key, &message),
     };
     let endpoint = origin.join("/api/instances/check-in")?;
-    let request = |payload: &CheckIn<'_>| {
-        client
-            .post(endpoint.clone())
-            .header(reqwest::header::ACCEPT, "application/json")
-            .json(payload)
-            .send()
-    };
+    let request = |payload: &CheckIn<'_>| client.post(endpoint.clone()).json(payload).send();
     let mut response = request(&payload).await?;
     if response.status() == StatusCode::BAD_REQUEST {
         // Older APIs reject the extra field before authenticating the check-in.
@@ -167,46 +152,7 @@ async fn send_check_in(
     if response.status() == StatusCode::NOT_FOUND {
         return register(client, origin, id, key, &display_name).await;
     }
-    if response.status() == StatusCode::OK {
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if body.len() + chunk.len() > 4096 {
-                return Err("Invalid plan entitlement".into());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let entitlement: Entitlement = serde_json::from_slice(&body)?;
-        entitlement.save(&app.db).await?;
-    }
     Ok(response)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Entitlement {
-    code: String,
-    name: String,
-    server_count: Option<i32>,
-    uptime_monitoring: bool,
-    expires_at: Option<chrono::DateTime<Utc>>,
-}
-
-impl Entitlement {
-    async fn save(self, db: &SqlitePool) -> Result<(), sqlx::Error> {
-        let cache_deadline = Utc::now().timestamp() + 24 * 60 * 60;
-        let valid_until = self.expires_at.map_or(cache_deadline, |expiry| {
-            expiry.timestamp().min(cache_deadline)
-        });
-        sqlx::query(
-            "INSERT INTO cloud_entitlement (singleton, code, name, server_count, uptime_monitoring, valid_until)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5) ON CONFLICT (singleton) DO UPDATE
-             SET code=excluded.code, name=excluded.name, server_count=excluded.server_count,
-                 uptime_monitoring=excluded.uptime_monitoring, valid_until=excluded.valid_until",
-        )
-        .bind(self.code).bind(self.name).bind(self.server_count).bind(self.uptime_monitoring).bind(valid_until)
-        .execute(db).await?;
-        Ok(())
-    }
 }
 
 async fn register(

@@ -277,9 +277,12 @@ function MonitorList({
         </div>
       </div>
       <aside
-        className={cn('min-w-0', current && 'hidden @min-[46rem]/uptime:block')}
+        className={cn(
+          'flex min-w-0 flex-col',
+          current && 'hidden @min-[46rem]/uptime:flex'
+        )}
       >
-        <Card className='min-w-0 py-2'>
+        <Card className='min-w-0 grow py-2'>
           <CardContent className='min-w-0 px-2'>
             {matches?.length ? (
               <nav
@@ -467,7 +470,14 @@ export function UptimePage({
       />
       <div className='@container/uptime min-w-0 space-y-4'>
         <MonitorStatusCards probes={snapshot?.probes} />
-        <div className='grid min-w-0 items-start gap-4 @min-[46rem]/uptime:grid-cols-[minmax(14rem,33%)_minmax(0,1fr)]'>
+        <div
+          className={cn(
+            'grid min-w-0 items-start gap-4 @min-[46rem]/uptime:grid-cols-[minmax(14rem,33%)_minmax(0,1fr)]',
+            !item &&
+              snapshot?.uptime_events?.length === 0 &&
+              '@min-[46rem]/uptime:items-stretch'
+          )}
+        >
           <MonitorList
             probes={snapshot?.probes}
             current={current}

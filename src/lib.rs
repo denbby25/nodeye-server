@@ -15,7 +15,6 @@ mod image_updates;
 mod logging;
 mod monitor;
 mod operations;
-mod plans;
 mod prune;
 mod settings;
 mod time_zone;
@@ -215,11 +214,6 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
     let workers = tokio::spawn(monitor::run(app.clone()));
     let audit_retention = tokio::spawn(audit::run_retention(app.db.clone()));
     let image_jobs = tokio::spawn(image_updates::run(app.clone()));
-    let plan_sync = tokio::spawn(plans::refresh(
-        app.db.clone(),
-        cloud_client.clone(),
-        config.cloud_origin.join("/api/plans")?,
-    ));
     let index = ServeFile::new(config.ui.join("index.html"));
     let mut console = Router::new();
     for path in [
@@ -230,7 +224,6 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
         "/containers/{container}/logs",
         "/uptime",
         "/alerts",
-        "/plans",
         "/audit-log",
         "/audit-logs",
         "/account",
@@ -306,12 +299,10 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
             .await?;
     }
     workers.abort();
-    plan_sync.abort();
     cloud_health.abort();
     image_jobs.abort();
     audit_retention.abort();
     let _ = workers.await;
-    let _ = plan_sync.await;
     let _ = cloud_health.await;
     let _ = image_jobs.await;
     let _ = audit_retention.await;

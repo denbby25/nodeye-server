@@ -1,6 +1,6 @@
 # Nodeye Server
 
-Nodeye Server is the self-hosted instance of [Nodeye](https://nodeye.app/). It provides the monitoring dashboard, agent enrollment, uptime checks, alerts, and audit history for your infrastructure.
+Nodeye Server is the self-hosted instance of [Nodeye](https://nodeye.app/). It provides the monitoring dashboard, agent enrollment, uptime checks, alerts, and audit history for your infrastructure. Self-hosted installations can enroll unlimited nodes.
 
 Visit [nodeye.app](https://nodeye.app/) for the hosted service.
 

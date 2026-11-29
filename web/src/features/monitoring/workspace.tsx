@@ -12,7 +12,6 @@ import {
   Activity,
   Bell,
   ClipboardList,
-  Layers,
   LayoutGrid,
   LogIn,
   LogOut,
@@ -36,7 +35,6 @@ import { Input } from '@/components/ui/input'
 import {
   Sidebar,
   SidebarContent,
-  SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
   SidebarGroupLabel,
@@ -71,12 +69,11 @@ import { CredentialField as Field } from './credential-field'
 import {
   containerLogsPath,
   type Page,
-  type Plan,
   type Selection,
   type Snapshot,
 } from './model'
 import { ConsolePages } from './pages'
-import { ProfileDropdown, SidebarProfile } from './profile-dropdown'
+import { ProfileDropdown } from './profile-dropdown'
 import { recordChart } from './server-history'
 import { useContainerActions } from './use-container-actions'
 
@@ -85,7 +82,6 @@ const nav = [
   { page: 'servers', label: 'Servers', icon: Server },
   { page: 'uptime', label: 'Uptime', icon: Activity },
   { page: 'alerts', label: 'Alerts', icon: Bell },
-  { page: 'plans', label: 'Plans', icon: Layers },
   { page: 'audit-logs', label: 'Audit log', icon: ClipboardList },
 ] as const
 const pageLabels: Record<Page, string> = {
@@ -93,7 +89,6 @@ const pageLabels: Record<Page, string> = {
   servers: 'Servers',
   uptime: 'Uptime',
   alerts: 'Alerts',
-  plans: 'Plans',
   'audit-logs': 'Audit log',
   account: 'Account',
   settings: 'Settings',
@@ -134,8 +129,6 @@ function readRoute(): { page: Page; selection: Selection } {
     params.delete('probe')
   }
   const selection = Object.fromEntries(params) as Selection
-  if (page === 'settings' && selection.section === 'plans')
-    return { page: 'plans', selection: {} }
   if (detail) selection.agent = detail[1]
   if (page === 'alerts' && selection.agent && !uuid.test(selection.agent))
     delete selection.agent
@@ -428,20 +421,14 @@ function Credentials({
 
 function Navigation({
   page,
-  name,
-  plan,
   version,
   unreadAlerts = 0,
   navigate,
-  onSignOut,
 }: {
   page: Page
-  name: string
-  plan: string
   version?: string
   unreadAlerts?: number
   navigate: (page: Page) => void
-  onSignOut: () => void
 }) {
   const { collapsible, variant } = useLayout()
   const { setOpenMobile } = useSidebar()
@@ -546,15 +533,6 @@ function Navigation({
           </SidebarGroupContent>
         </SidebarGroup>
       </SidebarContent>
-      <SidebarFooter>
-        <SidebarProfile
-          name={name}
-          plan={plan}
-          onAccount={() => openPage('account')}
-          onSettings={() => navigate('settings')}
-          onSignOut={onSignOut}
-        />
-      </SidebarFooter>
       <SidebarRail />
     </Sidebar>
   )
@@ -569,7 +547,6 @@ export function Workspace({
   signedOut,
   onNameChange,
   account,
-  plans,
   getLiveSession = localLiveSession,
   endSession = localSignOut,
   pushUrl = localNavigation,
@@ -578,7 +555,6 @@ export function Workspace({
   signedOut: () => void
   onNameChange?: (name: string) => void
   account?: ReactNode
-  plans?: Plan[]
   getLiveSession?: () => Promise<Session>
   endSession?: () => Promise<void>
   pushUrl?: (url: string) => void
@@ -623,16 +599,10 @@ export function Workspace({
   const listView =
     alertsView || (route.page === 'servers' && !server && !logContainer)
   const filterSearch = list.search.trim()
-  const subscriptionPage =
-    route.page === 'plans'
-      ? 'settings'
-      : route.page === 'audit-logs'
-        ? 'account'
-        : route.page
+  const subscriptionPage = route.page === 'audit-logs' ? 'account' : route.page
   const view = JSON.stringify({
     page: logContainer ? 'container_logs' : subscriptionPage,
     container: logContainer,
-    plans: route.page === 'plans' && !monitoring.hosted ? true : undefined,
     agent: alertsView || logContainer ? agentFilter : server,
     charts: server ? true : undefined,
     list: listView
@@ -666,7 +636,6 @@ export function Workspace({
     active?.data ??
     (server && viewState?.server === server ? viewState.data : undefined) ??
     previousUptime
-  const currentPlan = viewState?.data?.plan_name ?? ''
   const serverName = server
     ? (
         snapshot?.servers?.find((item) => item.id === server.toLowerCase()) ??
@@ -872,12 +841,9 @@ export function Workspace({
       >
         <Navigation
           page={route.page}
-          name={operator.name}
-          plan={currentPlan}
           version={viewState?.data?.version}
           unreadAlerts={viewState?.data?.unread_alerts}
           navigate={navigate}
-          onSignOut={() => setConfirm(true)}
         />
         <SidebarInset className='@container/content min-w-0'>
           <Header className='h-auto min-h-16 [&>div]:min-h-16 [&>div]:flex-wrap'>
@@ -889,7 +855,6 @@ export function Workspace({
               <ThemeSwitch />
               <ProfileDropdown
                 name={operator.name}
-                plan={currentPlan}
                 onAccount={() => navigate('account')}
                 onSettings={() => navigate('settings')}
                 onSignOut={() => setConfirm(true)}
@@ -949,11 +914,7 @@ export function Workspace({
                 key={route.page}
                 page={route.page}
                 selection={route.selection}
-                snapshot={
-                  monitoring.hosted && route.page === 'plans'
-                    ? { ...snapshot, plans }
-                    : snapshot
-                }
+                snapshot={snapshot}
                 live={live}
                 navigate={navigate}
                 containerActions={containerActions}

@@ -985,6 +985,19 @@ test('server details fit long names, addresses, charts, and the time range on na
     )
   ).toBe(true)
   await documentFits(page)
+  const wrappedBadges = await table
+    .locator('[data-slot="badge"]')
+    .evaluateAll((badges) =>
+      badges.flatMap((badge) => {
+        const label = badge.lastElementChild
+        const text = label?.textContent?.trim() ?? ''
+        if (!label || !text || /\s/.test(text)) return []
+        const range = document.createRange()
+        range.selectNodeContents(label)
+        return range.getClientRects().length > 1 ? [text] : []
+      })
+    )
+  expect(wrappedBadges).toEqual([])
   const updateIcon = table.getByRole('img', { name: 'Image update available' })
   await updateIcon.scrollIntoViewIfNeeded()
   await expect(updateIcon).toBeInViewport()
@@ -1203,7 +1216,10 @@ test('account forms and the profile menu fit at enlarged text sizes', async ({
     await documentFits(page)
   }
 
-  await page.getByRole('button', { name: /Profile menu for/ }).click()
+  await page
+    .locator('header')
+    .getByRole('button', { name: /Profile menu for/ })
+    .click()
   const menu = page.getByRole('menu')
   const bounds = (await menu.boundingBox())!
   expect(bounds.x).toBeGreaterThanOrEqual(0)
@@ -1512,6 +1528,47 @@ test('the unread alerts count fits the sidebar at enlarged text sizes', async ({
       })
       .toBe(true)
   }
+})
+
+test('empty uptime cards share a height when side by side', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await signIn(page)
+  await page.routeWebSocket('**/api/v1/live', (socket) => {
+    socket.onMessage((message) => {
+      const { id } = JSON.parse(String(message))
+      socket.send(
+        JSON.stringify({
+          type: 'reply',
+          id,
+          ok: true,
+          data: { probes: [], uptime_events: [], time_zone: 'UTC' },
+        })
+      )
+    })
+  })
+  await page.goto('/uptime')
+  const cards = page.locator('[data-slot="card"]')
+  const monitors = cards.filter({ hasText: 'No uptime monitors configured.' })
+  const events = cards.filter({ hasText: 'No events recorded yet.' })
+  await expect(monitors).toBeVisible()
+  await expect(events).toBeVisible()
+  const left = (await monitors.boundingBox())!
+  const right = (await events.boundingBox())!
+  expect(right.x).toBeGreaterThan(left.x + left.width)
+  expect(Math.abs(left.y - right.y)).toBeLessThan(1)
+  expect(Math.abs(left.height - right.height)).toBeLessThan(1)
+
+  await page.setViewportSize({ width: 390, height: 740 })
+  await expect
+    .poll(async () => {
+      const stackedLeft = (await monitors.boundingBox())!
+      const stackedRight = (await events.boundingBox())!
+      return stackedRight.y - (stackedLeft.y + stackedLeft.height)
+    })
+    .toBeGreaterThan(0)
+  await documentFits(page)
 })
 
 test('uptime list, detail, and monitor drawers fit narrow viewports', async ({
