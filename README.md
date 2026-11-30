@@ -38,7 +38,11 @@ If your dashboard is hard to reach from outside your network, Nodeye Cloud hosts
 
 ### Server dashboard
 
-![Nodeye server dashboard showing host information, Docker inventory, and CPU and memory charts](docs/screenshots/server-dashboard.webp)
+![Nodeye server dashboard showing host information, storage usage, and CPU, memory, load, and bandwidth charts](docs/screenshots/server-dashboard.webp)
+
+### Docker
+
+![Nodeye Docker page showing a server selector, Docker usage charts, and tabs for containers, images, volumes, and networks](docs/screenshots/docker.webp)
 
 ### Uptime
 
