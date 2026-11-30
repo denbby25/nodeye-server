@@ -834,7 +834,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn alert_and_notification_outbox_commit_together() {
+    async fn outbox_tracks_committed_alerts_and_expires_with_them() {
         let db = database().await;
         let mut tx = db.begin().await.unwrap();
         record(&mut tx, Source::Server, None, "Server offline")
@@ -853,6 +853,16 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(outbox, vec![(1, "UPTIME".into())]);
+
+        sqlx::query("DELETE FROM alert_event WHERE id = 1")
+            .execute(&db)
+            .await
+            .unwrap();
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM notification_outbox")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(queued, 0);
     }
 
     #[tokio::test]

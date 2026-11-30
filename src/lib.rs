@@ -55,7 +55,6 @@ struct App {
     gateway: Arc<gateway::Gateway>,
     log_zone: watch::Sender<Tz>,
     general_settings: Arc<Mutex<()>>,
-    setup_hash: Option<[u8; 32]>,
     browser_proof_key: [u8; 32],
 }
 
@@ -176,23 +175,6 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
         log::warn!("Marked {interrupted} pending Docker operations as unknown after restart");
     }
 
-    let setup_hash = if config.tls.is_some() && !auth::configured(&db).await? {
-        let key = auth::secret();
-        // The setup URL is bootstrap output and contains a one-time credential.
-        println!(
-            "{}",
-            logging::format_line(
-                chrono::Utc::now(),
-                *log_zone.borrow(),
-                log::Level::Info,
-                module_path!(),
-                format_args!("Initial setup URL: {}#setup={key}", config.origin),
-            )
-        );
-        Some(auth::digest(&key))
-    } else {
-        None
-    };
     let cloud_client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
@@ -209,7 +191,6 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
         gateway: Arc::new(gateway::Gateway::default()),
         log_zone,
         general_settings: Arc::new(Mutex::new(())),
-        setup_hash,
         browser_proof_key: rand::random(),
     };
     let workers = tokio::spawn(monitor::run(app.clone()));

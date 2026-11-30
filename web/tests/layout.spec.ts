@@ -1829,9 +1829,15 @@ test('uptime list, detail, and monitor drawers fit narrow viewports', async ({
       document.documentElement.style.fontSize = `${size}%`
     }, fontSize)
     await documentFits(page)
-    const listBounds = (await list.boundingBox())!
-    const actions = (await pauseSelected.boundingBox())!
-    expect(actions.y + actions.height).toBeLessThan(listBounds.y)
+    const pauseButton = await pauseSelected.elementHandle()
+    expect(
+      await list.evaluate(
+        (nav, button) =>
+          button.getBoundingClientRect().bottom <
+          nav.getBoundingClientRect().top,
+        pauseButton
+      )
+    ).toBe(true)
     await expect
       .poll(() =>
         list.locator('[data-slot="badge"]').evaluateAll((badges) => {

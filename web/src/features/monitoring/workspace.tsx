@@ -150,12 +150,6 @@ function Logo() {
   )
 }
 
-const key = new URLSearchParams(location.hash.slice(1)).get('setup')
-if (key && !monitoring.hosted) {
-  sessionStorage.setItem('nodeye-setup-key', key)
-  history.replaceState(null, '', location.pathname + location.search)
-}
-
 function openDashboard() {
   if (location.pathname === '/') {
     history.replaceState(null, '', '/overview')
@@ -286,17 +280,13 @@ function Credentials({
         sessionRequest<Operator>(
           setup ? 'setup' : 'session',
           'POST',
-          setup ? { name, password, repeat_password } : { password },
-          setup
-            ? sessionStorage.getItem('nodeye-setup-key') || undefined
-            : undefined
+          setup ? { name, password, repeat_password } : { password }
         ),
         {
           loading: setup ? 'Creating your account…' : 'Signing in…',
           success: setup ? 'Setup complete.' : 'Signed in.',
         }
       )
-      sessionStorage.removeItem('nodeye-setup-key')
       signedIn(operator)
     } catch (error) {
       if (error instanceof ApiError) {
@@ -305,11 +295,7 @@ function Credentials({
             ? 'name'
             : error.code === 'password_mismatch'
               ? 'repeat_password'
-              : [
-                    'forbidden',
-                    'untrusted_origin',
-                    'setup_key_required',
-                  ].includes(error.code)
+              : ['forbidden', 'untrusted_origin'].includes(error.code)
                 ? 'form'
                 : 'password'
         setErrors({ [field]: error.message })

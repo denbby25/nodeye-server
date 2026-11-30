@@ -471,25 +471,6 @@ async fn setup(
             "Setup has already been completed.",
         ));
     }
-    if let Some(expected) = app.setup_hash {
-        use argon2::password_hash::Output;
-        let setup_key_required = || {
-            Problem(
-                StatusCode::FORBIDDEN,
-                "setup_key_required",
-                "Open the initial setup URL from the server logs.",
-            )
-        };
-        let actual = headers
-            .get("x-nodeye-setup-key")
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| valid_secret(value))
-            .map(digest)
-            .ok_or_else(setup_key_required)?;
-        if Output::new(&actual).ok() != Output::new(&expected).ok() {
-            return Err(setup_key_required());
-        }
-    }
     validate_name(&input.name)?;
     validate_new_password(&input.password, &input.repeat_password)?;
     let permit = app

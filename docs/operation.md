@@ -4,7 +4,7 @@ The server owns the operator account, monitoring state, and agent connections. T
 
 ## Setup and sessions
 
-The first visit opens setup. Enter the operator name and password twice. Later sign-ins require the password. Sessions expire after 30 days and are stored as hashes in SQLite. Signing out revokes the current session immediately.
+The first visit opens setup so you can set the operator name and password. Later sign-ins require the password. Sessions expire after 30 days and are stored as hashes in SQLite. Signing out revokes the current session immediately.
 
 The operator can change the display name and password in **Account**. Changing the password revokes other sessions. Run one server process per database.
 
@@ -36,7 +36,13 @@ See the [agent uptime documentation](https://github.com/denbby25/nodeye-agent/bl
 
 Open **Alerts** to review monitoring events and clear the unread count. **Settings** controls installation alerting and per-server usage thresholds. Defaults are 95% CPU, 90% memory, 95% storage per filesystem, and 95% swap.
 
-Usage, server offline, and container health alerts require three consecutive failed checks. Two passing checks add a recovery alert and re-arm the rule. An ongoing condition alerts once until it recovers. Restart alerts are limited to one per container per day in the installation time zone.
+CPU, memory, filesystem, and swap alerts require 60 seconds at or above the threshold and 60 seconds below it to recover. Offline alerts require 60 seconds without telemetry and 60 seconds of resumed telemetry to recover. Container health alerts require three consecutive failed checks and two passing checks to recover. Uptime checks follow their own retry settings. Restart alerts are limited to one per container per day in the installation time zone.
+
+## Cloud check-ins and push alerts
+
+After setup, the server registers its installation ID and public key with the hosted Nodeye API. Signed check-ins include the installation display name, online agent count, and aggregate gRPC traffic totals. Local monitoring and the web console work during a hosted API outage.
+
+The paid Nodeye Mobile app will use the hosted relay for push alerts. The app is in development and unavailable for beta testing. The server sends alert IDs and categories in batches of up to 100. Alert messages, agent identifiers, and host telemetry stay on the installation. The server retries failed deliveries and drops pending alerts when their alert history expires. Device enrollment sends the opted-in device's Firebase registration token to the hosted API.
 
 ## Audit log
 
@@ -48,4 +54,4 @@ REST and WebSocket endpoints are versioned under `/api/v1`. The console uses a s
 
 The WebSocket endpoint at `/api/v1/live` accepts JSON commands with a UUID `id` and an `op`. Subscriptions return an initial snapshot and then refresh snapshots every second. Replies are `{type:"reply",id,ok,data}` or `{type:"reply",id,ok:false,code,message}`. Session expiry or revocation closes the socket with code `4401`.
 
-`GET /health` reports process health. Native clients can use the same JSON contract and a cookie jar for the session cookie.
+`GET /health` reports process health. Native clients use the same JSON contract and a cookie jar for the session cookie. Authenticated clients can register or remove an opted-in push device with `PUT` or `DELETE /api/v1/notification-devices`. Send `{"token":"<Firebase registration token>"}` with the usual write headers. A successful update returns `204 No Content`.

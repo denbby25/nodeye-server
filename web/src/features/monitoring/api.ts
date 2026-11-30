@@ -38,8 +38,7 @@ export class ApiError extends Error {
 export async function sessionRequest<T>(
   endpoint: 'session' | 'setup' | 'account' | 'account/password',
   method = 'GET',
-  body?: object,
-  key?: string
+  body?: object
 ): Promise<T> {
   const headers = new Headers({ 'x-nodeye-client': 'v1' })
   if (method !== 'GET') {
@@ -48,7 +47,6 @@ export async function sessionRequest<T>(
       headers.set('x-nodeye-request-proof', session.request_proof)
   }
   if (body) headers.set('Content-Type', 'application/json')
-  if (key) headers.set('x-nodeye-setup-key', key)
   const operation = `HTTP ${method} /api/v1/${endpoint}`
   const started = performance.now()
   const response = await fetch(`${monitoring.api}/${endpoint}`, {

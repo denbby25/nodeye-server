@@ -4,7 +4,10 @@ COPY web/package.json web/package-lock.json ./
 COPY web/tsconfig*.json web/vite.config.ts web/index.html ./
 COPY web/public ./public
 COPY web/src ./src
-RUN npm ci --no-audit --no-fund && npm run build && rm -rf node_modules /root/.npm
+RUN npm ci --no-audit --no-fund \
+    && npm run build \
+    && cp node_modules/@fontsource-variable/inter/LICENSE /build/inter-OFL.txt \
+    && rm -rf node_modules /root/.npm
 
 FROM rust:1.100-bookworm AS server
 WORKDIR /build
@@ -20,7 +23,8 @@ RUN cargo build --locked --release \
 FROM debian:bookworm-slim
 COPY --from=server /usr/local/bin/nodeye-server /usr/local/bin/nodeye-server
 COPY --from=web /build/web/dist /usr/local/share/nodeye/console
-COPY LICENSE-MIT LICENSE-APACHE /usr/share/doc/nodeye-server/
+COPY LICENSE docs/licenses/shadcn-admin.txt /usr/share/doc/nodeye-server/
+COPY --from=web /build/inter-OFL.txt /usr/share/doc/nodeye-server/
 RUN install -d -m 0700 -o 65532 -g 65532 /var/lib/nodeye
 ENV NODEYE_SERVER_ADDR=0.0.0.0:4100 \
     NODEYE_SERVER_INSECURE_LOCAL=true \
