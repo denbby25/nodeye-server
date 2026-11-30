@@ -235,6 +235,7 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
     let api = console
         .route("/health", get(|| async { Json(json!({"status":"ok","service":"nodeye-server"})) }))
         .merge(auth::routes())
+        .merge(cloud::notifications::routes(cloud_client.clone()))
         .merge(web::routes())
         .with_state(app.clone())
         .layer(SetResponseHeaderLayer::if_not_present(
@@ -281,6 +282,11 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
         Some((cert, key)) => Some(RustlsConfig::from_pem_file(cert, key).await?),
         None => None,
     };
+    let alert_relay = tokio::spawn(cloud::notifications::relay(
+        app.db.clone(),
+        cloud_client.clone(),
+        config.cloud_origin.clone(),
+    ));
     let cloud_health = tokio::spawn(cloud::report(
         app.clone(),
         cloud_client,
@@ -301,10 +307,12 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
     }
     workers.abort();
     cloud_health.abort();
+    alert_relay.abort();
     image_jobs.abort();
     audit_retention.abort();
     let _ = workers.await;
     let _ = cloud_health.await;
+    let _ = alert_relay.await;
     let _ = image_jobs.await;
     let _ = audit_retention.await;
     log::info!("Server shut down");

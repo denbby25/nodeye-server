@@ -351,7 +351,7 @@ fn browser_client(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value == "v1")
 }
 
-fn guard_write(app: &App, headers: &HeaderMap) -> Result<(), Problem> {
+pub(crate) fn guard_write(app: &App, headers: &HeaderMap) -> Result<(), Problem> {
     if !browser_client(headers) {
         return Err(Problem::FORBIDDEN);
     }

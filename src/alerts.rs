@@ -834,6 +834,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn alert_and_notification_outbox_commit_together() {
+        let db = database().await;
+        let mut tx = db.begin().await.unwrap();
+        record(&mut tx, Source::Server, None, "Server offline")
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        let mut tx = db.begin().await.unwrap();
+        record(&mut tx, Source::Uptime, None, "Check down")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let outbox: Vec<(i64, String)> =
+            sqlx::query_as("SELECT event_id, source FROM notification_outbox")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(outbox, vec![(1, "UPTIME".into())]);
+    }
+
+    #[tokio::test]
     async fn reading_alerts_advances_the_marker_and_preserves_history() {
         let db = database().await;
         mark_seen(&db).await.unwrap();

@@ -91,6 +91,12 @@ The server detail page uses a selector for Containers, Images, Volumes, and Netw
 
 CPU, memory, storage, and swap alerts require 60 seconds at or above the configured threshold and 60 seconds below it to recover. Offline alerts require 60 seconds without telemetry and 60 seconds of resumed telemetry to recover. Uptime monitors use their own retry settings.
 
+### Push notification relay
+
+New alerts enter a durable SQLite outbox within the alert transaction. The server uses its registered installation key to periodically send up to 100 alert IDs and categories to the hosted API. It deletes outbox rows after the API acknowledges the batch. If the connection fails, it retries with backoff. Alert messages, agent identifiers, and hostnames stay on the installation.
+
+Clients can register or remove an opted-in Firebase device with `PUT` or `DELETE /api/v1/notification-devices` using the operator session cookie and the same `X-Nodeye-Client: v1` header and origin proof as other operator settings writes. Send `{"token":"<FCM registration token>"}` and expect `204 No Content` when the hosted API saves the change. The local server signs the request with its registered installation identity. Configure delivery in the [hosted API](../nodeye-api/README.md#firebase-push-notifications).
+
 ## Run locally in Docker
 
 To use a local image, build it from this checkout and replace the GHCR image name in either example with `nodeye-server:local`.
