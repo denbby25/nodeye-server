@@ -1863,6 +1863,10 @@ test('uptime list, detail, and monitor drawers fit narrow viewports', async ({
     expect(full).toHaveLength(24)
     expect(sparse).toEqual(full)
     expect(full.every((bar) => bar.width > 0 && bar.height > 0)).toBe(true)
+    const paintedWidths = full.map(
+      ({ x, width }) => Math.round(x + width) - Math.round(x)
+    )
+    expect(new Set(paintedWidths).size).toBe(1)
   }
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.evaluate(() => {
