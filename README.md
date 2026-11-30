@@ -44,7 +44,7 @@ services:
     restart: unless-stopped
     network_mode: host
     environment:
-      NODEYE_AGENT_SERVER_URL: http://server:4100
+      NODEYE_AGENT_SERVER_URL: http://127.0.0.1:4100
       NODEYE_AGENT_SERVER_KEY: YOUR_TOKEN_HERE
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro

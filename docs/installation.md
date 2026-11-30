@@ -18,9 +18,6 @@ services:
     image: ghcr.io/denbby25/nodeye-server:latest
     container_name: nodeye-server
     restart: unless-stopped
-    environment:
-      NODEYE_SERVER_ORIGIN: "${NODEYE_SERVER_ORIGIN:-*}"
-      NODEYE_SERVER_ALLOWED_ORIGINS: "${NODEYE_SERVER_ALLOWED_ORIGINS-*}"
     ports:
       - "${NODEYE_SERVER_PUBLISH_ADDR:-127.0.0.1}:4100:4100"
     volumes:
@@ -31,7 +28,7 @@ volumes:
     name: nodeye-server-data
 ```
 
-Set `NODEYE_SERVER_PUBLISH_ADDR` in `.env` to the interface address when the console is reached from another machine. Set `NODEYE_SERVER_ORIGIN` to use a specific URL for agent enrollment. Set `NODEYE_SERVER_ALLOWED_ORIGINS=` to require that browser origin.
+The default configuration needs no server environment variables. Set `NODEYE_SERVER_PUBLISH_ADDR` in `.env` to the interface address when the console is reached from another machine. To set a specific enrollment URL, use **Settings → Connections → Server URL** or add `NODEYE_SERVER_ORIGIN` under the server service's `environment`. Set `NODEYE_SERVER_ALLOWED_ORIGINS` to an empty string in the same section to require that browser origin.
 
 2. Start the service and follow its logs.
 
@@ -43,6 +40,12 @@ docker compose logs -f server
 Look for `Listening on 0.0.0.0:4100`, then open the origin in a browser. On the first visit, enter the operator name and password twice. Later sign-ins require only the password. Sessions expire after 30 days, and signing out revokes the current session.
 
 On a TLS installation, the first start prints an initial setup URL. The one-time bootstrap key is in the URL fragment. Treat the URL and any logs containing it as private. A restart invalidates an unused key, and closing setup successfully prevents later setup attempts.
+
+## Connect an agent on the same host
+
+Open **Servers → Add server** and save the enrollment. An agent using Docker host networking connects to the published port at `http://127.0.0.1:4100`. Set `NODEYE_AGENT_SERVER_URL` to that address and supply the enrollment token. A Compose service name is available to containers on a shared Compose bridge network.
+
+The agent accepts self-hosted HTTP by default. Agent images built with the previous default require `NODEYE_AGENT_ALLOW_INSECURE_SERVER=true` for HTTP.
 
 ## HTTPS
 
@@ -98,7 +101,7 @@ With no environment variables, the server listens on `http://127.0.0.1:4100` and
 | --- | --- |
 | `HTTP requires NODEYE_SERVER_INSECURE_LOCAL=true` | Set the variable when serving plain HTTP outside loopback, or configure HTTPS. |
 | TLS certificate error | Check the certificate chain, hostname, file permissions, and that both paths are mounted. |
-| Agents cannot connect | Confirm the server origin is reachable from the agent network and that a reverse proxy forwards gRPC over HTTP/2. |
+| Agents cannot connect | Use the published address for a host-networked agent. For a reverse proxy, confirm that it forwards gRPC over HTTP/2. |
 | Setup is no longer available | Setup is one-time. Use the existing operator account, or remove the databases to start over. |
 | Address already in use | Change the published port or `NODEYE_SERVER_ADDR`. |
 | Database lock or busy errors | Stop other server processes using the same database files. |

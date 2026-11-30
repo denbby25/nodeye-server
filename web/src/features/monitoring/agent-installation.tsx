@@ -25,18 +25,17 @@ function shellQuote(text: string) {
 }
 
 export function EnrollmentCommands({
-  enrollment: { origin, token },
+  enrollment: { token },
   tabbed = false,
 }: {
   enrollment: { origin: string; token?: string }
   tabbed?: boolean
 }) {
   const environment = Object.entries({
-    ...(!monitoring.hosted ? { NODEYE_AGENT_SERVER_URL: origin } : {}),
-    NODEYE_AGENT_SERVER_KEY: token ?? 'TOKEN_HERE',
-    ...(!monitoring.hosted && origin.toLowerCase().startsWith('http:')
-      ? { NODEYE_AGENT_ALLOW_INSECURE_SERVER: 'true' }
+    ...(!monitoring.hosted
+      ? { NODEYE_AGENT_SERVER_URL: 'http://127.0.0.1:4100' }
       : {}),
+    NODEYE_AGENT_SERVER_KEY: token ?? 'TOKEN_HERE',
   })
   const compose = [
     'services:',

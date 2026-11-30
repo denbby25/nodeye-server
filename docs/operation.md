@@ -14,7 +14,7 @@ Open **Servers → Add server** to prepare an enrollment. The dialog shows the t
 
 The agent uses the generated `NODEYE_AGENT_SERVER_URL` and `NODEYE_AGENT_SERVER_KEY`. Unsaved enrollments are deleted after 24 hours. Pause an agent to disconnect it without revoking its token. Removing an agent revokes the token and deletes its metrics and operation records.
 
-The agent opens one outbound gRPC connection. Regular monitoring needs no inbound agent ports. Push monitors use an optional listener on the agent. A reverse proxy in front of the server must support HTTP/2 gRPC streaming.
+The agent opens one outbound gRPC connection to the configured server URL. HTTPS uses TLS, and the agent accepts self-hosted HTTP by default. Regular monitoring needs no inbound agent ports. Push monitors use an optional listener on the agent. A reverse proxy in front of the server must support HTTP/2 gRPC streaming.
 
 ## Monitoring and containers
 
