@@ -834,6 +834,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn outbox_tracks_committed_alerts_and_expires_with_them() {
+        let db = database().await;
+        let mut tx = db.begin().await.unwrap();
+        record(&mut tx, Source::Server, None, "Server offline")
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        let mut tx = db.begin().await.unwrap();
+        record(&mut tx, Source::Uptime, None, "Check down")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let outbox: Vec<(i64, String)> =
+            sqlx::query_as("SELECT event_id, source FROM notification_outbox")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(outbox, vec![(1, "UPTIME".into())]);
+
+        sqlx::query("DELETE FROM alert_event WHERE id = 1")
+            .execute(&db)
+            .await
+            .unwrap();
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM notification_outbox")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(queued, 0);
+    }
+
+    #[tokio::test]
     async fn reading_alerts_advances_the_marker_and_preserves_history() {
         let db = database().await;
         mark_seen(&db).await.unwrap();

@@ -1,50 +1,54 @@
-# Nodeye Server
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="web/public/brand/logo-dark.png">
+    <img src="web/public/brand/logo-light.png" width="84" height="84" alt="">
+  </picture>
+</p>
 
-Nodeye Server is the self-hosted instance of [Nodeye](https://nodeye.app/). It provides the monitoring dashboard, agent enrollment, uptime checks, alerts, and audit history for your infrastructure. Self-hosted installations can enroll unlimited nodes.
+<h1 align="center">Nodeye Server</h1>
 
-Visit [nodeye.app](https://nodeye.app/) for the hosted service.
+<p align="center">Self-hosted monitoring for Linux hosts, Docker containers, and the services they run.</p>
 
-## Install with Docker
+<p align="center">
+  <a href="https://nodeye.app">nodeye.app</a> ·
+  <a href="#quick-start">Try it with Docker</a> ·
+  <a href="#documentation">Documentation</a> ·
+  <a href="LICENSE">Apache-2.0</a>
+</p>
 
-The image serves the console and API on port 4100 over HTTP by default. Keep the data volume when replacing the container so setup, sessions, agent enrollments, and history are retained.
+Check whether your home server is running out of space. When a website goes down, pull up its uptime history and the container logs from the same dashboard. This is the self-hosted version of Nodeye, for a single Linux host or a whole fleet.
 
-### Docker run
+- **Find the server that’s struggling.** See which hosts are online, spot a disk filling up, and check which processes are using the most CPU or memory.
+- **Troubleshoot Docker from the browser.** See what’s running, read live logs, and start, stop, or restart a container from the console.
+- **See when a service went down.** Monitor websites and APIs, track response times, and see when they recovered.
+- **Keep track of what needs attention.** Review active and resolved alerts for offline hosts, unhealthy containers, and certificates nearing expiry.
 
-```sh
-docker run -d --name nodeye-server --restart unless-stopped \
-  -p 4100:4100 \
-  -v nodeye-server-data:/var/lib/nodeye \
-  ghcr.io/denbby25/nodeye-server:latest
+[Nodeye Agent](https://github.com/denbby25/nodeye-agent) collects metrics and runs checks on each Linux host. Nodeye Server brings those results together in the web console and provides the backend for web and mobile clients. Self-hosted installations have no fixed enrollment limit.
 
-docker logs -f nodeye-server
-```
+If your dashboard is hard to reach from outside your network, Nodeye Cloud hosts it for you. Agents connect outbound, so you can monitor private hosts without a public IP or port forwarding. [Explore Nodeye Cloud](https://nodeye.app/#pricing).
 
-Open `http://127.0.0.1:4100` and complete setup. Enter the operator name and password on the first visit. Later sign-ins require only the password.
+**Nodeye Mobile** is a paid companion app for push alerts, still in development and unavailable for beta testing.
 
-For agents on other hosts, set `NODEYE_SERVER_ORIGIN` to the address they can reach. To use HTTPS, use an HTTPS origin and provide a certificate chain and private key with `NODEYE_SERVER_TLS_CERT` and `NODEYE_SERVER_TLS_KEY`. The container user needs read access to both files.
+## Quick start
 
-### Docker Compose
-
-Save this as `compose.yaml`.
+Save this as `compose.yaml` on a Linux host with Docker Engine and the Compose plugin.
 
 ```yaml
 services:
   server:
     image: ghcr.io/denbby25/nodeye-server:latest
-    container_name: nodeye-server
     restart: unless-stopped
     ports:
       - "4100:4100"
     volumes:
-      - nodeye-server-data:/var/lib/nodeye
+      - nodeye-data:/var/lib/nodeye
 
   agent:
     image: ghcr.io/denbby25/nodeye-agent:latest
-    container_name: nodeye-agent
     restart: unless-stopped
     network_mode: host
     environment:
-      NODEYE_AGENT_SERVER_URL: http://127.0.0.1:4100
+      NODEYE_AGENT_SERVER_URL: http://localhost:4100
       NODEYE_AGENT_SERVER_KEY: YOUR_TOKEN_HERE
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -54,59 +58,31 @@ services:
       - nodeye-agent-data:/var/lib/nodeye
 
 volumes:
-  nodeye-server-data:
+  nodeye-data:
   nodeye-agent-data:
 ```
 
 ```sh
-docker compose up -d
-docker compose logs -f server
+docker compose up -d server
 ```
 
-Publish the port on the interface you use to reach the server. The image accepts plain HTTP for self-hosted use. Use HTTPS when the console is reachable outside a trusted network.
-
-### Basic Docker environment variables
-
-| Variable                        | Value or default                                                                                                                           |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `NODEYE_SERVER_ORIGIN`          | Defaults to `*` for browser access through alternate hostnames. Set a public HTTP or HTTPS origin for setup links and enrollment commands. |
-| `NODEYE_SERVER_ADDR`            | Listen address. The image uses `0.0.0.0:4100`.                                                                                             |
-| `NODEYE_SERVER_TLS_CERT`        | PEM certificate chain for HTTPS.                                                                                                           |
-| `NODEYE_SERVER_TLS_KEY`         | PEM private key for HTTPS.                                                                                                                 |
-| `NODEYE_SERVER_DATABASE_PATH`   | System SQLite file. The image uses `/var/lib/nodeye/server.sqlite3`.                                                                       |
-| `NODEYE_SERVER_ALLOWED_ORIGINS` | Defaults to `*` to accept alternate browser hostnames. Set an empty value to require an exact origin match.                                |
-| `NODEYE_LOG_LEVEL`              | Defaults to `info`. Use `debug` for diagnostics.                                                                                           |
-
-See the [configuration reference](docs/configuration.md) for all settings.
-
-## Connect agents
-
-Add a server in the console and run [Nodeye Agent](https://github.com/denbby25/nodeye-agent) on the host. The console generates the enrollment command with the server URL and token. The agent opens an outbound connection, so no inbound agent ports are required.
-
-See [agent operation](docs/operation.md#agents) for enrollment and monitoring behavior.
-
-## Server details and alerts
-
-The server detail page uses a selector for Containers, Images, Volumes, and Networks under **Docker**. The **Processes** tab shows ten Linux host processes per page and defaults to sorting by name, with CPU and resident RAM also available. The console updates the current page once per second while the tab is visible and displays each process’s uptime and command line when available. Data comes from a compatible, connected agent.
-
-CPU, memory, storage, and swap alerts require 60 seconds at or above the configured threshold and 60 seconds below it to recover. Offline alerts require 60 seconds without telemetry and 60 seconds of resumed telemetry to recover. Uptime monitors use their own retry settings.
-
-## Run locally in Docker
-
-To use a local image, build it from this checkout and replace the GHCR image name in either example with `nodeye-server:local`.
+Open `http://<server-ip>:4100` to create your operator account. On the server itself, open [http://localhost:4100](http://localhost:4100). In the console, open **Servers → Add server**, copy the enrollment token, and save the server name. Replace `YOUR_TOKEN_HERE` in `compose.yaml` with the token, then start the agent.
 
 ```sh
-docker build -t nodeye-server:local .
+docker compose up -d agent
 ```
+
+For an agent on another Linux host, use the installation command from the console and a server URL that host can reach. See the [installation guide](docs/installation.md) for HTTPS.
 
 ## Documentation
 
-- [Installation](docs/installation.md)
-- [Configuration](docs/configuration.md)
-- [Operation](docs/operation.md)
-- [Reporting a security issue](SECURITY.md)
-- [Building and contributing](CONTRIBUTING.md)
+| Guide | Covers |
+| --- | --- |
+| [Installation](docs/installation.md) | Agent connections, HTTPS, backups, and upgrades |
+| [Configuration](docs/configuration.md) | Environment variables, browser origins, and proxy behavior |
+| [Operation](docs/operation.md) | Metrics, alerts, audit history, and cloud check-ins |
+| [Development](docs/development.md) | Source builds and local checks |
 
 ## License
 
-Available under the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option.
+Nodeye Server is licensed under [Apache License 2.0](LICENSE).

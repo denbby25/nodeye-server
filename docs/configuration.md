@@ -1,48 +1,46 @@
 # Configuration
 
-The server has built-in defaults and accepts environment overrides. The Docker image sets defaults for its listen address, database path, bundled console, and plain HTTP mode.
+The server reads its configuration from the process environment at startup. Docker Compose reads `.env` for interpolation. Set server variables under `environment` in your Compose service to pass them to the container. The supplied Compose files forward the variables shown in `.env.example`.
+
+## Server environment
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `NODEYE_SERVER_ADDR` | `127.0.0.1:4100` from source, `0.0.0.0:4100` in Docker | Address and port the server binds inside its environment. |
+| `NODEYE_SERVER_ORIGIN` | `*` | External HTTP or HTTPS origin used for browser origin checks and agent enrollment defaults. |
+| `NODEYE_SERVER_ALLOWED_ORIGINS` | `*` | Accept alternate browser hostnames with a request proof. Set to an empty string to require the configured origin for requests that include an `Origin` header. |
+| `NODEYE_SERVER_INSECURE_LOCAL` | `true` for source loopback and the Docker image | Allow plain HTTP. Set to `false` to require HTTPS. A source build bound to a non-loopback interface requires explicit `true` for HTTP. |
+| `NODEYE_SERVER_TLS_CERT` | Unset | Path to the PEM certificate chain when the origin uses HTTPS. |
+| `NODEYE_SERVER_TLS_KEY` | Unset | Path to the PEM private key when the origin uses HTTPS. |
+| `NODEYE_SERVER_DATABASE_PATH` | `nodeye-server.sqlite3` from source, `/var/lib/nodeye/server.sqlite3` in Docker | System SQLite database. |
+| `NODEYE_SERVER_METRICS_DATABASE_PATH` | System path with its extension replaced by `metrics.sqlite3` | SQLite database for uptime history and telemetry gaps. |
+| `NODEYE_SERVER_UI_DIR` | `web/dist` from source, `/usr/local/share/nodeye/console` in Docker | Path to the built web console. |
+| `NODEYE_LOG_LEVEL` | `info` | Log level. Use `debug` to include request and connection diagnostics. |
+| `NODEYE_CLOUDFLARE_CIDRS` | Bundled Cloudflare IPv4 and IPv6 ranges | Comma-separated or whitespace-separated CIDRs trusted to supply `CF-Connecting-IP`. |
+| `NODEYE_CLOUD_API_URL` | `https://api.nodeye.app` | Hosted API origin for installation registration, check-ins, and the push alert relay. The `development-cloud` Cargo feature permits local development origins. |
+
+## Compose variables
+
+These variables apply to the repository's [Compose files](../compose.yaml).
 
 | Variable | Purpose |
 | --- | --- |
-| `NODEYE_SERVER_ADDR` | Listen address. Defaults to `127.0.0.1:4100`; the image uses `0.0.0.0:4100`. |
-| `NODEYE_SERVER_ORIGIN` | Defaults to `*` when unset or empty. Set a public HTTP or HTTPS origin for setup links and enrollment commands. |
-| `NODEYE_SERVER_ALLOWED_ORIGINS` | Defaults to `*` to accept alternate browser hostnames. Set an empty value to require an exact match with `NODEYE_SERVER_ORIGIN`, or with the default loopback origin when no concrete origin is configured. |
-| `NODEYE_SERVER_INSECURE_LOCAL` | Plain HTTP is enabled by default on loopback listeners. Set `true` to allow HTTP on other listeners or `false` to require HTTPS. The image sets `true`. |
-| `NODEYE_SERVER_TLS_CERT` | PEM certificate chain used when `NODEYE_SERVER_ORIGIN` uses `https`. |
-| `NODEYE_SERVER_TLS_KEY` | PEM private key used when `NODEYE_SERVER_ORIGIN` uses `https`. |
-| `NODEYE_SERVER_DATABASE_PATH` | System SQLite file. Defaults to `nodeye-server.sqlite3` locally and `/var/lib/nodeye/server.sqlite3` in the image. |
-| `NODEYE_SERVER_METRICS_DATABASE_PATH` | Metrics SQLite file. Defaults to the system path with the extension `metrics.sqlite3`. |
-| `NODEYE_SERVER_UI_DIR` | Directory containing the built console. Defaults to `web/dist` locally and `/usr/local/share/nodeye/console` in the image. |
-| `NODEYE_CLOUD_API_URL` | Hosted API origin. Defaults to `https://api.nodeye.app`. The standard image accepts only that origin; local origins require a `development-cloud` build. |
-| `NODEYE_CLOUDFLARE_CIDRS` | Override the bundled Cloudflare IPv4 and IPv6 ranges with a comma-separated list. |
-| `NODEYE_LOG_LEVEL` | Defaults to `info`. Use `debug` for session, operation, and Docker polling diagnostics. |
+| `NODEYE_SERVER_PUBLISH_ADDR` | Host address for the published port. Defaults to `0.0.0.0` for both HTTP and HTTPS. |
+| `NODEYE_SERVER_PUBLISH_PORT` | Host port in the TLS override. Defaults to `443`. |
+| `NODEYE_SERVER_TLS_DIR` | Host directory containing `fullchain.pem` and `privkey.pem`. Required by the TLS override. |
 
-`NODEYE_SERVER_PUBLISH_ADDR`, `NODEYE_SERVER_PUBLISH_PORT`, and `NODEYE_SERVER_TLS_DIR` are read by the supplied Compose files and are not used by the server binary.
+## Browser origins and TLS
 
-## Origins and TLS
+Use a bare origin such as `https://monitor.example.org`. Include the public port if it differs from the scheme default. Use a concrete origin and set `NODEYE_SERVER_ALLOWED_ORIGINS: ""` for a deployment with one canonical hostname. An HTTPS origin enables the built-in TLS listener, and the server requires both TLS files. Set **Settings → Connections → Server URL** when the agent needs a different reachable address.
 
-`NODEYE_SERVER_ORIGIN` accepts `*` or a bare HTTP or HTTPS origin without a path, query, or credentials. HTTP listeners outside loopback require `NODEYE_SERVER_INSECURE_LOCAL=true`. An HTTPS origin requires both TLS file paths. The certificate must cover the configured hostname and include the full trusted chain.
+A reverse proxy must forward WebSocket upgrades and gRPC over HTTP/2. Use the built-in TLS listener or pass TLS through to it for production. Nodeye sets the `Secure` session cookie flag when its own TLS listener is active.
 
-The default origin policy lets the console work through alternate hostnames. Browser writes and live connections from alternate origins use a short-lived request proof and same-site session cookies. Set the agent-reachable address under **Settings → Connections → Server URL** when `NODEYE_SERVER_ORIGIN` is `*`. Set a concrete origin and `NODEYE_SERVER_ALLOWED_ORIGINS=` to require an exact match.
+The server uses the socket peer address for rate limits and audit attribution. A peer inside the configured CIDRs can supply a single valid `CF-Connecting-IP` header. If you replace the trusted CIDRs, configure the proxy to overwrite that header and limit direct access to the upstream listener.
 
-Keep the origin, TLS files, database volume, and generated enrollment commands private.
+## Storage
 
-## Databases
+The system database holds the operator account, sessions, settings, audit history, agent enrollments, uptime definitions, and alerts. The metrics database holds uptime samples and telemetry gaps. The server creates both files and their parent directories. Use distinct files and run one server process per database.
 
-The system database holds the operator account, sessions, settings, audit history, agent enrollments, uptime definitions and status, and alert history. The metrics database holds server uptime samples and telemetry gap history. Both files and their parent directories are created at startup.
+## Console build settings
 
-Do not point both variables at the same file. Run one server process per database. Stop the service before copying the raw files. To reset metrics without losing the installation, stop the server and remove the metrics file and its matching `-wal` and `-shm` files.
-
-## Reverse proxies and client addresses
-
-A proxy must forward WebSocket upgrades and HTTP/2 gRPC streams. The server uses the socket peer address for browser attribution and rate limits. When the peer is inside the bundled Cloudflare ranges, it uses a single valid `CF-Connecting-IP` header instead. Replace the ranges with `NODEYE_CLOUDFLARE_CIDRS` when using a different trusted proxy.
-
-## Cloud reporting
-
-After setup, the server registers with the hosted Nodeye API and sends signed check-ins. Reporting uses outbound HTTPS and works without a public IP or inbound port. The server retains its installation signing key in the system database, and the volume must persist across restarts. Keep the host clock synchronized.
-
-For development against a local API, build with `--features development-cloud` and set `NODEYE_CLOUD_API_URL` to a loopback or Docker Desktop origin.
-
-## Web console build
-
-The bundled console is read from `web/dist`. Its brand and agent defaults are set with `VITE_MONITORING_*` variables listed in `web/.env.example`. Rebuild the console after changing those values.
+[`web/.env.example`](../web/.env.example) lists the supported `VITE_MONITORING_*` variables for a source build. Rebuild the console after changing them. For the Vite development server, `NODEYE_MONITORING_PROXY` overrides the upstream URL, which defaults to `http://127.0.0.1:4100`.

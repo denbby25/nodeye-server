@@ -1,3 +1,5 @@
+pub(crate) mod notifications;
+
 use std::{error::Error, time::Duration};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};

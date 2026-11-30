@@ -8,6 +8,7 @@
 !migrations/*.sql
 !metrics-migrations/*.sql
 !src/*.rs
+!src/cloud/*.rs
 !src/gateway/*.rs
 !src/web/*.rs
 !src/cloudflare-cidrs.txt
@@ -20,7 +21,7 @@
 !web/index.html
 !web/public/**
 !web/src/**
-!LICENSE-MIT
-!LICENSE-APACHE
+!LICENSE
+!docs/licenses/shadcn-admin.txt
 **/.*/**
 **/secrets/**

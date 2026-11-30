@@ -55,7 +55,6 @@ struct App {
     gateway: Arc<gateway::Gateway>,
     log_zone: watch::Sender<Tz>,
     general_settings: Arc<Mutex<()>>,
-    setup_hash: Option<[u8; 32]>,
     browser_proof_key: [u8; 32],
 }
 
@@ -176,23 +175,6 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
         log::warn!("Marked {interrupted} pending Docker operations as unknown after restart");
     }
 
-    let setup_hash = if config.tls.is_some() && !auth::configured(&db).await? {
-        let key = auth::secret();
-        // The setup URL is bootstrap output and contains a one-time credential.
-        println!(
-            "{}",
-            logging::format_line(
-                chrono::Utc::now(),
-                *log_zone.borrow(),
-                log::Level::Info,
-                module_path!(),
-                format_args!("Initial setup URL: {}#setup={key}", config.origin),
-            )
-        );
-        Some(auth::digest(&key))
-    } else {
-        None
-    };
     let cloud_client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
@@ -209,7 +191,6 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
         gateway: Arc::new(gateway::Gateway::default()),
         log_zone,
         general_settings: Arc::new(Mutex::new(())),
-        setup_hash,
         browser_proof_key: rand::random(),
     };
     let workers = tokio::spawn(monitor::run(app.clone()));
@@ -235,6 +216,7 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
     let api = console
         .route("/health", get(|| async { Json(json!({"status":"ok","service":"nodeye-server"})) }))
         .merge(auth::routes())
+        .merge(cloud::notifications::routes(cloud_client.clone()))
         .merge(web::routes())
         .with_state(app.clone())
         .layer(SetResponseHeaderLayer::if_not_present(
@@ -281,6 +263,11 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
         Some((cert, key)) => Some(RustlsConfig::from_pem_file(cert, key).await?),
         None => None,
     };
+    let alert_relay = tokio::spawn(cloud::notifications::relay(
+        app.db.clone(),
+        cloud_client.clone(),
+        config.cloud_origin.clone(),
+    ));
     let cloud_health = tokio::spawn(cloud::report(
         app.clone(),
         cloud_client,
@@ -301,10 +288,12 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
     }
     workers.abort();
     cloud_health.abort();
+    alert_relay.abort();
     image_jobs.abort();
     audit_retention.abort();
     let _ = workers.await;
     let _ = cloud_health.await;
+    let _ = alert_relay.await;
     let _ = image_jobs.await;
     let _ = audit_retention.await;
     log::info!("Server shut down");
