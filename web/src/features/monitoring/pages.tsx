@@ -2,7 +2,6 @@ import { lazy, Suspense, useRef, useState, type FormEvent } from 'react'
 import { monitoring, monitoringPath } from '@/config/monitoring'
 import {
   Bell,
-  BrushCleaning,
   Ellipsis,
   Pencil,
   Plus,
@@ -48,9 +47,9 @@ import {
   type RecordTableSubscription,
 } from './components'
 import { CopyBlock } from './copy-block'
+import { DockerPage } from './docker-page'
 import { type Page, type Selection, type Server, type Snapshot } from './model'
 import { Overview } from './overview'
-import { PruneDockerDialog } from './prune-docker-dialog'
 import { ServerDetailPage } from './server-detail'
 import { ServerRecords } from './server-records'
 import { GeneralSettingsForm } from './update-settings'
@@ -80,6 +79,8 @@ export function ConsolePages(props: PageProps & { page: Page }) {
       ) : (
         <Servers {...props} />
       )
+    case 'docker':
+      return <DockerPage {...props} />
     case 'uptime':
       return <UptimePage {...props} />
     case 'alerts':
@@ -321,64 +322,23 @@ function ServerDialog({
   )
 }
 
-function ServerPage({
-  snapshot,
-  selection,
-  live,
-  navigate,
-  containerActions,
-}: PageProps) {
-  const [pruneTrigger, setPruneTrigger] = useState<HTMLButtonElement>()
+function ServerPage({ snapshot, selection, live, navigate }: PageProps) {
   const item = snapshot?.servers?.find(
     (server) => server.id === selection.agent?.toLowerCase()
   )
   return (
-    <>
-      <ServerDetailPage
-        item={item}
-        snapshot={snapshot}
-        selection={selection}
-        navigate={navigate}
-        live={live}
-        containerActions={containerActions}
-        onPrune={setPruneTrigger}
-        actions={
-          item && (
-            <ServerDetailActions
-              item={item}
-              live={live}
-              navigate={navigate}
-              pruneOpen={Boolean(pruneTrigger)}
-              onPrune={setPruneTrigger}
-            />
-          )
-        }
-      />
-      {item && pruneTrigger && (
-        <PruneDockerDialog
-          item={item}
-          live={live}
-          unavailable={
-            !live
-              ? 'Waiting for the console connection.'
-              : !item.online
-                ? 'The agent is offline.'
-                : snapshot?.prune !== true
-                  ? 'Update the agent to prune Docker.'
-                  : snapshot.chart?.docker_available !== true
-                    ? 'Docker inventory is unavailable on this server.'
-                    : undefined
-          }
-          close={() => setPruneTrigger(undefined)}
-          restoreFocus={(event) => {
-            if (pruneTrigger.isConnected) {
-              event.preventDefault()
-              pruneTrigger.focus()
-            }
-          }}
-        />
-      )}
-    </>
+    <ServerDetailPage
+      item={item}
+      snapshot={snapshot}
+      selection={selection}
+      navigate={navigate}
+      live={live}
+      actions={
+        item && (
+          <ServerDetailActions item={item} live={live} navigate={navigate} />
+        )
+      }
+    />
   )
 }
 
@@ -438,14 +398,10 @@ function ServerDetailActions({
   item,
   live,
   navigate,
-  pruneOpen,
-  onPrune,
 }: {
   item: Server
   live?: LiveClient
   navigate: PageProps['navigate']
-  pruneOpen: boolean
-  onPrune: (trigger: HTMLButtonElement) => void
 }) {
   const [dialog, setDialog] = useState<'edit' | 'delete'>()
   const trigger = useRef<HTMLButtonElement>(null)
@@ -472,7 +428,7 @@ function ServerDetailActions({
         <DropdownMenuContent
           align='end'
           onCloseAutoFocus={(event) => {
-            if (dialog || pruneOpen) event.preventDefault()
+            if (dialog) event.preventDefault()
           }}
         >
           <DropdownMenuItem asChild>
@@ -499,14 +455,6 @@ function ServerDetailActions({
           <DropdownMenuItem disabled={!live} onSelect={() => setDialog('edit')}>
             <Pencil aria-hidden='true' />
             Edit server
-          </DropdownMenuItem>
-          <DropdownMenuItem
-            onSelect={() => {
-              if (trigger.current) onPrune(trigger.current)
-            }}
-          >
-            <BrushCleaning aria-hidden='true' />
-            Prune Docker
           </DropdownMenuItem>
           <DropdownMenuItem
             disabled={!live}

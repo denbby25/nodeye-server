@@ -41,6 +41,62 @@ pub async fn time_zone(db: &SqlitePool) -> Result<String, sqlx::Error> {
         .unwrap_or_else(|| "UTC".into()))
 }
 
+pub async fn docker_favorite(db: &SqlitePool) -> Result<Option<Uuid>, sqlx::Error> {
+    let favorite: Option<uuid::fmt::Hyphenated> =
+        sqlx::query_scalar("SELECT favorite_docker_agent_id FROM local_instance")
+            .fetch_one(db)
+            .await?;
+    Ok(favorite.map(uuid::fmt::Hyphenated::into_uuid))
+}
+
+pub async fn save_docker_favorite(
+    db: &SqlitePool,
+    actor: Actor<'_>,
+    agent: Uuid,
+    favorite: bool,
+) -> Result<Value, Problem> {
+    let mut tx = db.begin().await?;
+    let changed = sqlx::query(
+        "UPDATE local_instance SET favorite_docker_agent_id=CASE WHEN ?2 THEN ?1 ELSE NULL END
+         WHERE (CASE WHEN ?2 THEN favorite_docker_agent_id IS NOT ?1
+                     ELSE favorite_docker_agent_id=?1 END)
+           AND EXISTS (SELECT 1 FROM agent WHERE id=?1 AND ready)",
+    )
+    .bind(agent.hyphenated())
+    .bind(favorite)
+    .execute(&mut *tx)
+    .await?;
+    if changed.rows_affected() == 0 {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM agent WHERE id=?1 AND ready)")
+                .bind(agent.hyphenated())
+                .fetch_one(&mut *tx)
+                .await?;
+        if !exists {
+            return Err(Problem::MISSING);
+        }
+    }
+    if changed.rows_affected() > 0 {
+        audit::record(
+            &mut tx,
+            actor,
+            Module::Settings,
+            if favorite {
+                "Set favorite Docker server"
+            } else {
+                "Cleared favorite Docker server"
+            },
+            &agent.to_string(),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    if changed.rows_affected() > 0 {
+        log::info!("Updated Docker favorite (agent {agent}, favorite: {favorite})");
+    }
+    Ok(json!({"favorite":favorite}))
+}
+
 pub fn time_zones() -> impl Iterator<Item = &'static str> {
     TZ_VARIANTS.iter().copied().map(Tz::name)
 }

@@ -119,9 +119,9 @@ export default function ContainerLogsPage({
             href={
               server
                 ? monitoringPath(
-                    `/servers/${encodeURIComponent(server)}?tab=containers`
+                    `/docker?agent=${encodeURIComponent(server)}&tab=containers`
                   )
-                : monitoringPath('/servers')
+                : monitoringPath('/docker')
             }
             onClick={(event) => {
               if (
@@ -132,11 +132,11 @@ export default function ContainerLogsPage({
               )
                 return
               event.preventDefault()
-              navigate('servers', back)
+              navigate('docker', back)
             }}
           >
             <ArrowLeft aria-hidden='true' />
-            {server ? 'Back to containers' : 'Back to servers'}
+            {server ? 'Back to containers' : 'Back to Docker'}
           </a>
         </Button>
         <h1

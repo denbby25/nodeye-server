@@ -26,7 +26,7 @@ import {
 } from '@/components/ui/table'
 import { IconButton } from '@/components/action-button'
 import type { LiveClient } from './api'
-import { Status, Trend } from './components'
+import { Status, Trend, recordTableFrame } from './components'
 import type { ProbeResult, UptimeEvent } from './model'
 
 export function MonitorMetrics({
@@ -86,8 +86,8 @@ export function MonitorEvents({
       <CardContent className='min-w-0 px-4'>
         {events ? (
           events.length ? (
-            <div className='overflow-hidden rounded-md border'>
-              <Table scrollLabel='Uptime events' className='table-fixed'>
+            <div className={recordTableFrame}>
+              <Table scrollLabel='Uptime events'>
                 <TableHeader>
                   <TableRow>
                     <TableHead className='w-[23%] wrap-anywhere whitespace-normal'>

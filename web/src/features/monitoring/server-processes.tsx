@@ -19,7 +19,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { ApiError, type LiveClient } from './api'
-import { SectionHeading, TruncatedValue } from './components'
+import { SectionHeading, TruncatedValue, recordTableFrame } from './components'
 import { InventoryPagination } from './inventory-pagination'
 import { bytes, hostUptime } from './model'
 
@@ -198,14 +198,14 @@ export function ServerProcesses({
               Loading host processes
             </span>
           )}
-          <div className='min-w-0 rounded-lg border [&_[data-slot=table-container]]:rounded-lg'>
+          <div className={recordTableFrame}>
             <Table
               aria-labelledby='host-processes'
               aria-busy={pending}
               scrollLabel='Host process inventory'
-              className='min-w-[70rem] table-fixed'
+              className='min-w-[70rem]'
             >
-              <TableHeader className='bg-muted/45'>
+              <TableHeader>
                 <TableRow>
                   <TableHead
                     scope='col'
@@ -254,17 +254,15 @@ export function ServerProcesses({
               </TableBody>
             </Table>
           </div>
-          {data && (
-            <InventoryPagination
-              page={data.page}
-              pageCount={data.page_count}
-              setPage={(page) => setQuery({ sort: selectedSort, page })}
-              disabled={pending}
-              label='Host process pages'
-            />
-          )}
         </>
       )}
+      <InventoryPagination
+        page={data?.page ?? 1}
+        pageCount={Math.max(1, data?.page_count ?? 0)}
+        setPage={(page) => setQuery({ sort: selectedSort, page })}
+        disabled={!data || pending}
+        label='Host process pages'
+      />
     </section>
   )
 }

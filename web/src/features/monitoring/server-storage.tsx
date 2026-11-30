@@ -7,7 +7,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { SectionHeading } from './components'
+import { SectionHeading, recordTableFrame } from './components'
 import { bytes, memoryPercentage, percentage, type Filesystem } from './model'
 
 const measurements = Object.entries({
@@ -29,13 +29,13 @@ export function ServerStorage({ filesystems }: { filesystems?: Filesystem[] }) {
       <SectionHeading id='server-storage' icon={HardDrive}>
         Mounted storage
       </SectionHeading>
-      <div className='min-w-0 rounded-lg border [&_[data-slot=table-container]]:rounded-lg'>
+      <div className={recordTableFrame}>
         <Table
           aria-label='Mounted storage metrics'
           scrollLabel='Mounted storage metrics'
-          className='min-w-[48rem] table-fixed'
+          className='min-w-[48rem]'
         >
-          <TableHeader className='bg-muted/45'>
+          <TableHeader>
             <TableRow>
               <TableHead scope='col' className='w-[35%] whitespace-normal'>
                 Mount path

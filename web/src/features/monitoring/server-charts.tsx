@@ -1,7 +1,6 @@
 import { memo, useMemo, useState, type ReactNode } from 'react'
 import {
   Activity,
-  Boxes,
   Cpu,
   HardDrive,
   MemoryStick,
@@ -64,6 +63,7 @@ export default memo(
     range,
     containers,
     storage,
+    dockerOnly = false,
   }: {
     timeZone?: string
     frames: ChartFrame[]
@@ -72,10 +72,8 @@ export default memo(
     range: ChartRange
     containers: Container[]
     storage?: Filesystem | null
+    dockerOnly?: boolean
   }) {
-    const names = new Map(
-      containers.map((container) => [container.id, container.name])
-    )
     const times = useMemo(
       () => ({
         axis: clockFormat(
@@ -94,6 +92,47 @@ export default memo(
       [range, timeZone]
     )
     const base = { window, gap, times }
+    if (dockerOnly) {
+      const names = new Map(
+        containers.map((container) => [container.id, container.name])
+      )
+      const cpu = dockerSeries(frames, names, 2)
+      const ram = dockerSeries(frames, names, 3)
+      const network = dockerSeries(frames, names, 4)
+      return (
+        <div className='grid min-w-0 gap-4'>
+          <div className={grid}>
+            <Chart
+              {...base}
+              {...cpu}
+              stacked
+              title='Docker CPU usage'
+              description='Per container · 100% equals total host CPU capacity'
+              icon={Cpu}
+              format={percentage}
+            />
+            <Chart
+              {...base}
+              {...ram}
+              stacked
+              title='Docker memory usage'
+              description='Working set by container'
+              icon={MemoryStick}
+              format={bytes}
+            />
+          </div>
+          <Chart
+            {...base}
+            {...network}
+            title='Docker network I/O'
+            description='Receive and transmit rates combined per container'
+            icon={Network}
+            format={decimalByteRate}
+          />
+        </div>
+      )
+    }
+
     const host = frames.map((frame) => {
       return {
         time: Date.parse(frame.time),
@@ -108,9 +147,6 @@ export default memo(
     })
     const newestFirst = frames.slice().reverse()
     const memory = newestFirst.find((frame) => frame.memory != null)?.memory
-    const cpu = dockerSeries(frames, names, 2)
-    const ram = dockerSeries(frames, names, 3)
-    const network = dockerSeries(frames, names, 4)
 
     return (
       <div className='grid min-w-0 gap-4'>
@@ -126,15 +162,6 @@ export default memo(
           />
           <Chart
             {...base}
-            {...cpu}
-            stacked
-            title='Docker CPU usage'
-            description='Per container · 100% equals total host CPU capacity'
-            icon={Boxes}
-            format={percentage}
-          />
-          <Chart
-            {...base}
             title='Memory usage'
             description={
               memory
@@ -146,15 +173,6 @@ export default memo(
             series={[{ key: 'memory', name: 'Used memory', color: teal }]}
             format={bytes}
             capacity={memory?.capacity}
-          />
-          <Chart
-            {...base}
-            {...ram}
-            stacked
-            title='Docker memory usage'
-            description='Working set by container'
-            icon={Boxes}
-            format={bytes}
           />
         </div>
         <div className={grid}>
@@ -174,7 +192,7 @@ export default memo(
             format={formatLoadValue}
           />
         </div>
-        <section aria-label='Network' className={grid}>
+        <section aria-label='Network' className='min-w-0'>
           <Chart
             {...base}
             title='Bandwidth'
@@ -187,19 +205,12 @@ export default memo(
             ]}
             format={decimalByteRate}
           />
-          <Chart
-            {...base}
-            {...network}
-            title='Docker network I/O'
-            description='Receive and transmit rates combined per container'
-            icon={Boxes}
-            format={decimalByteRate}
-          />
         </section>
       </div>
     )
   },
   (previous, next) =>
+    previous.dockerOnly === next.dockerOnly &&
     previous.timeZone === next.timeZone &&
     previous.frames === next.frames &&
     previous.window?.[0] === next.window?.[0] &&

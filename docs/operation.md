@@ -20,7 +20,7 @@ The agent opens one outbound gRPC connection to the configured server URL. HTTPS
 
 The agent samples its Linux host and Docker Engine, retains local history, and streams telemetry to the server while connected. Reconnects replay a short window and report larger gaps. Server details show addresses, interfaces, storage mounts, load averages, swap, and current network rates.
 
-Container pages show inventory, logs, and actions. Available actions are start, stop, restart, recreate, and remove. Docker pruning is recorded before dispatch; confirmed results are audited once. Connected agents can also apply scheduled container updates.
+Open **Docker** to select a server and see its resource overview and container, image, volume, and network inventory. Use the star next to the selector to save or clear the default server. The Containers tab provides logs and actions. Available actions are start, stop, restart, recreate, and remove. Open the Docker **Settings** tab to schedule container updates or choose **Prune Docker** and select which resources to remove from the selected server. The request is recorded before dispatch and confirmed removals are audited once. Connected agents can also apply scheduled container updates.
 
 The image update checker defaults to enabled and runs every five minutes. The audit log and alert retention settings default to 90 days. Change the searchable time zone, checker, and retention in **Settings → General**.
 
@@ -34,7 +34,7 @@ See the [agent uptime documentation](https://github.com/denbby25/nodeye-agent/bl
 
 ## Alerts
 
-Open **Alerts** to review monitoring events and clear the unread count. **Settings** controls installation alerting and per-server usage thresholds. Defaults are 95% CPU, 90% memory, 95% storage per filesystem, and 95% swap.
+The header notification bell updates over the live connection. Open it to clear the unread count and scroll through alerts. A lightly shaded row identifies a previously unread alert while the list is open. Select **View all** to open the searchable alert history. **Settings** on the Alerts page controls installation alerting and per-server usage thresholds. Defaults are 95% CPU, 90% memory, 95% storage per filesystem, and 95% swap.
 
 CPU, memory, filesystem, and swap alerts require 60 seconds at or above the threshold and 60 seconds below it to recover. Offline alerts require 60 seconds without telemetry and 60 seconds of resumed telemetry to recover. Container health alerts require three consecutive failed checks and two passing checks to recover. Uptime checks follow their own retry settings. Restart alerts are limited to one per container per day in the installation time zone.
 
@@ -53,5 +53,7 @@ Open **Audit log** to review successful sign-ins and user-initiated changes. Ent
 REST and WebSocket endpoints are versioned under `/api/v1`. The console uses a session cookie; REST writes require the `X-Nodeye-Client: v1` header. The gRPC gateway uses `nodeye.agent.v1.AgentGateway/OpenSession` for agent traffic.
 
 The WebSocket endpoint at `/api/v1/live` accepts JSON commands with a UUID `id` and an `op`. Subscriptions return an initial snapshot and then refresh snapshots every second. Replies are `{type:"reply",id,ok,data}` or `{type:"reply",id,ok:false,code,message}`. Session expiry or revocation closes the socket with code `4401`.
+
+Snapshots include `unread_alerts` and `latest_alert_id`. The `alert_notifications` command returns alert history with an optional `after` cursor. Set `mark_seen: true` on the first page to acknowledge the current unread alerts. Subscribe to `{page:"docker",agent}` for a server's Docker metrics and inventory summary. Omit `agent` to use the saved favorite or the first server. The `save_docker_favorite` command takes the server UUID as `agent` and a `favorite` boolean.
 
 `GET /health` reports process health. Native clients use the same JSON contract and a cookie jar for the session cookie. Authenticated clients can register or remove an opted-in push device with `PUT` or `DELETE /api/v1/notification-devices`. Send `{"token":"<Firebase registration token>"}` with the usual write headers. A successful update returns `204 No Content`.

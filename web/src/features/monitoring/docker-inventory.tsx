@@ -1,9 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Download } from 'lucide-react'
+import { Download, RefreshCw } from 'lucide-react'
 import { notify } from '@/lib/notifications'
 import { cn } from '@/lib/utils'
 import { Alert, AlertDescription } from '@/components/ui/alert'
-import { Skeleton } from '@/components/ui/skeleton'
 import {
   Table,
   TableBody,
@@ -12,9 +11,14 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { IconButton } from '@/components/action-button'
+import { ActionButton, IconButton } from '@/components/action-button'
 import type { LiveClient } from './api'
-import { Status, TruncatedValue } from './components'
+import {
+  RecordTableSkeletonRows,
+  Status,
+  TruncatedValue,
+  recordTableFrame,
+} from './components'
 import { InventoryPagination } from './inventory-pagination'
 import { bytes } from './model'
 import { useInventoryPage } from './use-inventory-page'
@@ -40,7 +44,7 @@ function resourceKey(item: Inventory['items'][number]) {
   return JSON.stringify([item.id, item.name])
 }
 
-const cell = 'py-2.5 align-top whitespace-normal wrap-anywhere'
+const cell = 'align-top wrap-anywhere whitespace-normal'
 const sizeCell = 'text-right tabular-nums whitespace-nowrap'
 const volumeWidths = [
   'w-[22%]',
@@ -51,7 +55,7 @@ const volumeWidths = [
   'w-[10%] @min-[46rem]/content:w-26',
 ]
 const networkWidths = ['w-[32%]', 'w-[14%]', 'w-[12%]', 'w-[42%]']
-const imageWidths = ['w-[40%]', '', '', 'w-16 text-end']
+const imageWidths = ['w-[40%]', '', '', 'w-20 text-end']
 
 export function DockerInventory({
   kind,
@@ -171,41 +175,42 @@ export function DockerInventory({
     [images, items]
   )
   const { rows, pagination } = useInventoryPage(orderedItems)
-  const padding = images || volumes ? 'px-1.5 sm:px-3' : 'px-3'
   const widths = volumes ? volumeWidths : networks ? networkWidths : imageWidths
   const heading = `Docker ${kind}`
+  const loading = Boolean(live) && inventory === undefined && !error
   return (
     <section aria-label={heading} className='grid min-w-0 gap-3'>
-      <div className='min-w-0 rounded-lg border'>
+      <div className={recordTableFrame}>
         <Table
           aria-label={heading}
+          aria-busy={loading}
           scrollLabel={`${heading} table`}
-          className={cn('table-fixed', volumes && 'min-w-[48rem]')}
+          className={volumes ? 'min-w-[48rem]' : undefined}
         >
-          <TableHeader className='bg-muted/45'>
+          <TableHeader>
             <TableRow>
               {columns.map((column, index) => (
                 <TableHead
                   key={column}
                   scope='col'
-                  aria-label={column === 'Actions' ? column : undefined}
                   className={cn(
-                    padding,
-                    cell,
-                    (column === 'Size' || column === 'Used Size') && sizeCell,
+                    'whitespace-normal',
+                    (column === 'Size' || column === 'Used Size') && 'text-end',
                     widths[index]
                   )}
                 >
-                  {column !== 'Actions' && column}
+                  {column}
                 </TableHead>
               ))}
             </TableRow>
           </TableHeader>
           <TableBody>
-            {rows?.length ? (
+            {loading ? (
+              <RecordTableSkeletonRows columns={columns.length} />
+            ) : rows?.length ? (
               rows.map((item) => (
                 <TableRow key={resourceKey(item)}>
-                  <TableCell className={`${padding} ${cell} font-medium`}>
+                  <TableCell className={`${cell} font-medium`}>
                     <div className='flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1'>
                       <span className='max-w-full min-w-0'>
                         {item.name || (images ? '—' : item.id)}
@@ -218,12 +223,12 @@ export function DockerInventory({
                     </div>
                   </TableCell>
                   {volumes && (
-                    <TableCell className={`${padding} ${cell} text-xs`}>
+                    <TableCell className={cell}>
                       {item.mountpoint || '—'}
                     </TableCell>
                   )}
                   {volumes && (
-                    <TableCell className={`${padding} ${cell}`}>
+                    <TableCell className={cell}>
                       {item.containers?.length ? (
                         <ul>
                           {item.containers.map((name) => (
@@ -235,18 +240,18 @@ export function DockerInventory({
                       )}
                     </TableCell>
                   )}
-                  <TableCell className={cn(padding, cell, images && 'text-xs')}>
+                  <TableCell className={cell}>
                     {images ? (
                       <TruncatedValue>{item.id}</TruncatedValue>
                     ) : (
                       item.driver || '—'
                     )}
                   </TableCell>
-                  <TableCell className={cn(padding, cell, images && sizeCell)}>
+                  <TableCell className={cn(cell, images && sizeCell)}>
                     {images ? bytes(item.size ?? 0) : item.scope || '—'}
                   </TableCell>
                   {images && (
-                    <TableCell className='p-1 text-end align-top'>
+                    <TableCell className='py-1 text-end align-top'>
                       {(item.update_available ||
                         pulling === resourceKey(item)) && (
                         <IconButton
@@ -262,12 +267,12 @@ export function DockerInventory({
                     </TableCell>
                   )}
                   {volumes && (
-                    <TableCell className={cn(padding, cell, sizeCell)}>
+                    <TableCell className={cn(cell, sizeCell)}>
                       {bytes(item.size ?? 0)}
                     </TableCell>
                   )}
                   {networks && (
-                    <TableCell className={`${padding} ${cell} tabular-nums`}>
+                    <TableCell className={`${cell} tabular-nums`}>
                       <NetworkSubnets pools={item.pools} />
                     </TableCell>
                   )}
@@ -277,14 +282,23 @@ export function DockerInventory({
               <TableRow>
                 <TableCell
                   colSpan={columns.length}
-                  className={`${padding} ${cell} py-8 text-center text-muted-foreground`}
+                  className='py-12 text-center whitespace-normal text-muted-foreground'
                 >
-                  <div className='sticky start-3 max-w-[calc(100cqw-1.5rem)]'>
-                    {live && inventory === undefined && !error ? (
-                      <Skeleton
-                        className='mx-auto h-5 w-32 max-w-full'
-                        aria-label={`Loading ${kind}`}
-                      />
+                  <div className='sticky start-2 flex max-w-[calc(100cqw-1rem)] flex-col items-center gap-3'>
+                    {error ? (
+                      <>
+                        <span role='status'>{error}</span>
+                        <ActionButton
+                          icon={RefreshCw}
+                          variant='outline'
+                          onClick={() => {
+                            setError('')
+                            setRefreshKey((value) => value + 1)
+                          }}
+                        >
+                          Try again
+                        </ActionButton>
+                      </>
                     ) : (
                       `No ${kind} reported for this server.`
                     )}
@@ -296,7 +310,7 @@ export function DockerInventory({
         </Table>
       </div>
       <InventoryPagination {...pagination} label={`${heading} pages`} />
-      {error && (
+      {error && Boolean(rows?.length) && (
         <Alert>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
