@@ -5,6 +5,7 @@ import type { MonitorSettings, MonitorType } from './uptime-model'
 export type Page =
   | 'overview'
   | 'servers'
+  | 'docker'
   | 'uptime'
   | 'alerts'
   | 'audit-logs'
@@ -189,6 +190,8 @@ export type Snapshot = {
   time_zone?: string
   general?: GeneralSettings
   auto_updates?: AutoUpdates
+  docker_agent?: string | null
+  favorite_docker_agent?: string | null
   docker_inventory_revision?: string | null
   docker_summary?: {
     images: DockerUsage | null
@@ -208,6 +211,7 @@ export type Snapshot = {
   server_options?: Pick<Server, 'id' | 'name'>[]
   alerts?: AlertEntry[]
   unread_alerts?: number
+  latest_alert_id?: number | null
   containers?: Container[]
   limited?: boolean
   chart?: ChartFrame | null

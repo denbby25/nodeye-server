@@ -11,6 +11,7 @@
 
 <p align="center">
   <a href="https://nodeye.app">nodeye.app</a> ·
+  <a href="#screenshots">Screenshots</a> ·
   <a href="#quick-start">Try it with Docker</a> ·
   <a href="#documentation">Documentation</a> ·
   <a href="LICENSE">Apache-2.0</a>
@@ -28,6 +29,24 @@ Check whether your home server is running out of space. When a website goes down
 If your dashboard is hard to reach from outside your network, Nodeye Cloud hosts it for you. Agents connect outbound, so you can monitor private hosts without a public IP or port forwarding. [Explore Nodeye Cloud](https://nodeye.app/#pricing).
 
 **Nodeye Mobile** is a paid companion app for push alerts, still in development and unavailable for beta testing.
+
+## Screenshots
+
+### Overview
+
+![Nodeye overview showing server health, uptime checks, recent alerts, and fleet resource usage](docs/screenshots/overview.webp)
+
+### Server dashboard
+
+![Nodeye server dashboard showing host information, storage usage, and CPU, memory, load, and bandwidth charts](docs/screenshots/server-dashboard.webp)
+
+### Docker
+
+![Nodeye Docker page showing a server selector, Docker usage charts, and tabs for containers, images, volumes, and networks](docs/screenshots/docker.webp)
+
+### Uptime
+
+![Nodeye uptime view showing the monitor list, heartbeat history, and a response-time chart](docs/screenshots/uptime.webp)
 
 ## Quick start
 
@@ -76,12 +95,16 @@ For an agent on another Linux host, use the installation command from the consol
 
 ## Documentation
 
-| Guide | Covers |
-| --- | --- |
-| [Installation](docs/installation.md) | Agent connections, HTTPS, backups, and upgrades |
+| Guide                                  | Covers                                                     |
+| -------------------------------------- | ---------------------------------------------------------- |
+| [Installation](docs/installation.md)   | Agent connections, HTTPS, backups, and upgrades            |
 | [Configuration](docs/configuration.md) | Environment variables, browser origins, and proxy behavior |
-| [Operation](docs/operation.md) | Metrics, alerts, audit history, and cloud check-ins |
-| [Development](docs/development.md) | Source builds and local checks |
+| [Operation](docs/operation.md)         | Metrics, alerts, audit history, and cloud check-ins        |
+| [Development](docs/development.md)     | Source builds and local checks                             |
+
+## Acknowledgments
+
+Nodeye’s web console draws inspiration from [Beszel](https://github.com/henrygd/beszel) and [Uptime Kuma](https://github.com/louislam/uptime-kuma) for the way they make server health and uptime easy to read at a glance.
 
 ## License
 

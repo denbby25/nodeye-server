@@ -122,6 +122,15 @@ enum Command {
     Subscribe {
         view: View,
     },
+    AlertNotifications {
+        after: Option<String>,
+        #[serde(default)]
+        mark_seen: bool,
+    },
+    SaveDockerFavorite {
+        agent: Uuid,
+        favorite: bool,
+    },
     ChartHistory {
         agent: Uuid,
         range: Range,
@@ -229,6 +238,8 @@ impl Command {
     fn name(&self) -> &'static str {
         match self {
             Self::Subscribe { .. } => "subscribe",
+            Self::AlertNotifications { .. } => "alert_notifications",
+            Self::SaveDockerFavorite { .. } => "save_docker_favorite",
             Self::ChartHistory { .. } => "chart_history",
             Self::HostProcesses { .. } => "host_processes",
             Self::DockerInventory { .. } => "docker_inventory",
@@ -501,11 +512,17 @@ async fn execute(
             connection.view = None;
             let mut data = snapshot(app, &view).await?;
             if entering_alerts {
-                alerts::mark_seen(&app.db).await?;
+                alerts::mark_seen(&app.db, data["latest_alert_id"].as_i64()).await?;
                 data["unread_alerts"] = json!(0);
             }
             connection.view = Some((request.id, view));
             Ok(data)
+        }
+        Command::AlertNotifications { after, mark_seen } => {
+            alerts::notifications(&app.db, after, mark_seen).await
+        }
+        Command::SaveDockerFavorite { agent, favorite } => {
+            settings::save_docker_favorite(&app.db, actor, agent, favorite).await
         }
         Command::ChartHistory {
             agent,

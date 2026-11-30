@@ -200,6 +200,19 @@ export type RecordTableSubscription = {
   pagination: ComponentProps<typeof CursorPagination>
 }
 
+export const recordTableFrame =
+  'overflow-hidden rounded-md border [&_[data-slot=table]]:table-fixed'
+
+export function RecordTableSkeletonRows({ columns }: { columns: number }) {
+  return Array.from({ length: 3 }, (_, index) => (
+    <TableRow key={index}>
+      <TableCell colSpan={columns}>
+        <Skeleton className='h-6 w-full' />
+      </TableCell>
+    </TableRow>
+  ))
+}
+
 export function ResourceTable({
   columns,
   rows,
@@ -208,7 +221,6 @@ export function ResourceTable({
   className,
   scrollLabel,
   showActions = false,
-  alwaysPaginate = false,
   extraFilters,
   filter = { label: 'Status', all: 'All statuses' },
   error,
@@ -223,7 +235,6 @@ export function ResourceTable({
   className?: string
   scrollLabel: string
   showActions?: boolean
-  alwaysPaginate?: boolean
   extraFilters?: ReactNode
   filter?: { label: string; all: string }
   error?: string
@@ -277,8 +288,8 @@ export function ResourceTable({
     setPage(1)
   }
   return (
-    <div className={cn('@container/records grid min-w-0 gap-3', className)}>
-      <div className='flex flex-wrap items-center justify-between gap-2'>
+    <div className={cn('@container/records grid min-w-0', className)}>
+      <div className='mb-3 flex flex-wrap items-center justify-between gap-2'>
         <div className='relative w-full sm:w-64'>
           <Search
             aria-hidden='true'
@@ -315,13 +326,7 @@ export function ResourceTable({
           {extraFilters}
         </div>
       </div>
-      <div
-        className={
-          renderCards
-            ? 'grid min-w-0 gap-3'
-            : 'overflow-hidden rounded-md border [&_[data-slot=table]]:table-fixed'
-        }
-      >
+      <div className={renderCards ? 'grid min-w-0 gap-3' : recordTableFrame}>
         {renderCards ? (
           renderCards(visible, emptyMessage)
         ) : (
@@ -354,13 +359,7 @@ export function ResourceTable({
                   </TableCell>
                 </TableRow>
               ) : !visible ? (
-                Array.from({ length: 3 }, (_, index) => (
-                  <TableRow key={index}>
-                    <TableCell colSpan={columnCount}>
-                      <Skeleton className='h-6 w-full' />
-                    </TableCell>
-                  </TableRow>
-                ))
+                <RecordTableSkeletonRows columns={columnCount} />
               ) : visible.length === 0 ? (
                 <TableRow>
                   <TableCell
@@ -417,12 +416,8 @@ export function ResourceTable({
             </TableBody>
           </Table>
         )}
-        {(alwaysPaginate || pagination.page > 1 || pagination.hasNext) && (
-          <div className='border-t px-2'>
-            <CursorPagination {...pagination} />
-          </div>
-        )}
       </div>
+      <CursorPagination {...pagination} />
     </div>
   )
 }

@@ -4,8 +4,8 @@ const pageSize = 10
 
 export function useInventoryPage<T>(items: T[] | undefined) {
   const [preferredPage, setPage] = useState(1)
-  const pageCount = Math.ceil((items?.length ?? 0) / pageSize)
-  const page = Math.min(preferredPage, Math.max(1, pageCount))
+  const pageCount = Math.max(1, Math.ceil((items?.length ?? 0) / pageSize))
+  const page = Math.min(preferredPage, pageCount)
   if (items && preferredPage !== page) setPage(page)
 
   const start = (page - 1) * pageSize

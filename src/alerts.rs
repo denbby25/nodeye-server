@@ -147,24 +147,66 @@ impl Entry {
     }
 }
 
-pub async fn unread_count(db: &SqlitePool) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT count(*) FROM alert_event
-         WHERE id>(SELECT alerts_seen_through FROM local_instance)",
+pub async fn status(db: &SqlitePool) -> Result<(i64, Option<i64>), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM alert_event
+                 WHERE id>(SELECT alerts_seen_through FROM local_instance)),
+                (SELECT max(id) FROM alert_event)",
     )
     .fetch_one(db)
     .await
 }
 
-pub async fn mark_seen(db: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE local_instance
-         SET alerts_seen_through=(SELECT max(id) FROM alert_event)
-         WHERE alerts_seen_through<(SELECT max(id) FROM alert_event)",
-    )
-    .execute(db)
-    .await?;
+pub async fn mark_seen(db: &SqlitePool, through: Option<i64>) -> Result<(), sqlx::Error> {
+    let Some(through) = through else {
+        return Ok(());
+    };
+    sqlx::query("UPDATE local_instance SET alerts_seen_through=?1 WHERE alerts_seen_through<?1")
+        .bind(through)
+        .execute(db)
+        .await?;
     Ok(())
+}
+
+pub async fn notifications(
+    db: &SqlitePool,
+    after: Option<String>,
+    mark_seen: bool,
+) -> Result<Value, Problem> {
+    if mark_seen && after.is_some() {
+        return Err(Problem::INVALID);
+    }
+    let read_status = if mark_seen {
+        Some(
+            sqlx::query_as::<_, (i64, Option<i64>)>(
+                "SELECT alerts_seen_through,(SELECT max(id) FROM alert_event) FROM local_instance",
+            )
+            .fetch_one(db)
+            .await?,
+        )
+    } else {
+        None
+    };
+    let zone = crate::settings::time_zone(db)
+        .await?
+        .parse()
+        .unwrap_or(Tz::UTC);
+    let mut page = list(
+        db,
+        None,
+        &Filters {
+            after,
+            ..Filters::default()
+        },
+        zone,
+    )
+    .await?;
+    if let Some((previously_seen, latest)) = read_status {
+        self::mark_seen(db, latest).await?;
+        page["previously_seen_through"] = json!(previously_seen);
+        page["seen_through"] = json!(latest.unwrap_or_default());
+    }
+    Ok(page)
 }
 
 pub async fn list(
@@ -868,24 +910,31 @@ mod tests {
     #[tokio::test]
     async fn reading_alerts_advances_the_marker_and_preserves_history() {
         let db = database().await;
-        mark_seen(&db).await.unwrap();
+        mark_seen(&db, status(&db).await.unwrap().1).await.unwrap();
         sqlx::query("INSERT INTO alert_event (message,source) VALUES ('Server offline','SERVER'),('Check down','UPTIME')")
             .execute(&db)
             .await
             .unwrap();
-        assert_eq!(unread_count(&db).await.unwrap(), 2);
+        let preview = notifications(&db, None, false).await.unwrap();
+        assert_eq!(preview["alerts"].as_array().unwrap().len(), 2);
+        assert_eq!(status(&db).await.unwrap().0, 2);
 
-        mark_seen(&db).await.unwrap();
-        mark_seen(&db).await.unwrap();
-        assert_eq!(unread_count(&db).await.unwrap(), 0);
+        let opened = notifications(&db, None, true).await.unwrap();
+        assert_eq!(opened["alerts"], preview["alerts"]);
+        assert_eq!(opened["previously_seen_through"], 0);
+        let seen = opened["seen_through"].as_i64();
+        assert_eq!(status(&db).await.unwrap().0, 0);
         assert_eq!(recent(&db, Tz::UTC).await.unwrap().len(), 2);
 
         sqlx::query("INSERT INTO alert_event (message,source) VALUES ('High memory use','SERVER')")
             .execute(&db)
             .await
             .unwrap();
-        assert_eq!(unread_count(&db).await.unwrap(), 1);
+        mark_seen(&db, seen).await.unwrap();
+        assert_eq!(status(&db).await.unwrap().0, 1);
         assert_eq!(recent(&db, Tz::UTC).await.unwrap().len(), 3);
+        let reopened = notifications(&db, None, true).await.unwrap();
+        assert_eq!(reopened["previously_seen_through"].as_i64(), seen);
     }
 
     #[tokio::test]

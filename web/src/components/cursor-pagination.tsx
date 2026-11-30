@@ -19,7 +19,7 @@ export function CursorPagination({
   return (
     <nav
       aria-label='Table pagination'
-      className='flex items-center justify-between gap-4 py-2'
+      className='flex items-center justify-between gap-4 py-4'
     >
       <p className='text-sm text-muted-foreground' aria-live='polite'>
         Page {page}

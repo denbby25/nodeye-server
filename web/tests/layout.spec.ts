@@ -252,6 +252,7 @@ test('overview fits phone, tablet, landscape, and desktop widths', async ({
     document.documentElement.style.fontSize = ''
   })
   await page.setViewportSize({ width: 1440, height: 900 })
+  await expect(page.getByRole('banner')).toHaveCSS('height', '68px')
   await expect
     .poll(async () => {
       const [alertsBounds, healthBounds] = await Promise.all([
@@ -684,7 +685,14 @@ test('server details fit long names, addresses, charts, and the time range on na
                   pools: request.kind === 'networks' ? pools : undefined,
                 },
                 ...Array.from(
-                  { length: request.kind === 'networks' ? 0 : 10 },
+                  {
+                    length:
+                      request.kind === 'images'
+                        ? 110
+                        : request.kind === 'volumes'
+                          ? 10
+                          : 0,
+                  },
                   (_, index) => ({
                     id: String(index),
                     name: `resource-${index}`,
@@ -735,6 +743,12 @@ test('server details fit long names, addresses, charts, and the time range on na
                       containers: 11,
                     },
                   ],
+                  server_options:
+                    request.view?.page === 'docker'
+                      ? [{ id: agent, name }]
+                      : undefined,
+                  docker_agent:
+                    request.view?.page === 'docker' ? agent : undefined,
                   detail: {
                     metrics: { cpu: 24, memory, addresses, load, filesystems },
                     observed_at: observed,
@@ -805,30 +819,26 @@ test('server details fit long names, addresses, charts, and the time range on na
   const heading = page.getByRole('heading', { name, exact: true })
   await heading.waitFor()
   const tabs = page.getByRole('tablist', { name: 'Server details' })
-  const dockerResource = page.getByRole('combobox', { name: 'Docker resource' })
-  const dockerPrune = page.getByRole('button', { name: 'Prune Docker' })
+  const dockerResource = page.getByRole('combobox', { name: 'Server' })
+  const favorite = page.getByRole('button', { name: 'Favorite server' })
+  const dockerTabs = page.getByRole('tablist', { name: 'Docker resources' })
   async function selectDockerResource(name: string) {
-    await dockerResource.click()
-    await page.getByRole('option', { name, exact: true }).click()
+    await dockerTabs.getByRole('tab', { name, exact: true }).click()
   }
-  async function dockerTableFollowsSelector(table: Locator) {
+  async function dockerControlsFit() {
     const selector = (await dockerResource.boundingBox())!
-    const prune = (await dockerPrune.boundingBox())!
-    const inventory = (await table.boundingBox())!
-    const rootFontSize = await table.evaluate((element) =>
-      parseFloat(
-        getComputedStyle(element.ownerDocument.documentElement).fontSize
+    const star = (await favorite.boundingBox())!
+    expect(selector.x + selector.width).toBeLessThanOrEqual(
+      await page.evaluate(() => innerWidth)
+    )
+    expect(star.x + star.width).toBeLessThanOrEqual(
+      await page.evaluate(() => innerWidth)
+    )
+    expect(
+      await dockerResource.evaluate(
+        (node) => node.scrollWidth <= node.clientWidth + 1
       )
-    )
-    expect(inventory.y - (selector.y + selector.height)).toBeLessThanOrEqual(
-      rootFontSize * 0.75 + 2
-    )
-    const gap = prune.x - (selector.x + selector.width)
-    expect(gap).toBeGreaterThan(0)
-    expect(gap).toBeLessThanOrEqual(rootFontSize / 2 + 1)
-    expect(prune.y + prune.height / 2).toBeCloseTo(
-      selector.y + selector.height / 2
-    )
+    ).toBe(true)
   }
 
   async function focusAfterScrolling(label: Locator) {
@@ -866,8 +876,6 @@ test('server details fit long names, addresses, charts, and the time range on na
     })
   const loadChart = chartCard('Load average')
   const storageChart = chartCard('Storage')
-  const dockerStats = page.getByRole('region', { name: 'Docker statistics' })
-  const statFooters = dockerStats.locator('[data-slot=card-content] p + p')
   await loadChart.locator('.recharts-surface').waitFor()
   await storageChart.locator('.recharts-pie-sector').first().waitFor()
   for (const [width, height] of [
@@ -881,15 +889,6 @@ test('server details fit long names, addresses, charts, and the time range on na
     await page.setViewportSize({ width, height })
     await documentFits(page)
     await tabsFit()
-    await expect
-      .poll(() =>
-        statFooters.evaluateAll((footers) =>
-          footers.every(
-            (footer) => footer.scrollWidth <= footer.clientWidth + 1
-          )
-        )
-      )
-      .toBe(true)
   }
 
   async function imageIdFits(label: Locator) {
@@ -920,7 +919,22 @@ test('server details fit long names, addresses, charts, and the time range on na
     return box
   }
 
+  for (const title of [
+    'CPU usage',
+    'Memory usage',
+    'Load average',
+    'Bandwidth',
+  ]) {
+    await hoverMetric(title)
+    await expect(page.getByRole('dialog', { name: title })).toBeInViewport({
+      ratio: 0.99,
+    })
+    await page.mouse.move(0, 0)
+  }
+
+  await page.goto('/docker')
   const metrics = page.getByRole('dialog', { name: 'Docker CPU usage' })
+  await chartCard('Docker CPU usage').locator('.recharts-surface').waitFor()
   for (const [width, height] of [
     [1440, 900],
     [390, 740],
@@ -951,22 +965,29 @@ test('server details fit long names, addresses, charts, and the time range on na
   }
   await page.setViewportSize({ width: 1440, height: 900 })
 
-  for (const title of [
-    'CPU usage',
-    'Memory usage',
-    'Docker memory usage',
-    'Load average',
-    'Bandwidth',
-    'Docker network I/O',
-  ]) {
-    await hoverMetric(title)
-    await expect(page.getByRole('dialog', { name: title })).toBeInViewport({
-      ratio: 0.99,
-    })
-    await page.mouse.move(0, 0)
+  for (const width of [1440, 1024, 768, 390]) {
+    await page.setViewportSize({ width, height: 900 })
+    const cpuCard = chartCard('Docker CPU usage')
+    const memoryCard = chartCard('Docker memory usage')
+    const networkCard = chartCard('Docker network I/O')
+    await expect(networkCard).toBeVisible()
+    await expect
+      .poll(async () => {
+        const [cpu, memory, network] = await Promise.all(
+          [cpuCard, memoryCard, networkCard].map((card) => card.boundingBox())
+        )
+        if (!cpu || !memory || !network) return false
+        return (
+          Math.abs(network.x - cpu.x) < 1 &&
+          Math.abs(network.x + network.width - memory.x - memory.width) < 1 &&
+          network.y >= memory.y + memory.height
+        )
+      })
+      .toBe(true)
+    await documentFits(page)
   }
-
-  await tabs.getByRole('tab', { name: 'Docker' }).click()
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/docker?tab=containers')
   const desktopContainers = page.getByRole('region', {
     name: 'Docker container inventory',
   })
@@ -977,17 +998,16 @@ test('server details fit long names, addresses, charts, and the time range on na
     )
   ).toBe(true)
 
-  await tabs.getByRole('tab', { name: 'Storage', exact: true }).click()
+  await page.goto(`/servers/${agent}?tab=storage`)
   const desktopStorage = page.getByRole('table', {
     name: 'Mounted storage metrics',
   })
   await expect(desktopStorage).toBeVisible()
   await documentFits(page)
-  await tabs.getByRole('tab', { name: 'Docker' }).click()
-  await selectDockerResource('Volumes')
+  await page.goto('/docker?tab=volumes')
   const volumeTable = page.getByRole('table', { name: 'Docker volumes' })
   await expect(volumeTable.getByText(volume, { exact: true })).toBeVisible()
-  await dockerTableFollowsSelector(volumeTable)
+  await dockerControlsFit()
   const nameAndPathWidth = await volumeTable
     .getByRole('columnheader', { name: /^(Name|Path)$/ })
     .evaluateAll((columns) =>
@@ -1013,8 +1033,11 @@ test('server details fit long names, addresses, charts, and the time range on na
   )
 
   await page.setViewportSize({ width: 320, height: 740 })
-  await page.addStyleTag({ content: 'html { font-size: 200%; }' })
-  await tabs.getByRole('tab', { name: 'Dashboard' }).click()
+  await page.goto(`/servers/${agent}`)
+  const enlargedText = () =>
+    page.addStyleTag({ content: 'html { font-size: 200%; }' })
+  await enlargedText()
+  await storageChart.waitFor()
   const stackedStorageBox = (await storageChart.boundingBox())!
   const stackedLoadBox = (await loadChart.boundingBox())!
   expect(stackedStorageBox.y + stackedStorageBox.height).toBeLessThan(
@@ -1047,7 +1070,9 @@ test('server details fit long names, addresses, charts, and the time range on na
       (element) => element.scrollWidth <= element.clientWidth + 1
     )
   ).toBe(true)
-  await tabs.getByRole('tab', { name: 'Docker' }).click()
+  await page.goto('/docker?tab=containers')
+  await enlargedText()
+  await dockerControlsFit()
   const table = page.getByRole('region', { name: 'Docker container inventory' })
   const tableBox = await table.boundingBox()
   expect((tableBox?.x || 0) + (tableBox?.width || 0)).toBeLessThanOrEqual(321)
@@ -1096,11 +1121,27 @@ test('server details fit long names, addresses, charts, and the time range on na
   expect((menu?.x || 0) + (menu?.width || 0)).toBeLessThanOrEqual(321)
   await page.keyboard.press('Escape')
 
-  async function paginationFits(heading: string, pageCount = 2) {
+  async function paginationFits(
+    label: string,
+    tableRegion: Locator,
+    pageCount: number
+  ) {
     const pagination = page.getByRole('navigation', {
-      name: `Docker ${heading} pages`,
+      name: label,
     })
     await expect(pagination.getByText(`Page 1 of ${pageCount}`)).toBeVisible()
+    await expect(
+      pagination.getByRole('button', { name: 'Previous page' })
+    ).toBeVisible()
+    await expect(
+      pagination.getByRole('button', { name: 'Next page' })
+    ).toBeVisible()
+    const [tableBox, paginationBox] = await Promise.all([
+      tableRegion.locator('..').boundingBox(),
+      pagination.boundingBox(),
+    ])
+    expect(paginationBox!.y).toBeGreaterThan(tableBox!.y + tableBox!.height)
+    expect(paginationBox!.x).toBeCloseTo(tableBox!.x)
     await expect
       .poll(() =>
         pagination.evaluate((nav) =>
@@ -1116,20 +1157,20 @@ test('server details fit long names, addresses, charts, and the time range on na
       )
       .toBe(true)
   }
-  await paginationFits('container')
+  await paginationFits('Docker container pages', table, 2)
 
-  for (const [tab, text] of [
-    ['Volumes', volume],
-    ['Images', image],
-    ['Networks', network],
-  ]) {
+  for (const [tab, inventoryType, text, pageCount] of [
+    ['Volumes', 'volumes', volume, 2],
+    ['Images', 'images', image, 12],
+    ['Networks', 'networks', network, 1],
+  ] as const) {
     await selectDockerResource(tab)
     const inventory = page.getByRole('table', {
-      name: `Docker ${tab.toLowerCase()}`,
+      name: `Docker ${inventoryType}`,
     })
     const value = inventory.getByText(text, { exact: true })
     await expect(value).toBeVisible()
-    await dockerTableFollowsSelector(inventory)
+    await dockerControlsFit()
     await documentFits(page)
     expect(
       await value.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)
@@ -1138,7 +1179,11 @@ test('server details fit long names, addresses, charts, and the time range on na
     await expect(
       inventory.getByRole('columnheader', { name: metadata, exact: true })
     ).toBeVisible()
-    await paginationFits(tab.toLowerCase(), tab === 'Networks' ? 1 : 2)
+    await paginationFits(
+      `Docker ${inventoryType} pages`,
+      page.getByRole('region', { name: `Docker ${inventoryType} table` }),
+      pageCount
+    )
     if (tab === 'Networks') {
       const networkTable = page.getByRole('table', { name: 'Docker networks' })
       for (const { subnet } of pools) {
@@ -1199,7 +1244,8 @@ test('server details fit long names, addresses, charts, and the time range on na
     }
   }
 
-  await tabs.getByRole('tab', { name: 'Processes' }).click()
+  await page.goto(`/servers/${agent}?tab=processes`)
+  await enlargedText()
   const processTable = page.getByRole('table', { name: 'Host processes' })
   await expect(
     processTable.getByText(processName, { exact: true })
@@ -1231,24 +1277,13 @@ test('server details fit long names, addresses, charts, and the time range on na
       .evaluate((node) => node.scrollWidth > node.clientWidth + 1)
   ).toBe(true)
   await documentFits(page)
-
+  await paginationFits(
+    'Host process pages',
+    page.getByRole('region', { name: 'Host process inventory' }),
+    12
+  )
   await tabs.getByRole('tab', { name: 'Settings' }).click()
   const installation = page.getByRole('tabpanel', { name: 'Settings' })
-  const saveSettings = installation.getByRole('button', {
-    name: 'Save settings',
-  })
-  await saveSettings.scrollIntoViewIfNeeded()
-  await expect(saveSettings).toBeInViewport()
-  const containerChoice = installation.getByRole('checkbox', {
-    name: containerName,
-  })
-  const choiceLabel = containerChoice.locator('..')
-  expect(
-    await choiceLabel.evaluate(
-      (node) => node.scrollWidth <= node.clientWidth + 1
-    )
-  ).toBe(true)
-  await documentFits(page)
   for (const method of ['Docker run', 'Docker Compose']) {
     await copyBlockFits(installation, method)
     await documentFits(page)
@@ -1265,21 +1300,57 @@ test('server details fit long names, addresses, charts, and the time range on na
   expect(ip?.x).toBeGreaterThanOrEqual(0)
   expect((ip?.x || 0) + (ip?.width || 0)).toBeLessThanOrEqual(321)
 
-  const actions = page.getByRole('button', { name: 'Server actions' })
-  await actions.click()
-  await page.getByRole('menuitem', { name: 'Prune Docker' }).click()
+  await page.goto('/docker')
+  await enlargedText()
+  await dockerTabs.getByRole('tab', { name: 'Settings' }).click()
+  const dockerSettings = page.getByRole('tabpanel', { name: 'Settings' })
+  const saveSettings = dockerSettings.getByRole('button', {
+    name: 'Save settings',
+  })
+  await saveSettings.scrollIntoViewIfNeeded()
+  await expect(saveSettings).toBeInViewport()
+  const containerChoice = dockerSettings.getByRole('checkbox', {
+    name: containerName,
+  })
+  const choiceLabel = containerChoice.locator('..')
+  expect(
+    await choiceLabel.evaluate(
+      (node) => node.scrollWidth <= node.clientWidth + 1
+    )
+  ).toBe(true)
+  await documentFits(page)
+  const pruneCard = dockerSettings
+    .locator('[data-slot=card]')
+    .filter({ has: page.getByRole('heading', { name: 'Prune Docker' }) })
+  const choices = pruneCard.getByRole('checkbox')
+  await expect(choices).toHaveCount(6)
+  for (const choice of await choices.all()) {
+    await choice.scrollIntoViewIfNeeded()
+    const label = choice.locator('..')
+    await expect(label).toBeInViewport()
+    expect(
+      await label.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)
+    ).toBe(true)
+  }
+  await documentFits(page)
+  await pruneCard.getByRole('button', { name: 'Prune Docker' }).click()
   const prune = page.getByRole('alertdialog', { name: 'Prune Docker?' })
   await expect(prune).toBeVisible()
   const pruneBox = (await prune.boundingBox())!
   expect(pruneBox.x).toBeGreaterThanOrEqual(0)
   expect(pruneBox.x + pruneBox.width).toBeLessThanOrEqual(321)
-  const pruneButton = prune.getByRole('button', { name: 'Prune Docker' })
+  const pruneButton = prune.getByRole('button', {
+    name: 'Prune Docker',
+    exact: true,
+  })
   await pruneButton.scrollIntoViewIfNeeded()
   await expect(pruneButton).toBeInViewport()
   await documentFits(page)
   await prune.getByRole('button', { name: 'Cancel' }).click()
 
-  await actions.click()
+  await page.goto(`/servers/${agent}`)
+  await enlargedText()
+  await page.getByRole('button', { name: 'Server actions' }).click()
   const serverMenu = await page.getByRole('menu').boundingBox()
   expect(serverMenu?.x).toBeGreaterThanOrEqual(0)
   expect((serverMenu?.x || 0) + (serverMenu?.width || 0)).toBeLessThanOrEqual(
@@ -1604,65 +1675,59 @@ test('alert messages, pagination, and settings fit narrow and enlarged layouts',
   }
 })
 
-test('the unread alerts count fits the sidebar at enlarged text sizes', async ({
+test('the notification badge and popover fit at enlarged text sizes', async ({
   page,
 }) => {
   await signIn(page)
+  const message = 'long-alert-message-'.repeat(12)
   await page.routeWebSocket('**/api/v1/live', (socket) => {
-    socket.onMessage((message) => {
-      const { id, op } = JSON.parse(String(message))
+    socket.onMessage((raw) => {
+      const { id, op } = JSON.parse(String(raw))
       const data =
-        op === 'audit_log'
-          ? { entries: [], modules: [], next_cursor: null }
-          : { unread_alerts: 12345 }
-      socket.send(
-        JSON.stringify({
-          type: 'reply',
-          id,
-          ok: true,
-          data,
-        })
-      )
+        op === 'alert_notifications'
+          ? {
+              alerts: Array.from({ length: 8 }, (_, index) => ({
+                id: 25 - index,
+                message: index === 0 ? message : 'Server is offline.',
+                created_at: '2026-08-20T01:00:00Z',
+                source: 'SERVER',
+              })),
+              next_cursor: null,
+              previously_seen_through: 22,
+              seen_through: 25,
+            }
+          : {
+              unread_alerts: 12345,
+              latest_alert_id: 25,
+              time_zone: 'Asia/Manila',
+            }
+      socket.send(JSON.stringify({ type: 'reply', id, ok: true, data }))
     })
   })
-  await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto('/audit-logs')
   for (const [width, height] of [
     [1440, 900],
+    [390, 740],
     [320, 740],
+    [740, 390],
   ]) {
     await page.setViewportSize({ width, height })
-    await page.evaluate(() => {
-      document.documentElement.style.fontSize = '200%'
-    })
-    if (width === 320) {
-      await page.getByRole('button', { name: 'Toggle Sidebar' }).click()
-    }
-    const link = page.getByRole('link', { name: /^Alerts,/ })
-    const badge = page.locator('[data-sidebar="menu-badge"]')
-    await expect(badge).toBeVisible()
+    await page.goto('/overview')
+    await page.addStyleTag({ content: 'html { font-size: 200%; }' })
+    const bell = page.getByRole('button', { name: /^Notifications/ })
+    await expect(bell.getByText('99+')).toBeInViewport()
+    await bell.click()
+    const popup = page.getByRole('dialog', { name: 'Notifications' })
+    await expect(popup.getByRole('link', { name: 'View all' })).toBeInViewport()
+    const bounds = (await popup.boundingBox())!
+    expect(bounds.x).toBeGreaterThanOrEqual(0)
+    expect(bounds.x + bounds.width).toBeLessThanOrEqual(width + 1)
+    expect(bounds.y + bounds.height).toBeLessThanOrEqual(height + 1)
+    expect(
+      await popup
+        .getByText(message)
+        .evaluate((node) => node.scrollWidth <= node.clientWidth + 1)
+    ).toBe(true)
     await documentFits(page)
-    await expect
-      .poll(() =>
-        link.getByText('Alerts', { exact: true }).evaluate((label) => {
-          const text = document.createRange()
-          text.selectNodeContents(label)
-          return text.getClientRects().length
-        })
-      )
-      .toBe(1)
-    await expect
-      .poll(async () => {
-        const label = await link
-          .getByText('Alerts', { exact: true })
-          .boundingBox()
-        const count = await badge.boundingBox()
-        if (!label || !count) return false
-        return (
-          label.x + label.width <= count.x && count.x + count.width <= width
-        )
-      })
-      .toBe(true)
   }
 })
 
@@ -1863,6 +1928,10 @@ test('uptime list, detail, and monitor drawers fit narrow viewports', async ({
     expect(full).toHaveLength(24)
     expect(sparse).toEqual(full)
     expect(full.every((bar) => bar.width > 0 && bar.height > 0)).toBe(true)
+    const paintedWidths = full.map(
+      ({ x, width }) => Math.round(x + width) - Math.round(x)
+    )
+    expect(new Set(paintedWidths).size).toBe(1)
   }
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.evaluate(() => {
