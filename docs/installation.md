@@ -10,8 +10,7 @@ Nodeye Server runs as a single container and serves the web console, REST, WebSo
 
 ## Start with Compose
 
-1. Choose the origin you will use to open the console, such as `https://monitor.example.org`.
-2. Save this as `compose.yaml` beside a `.env` file.
+1. Save this as `compose.yaml`.
 
 ```yaml
 services:
@@ -20,7 +19,8 @@ services:
     container_name: nodeye-server
     restart: unless-stopped
     environment:
-      NODEYE_SERVER_ORIGIN: ${NODEYE_SERVER_ORIGIN:?Set the server origin in .env}
+      NODEYE_SERVER_ORIGIN: "${NODEYE_SERVER_ORIGIN:-*}"
+      NODEYE_SERVER_ALLOWED_ORIGINS: "${NODEYE_SERVER_ALLOWED_ORIGINS-*}"
     ports:
       - "${NODEYE_SERVER_PUBLISH_ADDR:-127.0.0.1}:4100:4100"
     volumes:
@@ -31,13 +31,9 @@ volumes:
     name: nodeye-server-data
 ```
 
-```dotenv
-NODEYE_SERVER_ORIGIN=http://127.0.0.1:4100
-```
+Set `NODEYE_SERVER_PUBLISH_ADDR` in `.env` to the interface address when the console is reached from another machine. Set `NODEYE_SERVER_ORIGIN` to use a specific URL for agent enrollment. Set `NODEYE_SERVER_ALLOWED_ORIGINS=` to require that browser origin.
 
-Set `NODEYE_SERVER_PUBLISH_ADDR` to the interface address when the console is reached from another machine. Use the matching address in `NODEYE_SERVER_ORIGIN`.
-
-3. Start the service and follow its logs.
+2. Start the service and follow its logs.
 
 ```sh
 docker compose up -d
@@ -91,16 +87,16 @@ cd web
 npm ci
 npm run build
 cd ..
-NODEYE_SERVER_INSECURE_LOCAL=true cargo run --locked
+cargo run --locked
 ```
 
-For a source build, set `NODEYE_SERVER_ORIGIN` when the console is not reached at `http://127.0.0.1:4100`. The default SQLite files are created in the working directory. See the [configuration reference](configuration.md) for path and TLS settings.
+With no environment variables, the server listens on `http://127.0.0.1:4100` and creates both SQLite databases in the working directory. See the [configuration reference](configuration.md) for origin, path, and TLS settings.
 
 ## Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
-| `HTTP requires NODEYE_SERVER_INSECURE_LOCAL=true` | Set the variable when the origin uses plain HTTP, or switch the origin to HTTPS. |
+| `HTTP requires NODEYE_SERVER_INSECURE_LOCAL=true` | Set the variable when serving plain HTTP outside loopback, or configure HTTPS. |
 | TLS certificate error | Check the certificate chain, hostname, file permissions, and that both paths are mounted. |
 | Agents cannot connect | Confirm the server origin is reachable from the agent network and that a reverse proxy forwards gRPC over HTTP/2. |
 | Setup is no longer available | Setup is one-time. Use the existing operator account, or remove the databases to start over. |

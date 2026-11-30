@@ -126,6 +126,7 @@ export default function AuditLog({ live }: { live?: LiveClient }) {
       />
       <ResourceTable
         className='audit-records'
+        scrollLabel='Audit log table'
         alwaysPaginate
         columns={['Timestamp', 'Action', 'Module', 'IP address']}
         empty={
@@ -155,19 +156,7 @@ export default function AuditLog({ live }: { live?: LiveClient }) {
           searchable: entry.action,
           cells: [
             <time dateTime={entry.created_at}>{entry.timestamp}</time>,
-            <div>
-              {entry.action}
-              <dl className='mt-1 space-y-0.5 text-xs text-muted-foreground @min-[30rem]/records:hidden'>
-                <div>
-                  <dt className='sr-only'>Module</dt>
-                  <dd>{entry.module}</dd>
-                </div>
-                <div>
-                  <dt className='sr-only'>IP address</dt>
-                  <dd>{entry.ip_address ?? '—'}</dd>
-                </div>
-              </dl>
-            </div>,
+            entry.action,
             <Badge
               variant='secondary'
               className='h-auto [overflow-wrap:normal] whitespace-normal'

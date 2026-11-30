@@ -365,6 +365,9 @@ test('server metrics fit in table and grid layouts', async ({ page }) => {
   })
 
   await page.goto('/servers')
+  await expect(page.getByRole('region', { name: 'Servers grid' })).toBeVisible()
+  await page.getByRole('button', { name: 'View', exact: true }).click()
+  await page.getByRole('menuitemradio', { name: 'Table' }).click()
   const row = page.getByRole('row', { name: /nodeye-edge-ingestion-hostname/ })
   await row.waitFor()
   const table = page.getByRole('region', { name: 'Servers table' })
@@ -647,6 +650,7 @@ test('server details fit long names, addresses, charts, and the time range on na
                   command_line: processCommand,
                   cpu_percent: 97.9,
                   memory_bytes: 50e9,
+                  uptime_seconds: 98_000,
                 },
               ],
             },
@@ -826,6 +830,19 @@ test('server details fit long names, addresses, charts, and the time range on na
       selector.y + selector.height / 2
     )
   }
+
+  async function focusAfterScrolling(label: Locator) {
+    await label.scrollIntoViewIfNeeded()
+    await label.evaluate(
+      (node) =>
+        new Promise<void>((resolve) => {
+          requestAnimationFrame(() => {
+            node.focus({ preventScroll: true })
+            resolve()
+          })
+        })
+    )
+  }
   async function tabsFit() {
     await expect
       .poll(() =>
@@ -881,8 +898,7 @@ test('server details fit long names, addresses, charts, and the time range on na
     expect(
       await label.evaluate((node) => node.scrollWidth > node.clientWidth)
     ).toBe(true)
-    await label.scrollIntoViewIfNeeded()
-    await label.focus()
+    await focusAfterScrolling(label)
     const tooltip = page.getByRole('tooltip', { name: `sha256:${id}` })
     await expect(tooltip).toBeInViewport()
     await documentFits(page)
@@ -1005,15 +1021,20 @@ test('server details fit long names, addresses, charts, and the time range on na
     stackedLoadBox.y
   )
   await tabs.getByRole('tab', { name: 'Storage', exact: true }).click()
-  const storageList = page.getByRole('list', {
+  const storageRegion = page.getByRole('region', {
     name: 'Mounted storage metrics',
   })
-  const storageListBox = (await storageList.boundingBox())!
-  expect(storageListBox.x + storageListBox.width).toBeLessThanOrEqual(321)
-  const storageMount = storageList.getByRole('heading', {
-    name: storagePath,
-    exact: true,
+  const storageTable = page.getByRole('table', {
+    name: 'Mounted storage metrics',
   })
+  const storageRegionBox = (await storageRegion.boundingBox())!
+  expect(storageRegionBox.x + storageRegionBox.width).toBeLessThanOrEqual(321)
+  expect(
+    await storageRegion.evaluate(
+      (node) => node.scrollWidth > node.clientWidth + 1
+    )
+  ).toBe(true)
+  const storageMount = storageTable.getByText(storagePath, { exact: true })
   expect(
     await storageMount.evaluate(
       (node) => node.scrollWidth <= node.clientWidth + 1
@@ -1062,8 +1083,7 @@ test('server details fit long names, addresses, charts, and the time range on na
       (element) => element.scrollWidth > element.clientWidth
     )
   ).toBe(true)
-  await imageLabel.scrollIntoViewIfNeeded()
-  await imageLabel.focus()
+  await focusAfterScrolling(imageLabel)
   const imageTooltip = page.getByRole('tooltip', { name: image })
   await expect(imageTooltip).toBeInViewport()
   await page.keyboard.press('Escape')
@@ -1114,6 +1134,10 @@ test('server details fit long names, addresses, charts, and the time range on na
     expect(
       await value.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)
     ).toBe(true)
+    const metadata = tab === 'Images' ? 'Image ID' : 'Driver'
+    await expect(
+      inventory.getByRole('columnheader', { name: metadata, exact: true })
+    ).toBeVisible()
     await paginationFits(tab.toLowerCase(), tab === 'Networks' ? 1 : 2)
     if (tab === 'Networks') {
       const networkTable = page.getByRole('table', { name: 'Docker networks' })
@@ -1183,12 +1207,28 @@ test('server details fit long names, addresses, charts, and the time range on na
   await expect(
     processTable.getByText(processCommand, { exact: true })
   ).toBeVisible()
+  const uptimeHeader = processTable.getByRole('columnheader', {
+    name: 'Uptime',
+  })
+  await uptimeHeader.evaluate((header) => {
+    header.scrollIntoView({ block: 'nearest', inline: 'end' })
+  })
+  await expect(uptimeHeader).toBeInViewport()
+  const ramHeader = processTable.getByRole('columnheader', { name: 'RAM' })
+  expect((await uptimeHeader.boundingBox())!.width).toBeGreaterThan(
+    (await ramHeader.boundingBox())!.width
+  )
   expect(
     await processTable
       .locator('td:visible')
       .evaluateAll((cells) =>
         cells.every((cell) => cell.scrollWidth <= cell.clientWidth + 1)
       )
+  ).toBe(true)
+  expect(
+    await page
+      .getByRole('region', { name: 'Host process inventory' })
+      .evaluate((node) => node.scrollWidth > node.clientWidth + 1)
   ).toBe(true)
   await documentFits(page)
 
@@ -1446,6 +1486,27 @@ test('audit records and the date filter fit narrow screens and enlarged text', a
       await table.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)
     ).toBe(true)
 
+    if (width <= 390) {
+      const region = page.getByRole('region', { name: 'Audit log table' })
+      await expect(table.getByRole('columnheader')).toHaveText([
+        'Timestamp',
+        'Action',
+        'Module',
+        'IP address',
+      ])
+      await expect(
+        table.getByRole('cell', { name: address, exact: true })
+      ).toBeVisible()
+      const ipHeader = table.getByRole('columnheader', { name: 'IP address' })
+      await region.evaluate((node) => {
+        node.scrollLeft = 0
+      })
+      await ipHeader.scrollIntoViewIfNeeded()
+      await expect
+        .poll(() => region.evaluate((node) => node.scrollLeft))
+        .toBeGreaterThan(0)
+    }
+
     const from = page.getByRole('button', { name: 'Date and time from' })
     await from.click()
     const picker = page.getByRole('dialog', { name: 'Date and time from' })
@@ -1513,6 +1574,9 @@ test('alert messages, pagination, and settings fit narrow and enlarged layouts',
     await page.evaluate((size) => {
       document.documentElement.style.fontSize = `${size}%`
     }, fontSize)
+    await expect(
+      table.getByRole('cell', { name: 'SERVER', exact: true })
+    ).toBeVisible()
     await expect(messageCell).toBeVisible()
     await documentFits(page)
     await expect

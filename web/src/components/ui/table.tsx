@@ -11,14 +11,14 @@ function Table({
   return (
     <div
       data-slot='table-container'
-      className='relative w-full overflow-x-auto'
+      className='@container relative w-full max-w-full min-w-0 overflow-x-auto focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
       role={scrollLabel ? 'region' : undefined}
       aria-label={scrollLabel}
       tabIndex={scrollLabel ? 0 : undefined}
     >
       <table
         data-slot='table'
-        className={cn('w-full caption-bottom text-sm', className)}
+        className={cn('w-full min-w-[40rem] caption-bottom text-sm', className)}
         {...props}
       />
     </div>

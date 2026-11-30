@@ -221,7 +221,7 @@ export function ResourceTable({
   empty: string
   onSelect?: (id: string) => void
   className?: string
-  scrollLabel?: string
+  scrollLabel: string
   showActions?: boolean
   alwaysPaginate?: boolean
   extraFilters?: ReactNode
@@ -267,13 +267,6 @@ export function ResourceTable({
   const columnCount = columns.length + (hasActions ? 1 : 0)
   const emptyMessage =
     search || status !== 'all' ? 'No records match these filters.' : empty
-  const cellClass = (index: number) =>
-    scrollLabel
-      ? 'whitespace-nowrap'
-      : cn(
-          '[overflow-wrap:anywhere] whitespace-normal',
-          index > 1 && 'hidden @min-[30rem]/records:table-cell'
-        )
   function changeFilters(search: string, status: string) {
     if (subscription) {
       subscription.onFilters(search, status)
@@ -335,8 +328,8 @@ export function ResourceTable({
           <Table scrollLabel={scrollLabel}>
             <TableHeader>
               <TableRow>
-                {columns.map((column, index) => (
-                  <TableHead className={cellClass(index)} key={column}>
+                {columns.map((column) => (
+                  <TableHead className='whitespace-normal' key={column}>
                     {column}
                   </TableHead>
                 ))}
@@ -354,7 +347,7 @@ export function ResourceTable({
                     colSpan={columnCount}
                     className='py-12 text-center whitespace-normal text-muted-foreground'
                   >
-                    <div className='flex flex-col items-center gap-3'>
+                    <div className='sticky start-2 flex max-w-[calc(100cqw-1rem)] flex-col items-center gap-3'>
                       <span role='status'>{error}</span>
                       {errorAction}
                     </div>
@@ -374,13 +367,7 @@ export function ResourceTable({
                     colSpan={columnCount}
                     className='py-12 text-center whitespace-normal text-muted-foreground'
                   >
-                    <span
-                      className={
-                        scrollLabel
-                          ? 'sticky start-2 block max-w-[calc(100cqi-1rem-2px)]'
-                          : undefined
-                      }
-                    >
+                    <span className='sticky start-2 block max-w-[calc(100cqw-1rem)]'>
                       {emptyMessage}
                     </span>
                   </TableCell>
@@ -413,7 +400,7 @@ export function ResourceTable({
                   >
                     {row.cells.map((cell, index) => (
                       <TableCell
-                        className={cellClass(index)}
+                        className='wrap-anywhere whitespace-normal'
                         key={columns[index]}
                       >
                         {cell}

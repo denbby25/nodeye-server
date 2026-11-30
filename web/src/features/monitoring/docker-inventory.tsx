@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Download } from 'lucide-react'
 import { notify } from '@/lib/notifications'
+import { cn } from '@/lib/utils'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Skeleton } from '@/components/ui/skeleton'
 import {
@@ -40,23 +41,17 @@ function resourceKey(item: Inventory['items'][number]) {
 }
 
 const cell = 'py-2.5 align-top whitespace-normal wrap-anywhere'
-const sizeCell = 'text-right tabular-nums'
-const wideVolumeMetadata = 'hidden @min-[26rem]/content:table-cell'
+const sizeCell = 'text-right tabular-nums whitespace-nowrap'
 const volumeWidths = [
-  'w-[25%] @min-[26rem]/content:w-[22%]',
-  'w-[28%] @min-[26rem]/content:w-[25%] @min-[46rem]/content:w-auto',
-  'w-[25%] @min-[26rem]/content:w-[19%]',
-  `${wideVolumeMetadata} w-[12%] @min-[46rem]/content:w-22`,
-  `${wideVolumeMetadata} w-[12%] @min-[46rem]/content:w-18`,
-  'w-[22%] @min-[26rem]/content:w-[10%] @min-[46rem]/content:w-26',
+  'w-[22%]',
+  'w-[25%] @min-[46rem]/content:w-auto',
+  'w-[19%]',
+  'w-[12%] @min-[46rem]/content:w-22',
+  'w-[12%] @min-[46rem]/content:w-18',
+  'w-[10%] @min-[46rem]/content:w-26',
 ]
-const wideNetworkMetadata = 'hidden @min-[34rem]/content:table-cell'
-const networkWidths = [
-  'w-1/2 @min-[34rem]/content:w-[32%]',
-  `${wideNetworkMetadata} w-[14%]`,
-  `${wideNetworkMetadata} w-[12%]`,
-  'w-1/2 @min-[34rem]/content:w-[42%]',
-]
+const networkWidths = ['w-[32%]', 'w-[14%]', 'w-[12%]', 'w-[42%]']
+const imageWidths = ['w-[40%]', '', '', 'w-16 text-end']
 
 export function DockerInventory({
   kind,
@@ -177,12 +172,16 @@ export function DockerInventory({
   )
   const { rows, pagination } = useInventoryPage(orderedItems)
   const padding = images || volumes ? 'px-1.5 sm:px-3' : 'px-3'
-  const wideImageId = 'hidden @min-[35rem]/content:table-cell'
+  const widths = volumes ? volumeWidths : networks ? networkWidths : imageWidths
   const heading = `Docker ${kind}`
   return (
     <section aria-label={heading} className='grid min-w-0 gap-3'>
       <div className='min-w-0 rounded-lg border'>
-        <Table aria-label={heading} className='table-fixed'>
+        <Table
+          aria-label={heading}
+          scrollLabel={`${heading} table`}
+          className={cn('table-fixed', volumes && 'min-w-[48rem]')}
+        >
           <TableHeader className='bg-muted/45'>
             <TableRow>
               {columns.map((column, index) => (
@@ -190,19 +189,12 @@ export function DockerInventory({
                   key={column}
                   scope='col'
                   aria-label={column === 'Actions' ? column : undefined}
-                  className={`${padding} ${cell} ${column === 'Size' || column === 'Used Size' ? sizeCell : ''} ${
-                    volumes
-                      ? volumeWidths[index]
-                      : networks
-                        ? networkWidths[index]
-                        : column === 'Actions'
-                          ? 'w-[21%] text-end @min-[35rem]/content:w-16'
-                          : index === 0
-                            ? 'w-[52%] @min-[35rem]/content:w-[40%]'
-                            : index === 1
-                              ? wideImageId
-                              : ''
-                  }`}
+                  className={cn(
+                    padding,
+                    cell,
+                    (column === 'Size' || column === 'Used Size') && sizeCell,
+                    widths[index]
+                  )}
                 >
                   {column !== 'Actions' && column}
                 </TableHead>
@@ -224,20 +216,6 @@ export function DockerInventory({
                         </Status>
                       )}
                     </div>
-                    {images && (
-                      <div className='mt-1 text-xs font-normal text-muted-foreground @min-[35rem]/content:hidden'>
-                        <span className='sr-only'>Image ID </span>
-                        <TruncatedValue>{item.id}</TruncatedValue>
-                      </div>
-                    )}
-                    {!images && (item.driver || item.scope) && (
-                      <div
-                        className={`mt-1 text-xs font-normal text-muted-foreground ${volumes ? '@min-[26rem]/content:hidden' : '@min-[34rem]/content:hidden'}`}
-                      >
-                        {item.driver && <div>Driver {item.driver}</div>}
-                        {item.scope && <div>Scope {item.scope}</div>}
-                      </div>
-                    )}
                   </TableCell>
                   {volumes && (
                     <TableCell className={`${padding} ${cell} text-xs`}>
@@ -257,18 +235,14 @@ export function DockerInventory({
                       )}
                     </TableCell>
                   )}
-                  <TableCell
-                    className={`${padding} ${cell} ${images ? `${wideImageId} text-xs` : volumes ? wideVolumeMetadata : wideNetworkMetadata}`}
-                  >
+                  <TableCell className={cn(padding, cell, images && 'text-xs')}>
                     {images ? (
                       <TruncatedValue>{item.id}</TruncatedValue>
                     ) : (
                       item.driver || '—'
                     )}
                   </TableCell>
-                  <TableCell
-                    className={`${padding} ${cell} ${images ? sizeCell : volumes ? wideVolumeMetadata : wideNetworkMetadata}`}
-                  >
+                  <TableCell className={cn(padding, cell, images && sizeCell)}>
                     {images ? bytes(item.size ?? 0) : item.scope || '—'}
                   </TableCell>
                   {images && (
@@ -288,7 +262,7 @@ export function DockerInventory({
                     </TableCell>
                   )}
                   {volumes && (
-                    <TableCell className={`${padding} ${cell} ${sizeCell}`}>
+                    <TableCell className={cn(padding, cell, sizeCell)}>
                       {bytes(item.size ?? 0)}
                     </TableCell>
                   )}
@@ -305,14 +279,16 @@ export function DockerInventory({
                   colSpan={columns.length}
                   className={`${padding} ${cell} py-8 text-center text-muted-foreground`}
                 >
-                  {live && inventory === undefined && !error ? (
-                    <Skeleton
-                      className='mx-auto h-5 w-32 max-w-full'
-                      aria-label={`Loading ${kind}`}
-                    />
-                  ) : (
-                    `No ${kind} reported for this server.`
-                  )}
+                  <div className='sticky start-3 max-w-[calc(100cqw-1.5rem)]'>
+                    {live && inventory === undefined && !error ? (
+                      <Skeleton
+                        className='mx-auto h-5 w-32 max-w-full'
+                        aria-label={`Loading ${kind}`}
+                      />
+                    ) : (
+                      `No ${kind} reported for this server.`
+                    )}
+                  </div>
                 </TableCell>
               </TableRow>
             )}

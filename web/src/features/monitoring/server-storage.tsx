@@ -29,68 +29,53 @@ export function ServerStorage({ filesystems }: { filesystems?: Filesystem[] }) {
       <SectionHeading id='server-storage' icon={HardDrive}>
         Mounted storage
       </SectionHeading>
-      {rows?.length ? (
-        <>
-          <ul
-            aria-label='Mounted storage metrics'
-            className='grid min-w-0 gap-2 @min-[36rem]/content:hidden'
-          >
-            {rows.map(({ key, path, metrics }) => (
-              <li
-                key={key}
-                className='grid min-w-0 gap-2 rounded-lg border bg-card p-3 text-sm'
-              >
-                <h3 className='font-medium wrap-anywhere'>{path}</h3>
-                <dl className='grid gap-1'>
+      <div className='min-w-0 rounded-lg border [&_[data-slot=table-container]]:rounded-lg'>
+        <Table
+          aria-label='Mounted storage metrics'
+          scrollLabel='Mounted storage metrics'
+          className='min-w-[48rem] table-fixed'
+        >
+          <TableHeader className='bg-muted/45'>
+            <TableRow>
+              <TableHead scope='col' className='w-[35%] whitespace-normal'>
+                Mount path
+              </TableHead>
+              {measurements.map(([label]) => (
+                <TableHead key={label} scope='col' className='text-end'>
+                  {label}
+                </TableHead>
+              ))}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {rows?.length ? (
+              rows.map(({ key, path, metrics }) => (
+                <TableRow key={key}>
+                  <TableCell className='wrap-anywhere whitespace-normal'>
+                    {path}
+                  </TableCell>
                   {metrics.map(([label, value]) => (
-                    <div
-                      key={label}
-                      className='flex flex-wrap justify-between gap-x-2'
-                    >
-                      <dt className='text-muted-foreground'>{label}</dt>
-                      <dd className='tabular-nums'>{value}</dd>
-                    </div>
-                  ))}
-                </dl>
-              </li>
-            ))}
-          </ul>
-          <div className='hidden min-w-0 rounded-lg border @min-[36rem]/content:block [&_[data-slot=table-container]]:rounded-lg'>
-            <Table aria-label='Mounted storage metrics' className='table-fixed'>
-              <TableHeader className='bg-muted/45'>
-                <TableRow>
-                  <TableHead scope='col' className='w-[35%]'>
-                    Mount path
-                  </TableHead>
-                  {measurements.map(([label]) => (
-                    <TableHead key={label} scope='col' className='text-end'>
-                      {label}
-                    </TableHead>
+                    <TableCell key={label} className='text-end tabular-nums'>
+                      {value}
+                    </TableCell>
                   ))}
                 </TableRow>
-              </TableHeader>
-              <TableBody>
-                {rows.map(({ key, path, metrics }) => (
-                  <TableRow key={key}>
-                    <TableCell className='wrap-anywhere whitespace-normal'>
-                      {path}
-                    </TableCell>
-                    {metrics.map(([label, value]) => (
-                      <TableCell key={label} className='text-end tabular-nums'>
-                        {value}
-                      </TableCell>
-                    ))}
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-        </>
-      ) : (
-        <p className='rounded-lg border px-4 py-8 text-center text-sm text-muted-foreground'>
-          No mounted storage reported for this server.
-        </p>
-      )}
+              ))
+            ) : (
+              <TableRow>
+                <TableCell
+                  colSpan={measurements.length + 1}
+                  className='py-8 text-center whitespace-normal text-muted-foreground'
+                >
+                  <span className='sticky start-2 block max-w-[calc(100cqw-1rem)]'>
+                    No mounted storage reported for this server.
+                  </span>
+                </TableCell>
+              </TableRow>
+            )}
+          </TableBody>
+        </Table>
+      </div>
     </section>
   )
 }

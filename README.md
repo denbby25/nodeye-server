@@ -34,13 +34,28 @@ services:
     container_name: nodeye-server
     restart: unless-stopped
     ports:
-      - "127.0.0.1:4100:4100"
+      - "4100:4100"
     volumes:
       - nodeye-server-data:/var/lib/nodeye
 
+  agent:
+    image: ghcr.io/denbby25/nodeye-agent:latest
+    container_name: nodeye-agent
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      NODEYE_AGENT_SERVER_URL: http://server:4100
+      NODEYE_AGENT_SERVER_KEY: YOUR_TOKEN_HERE
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /:/host:ro,rslave
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - nodeye-agent-data:/var/lib/nodeye
+
 volumes:
   nodeye-server-data:
-    name: nodeye-server-data
+  nodeye-agent-data:
 ```
 
 ```sh
@@ -48,21 +63,19 @@ docker compose up -d
 docker compose logs -f server
 ```
 
-Set `NODEYE_SERVER_ORIGIN` to the origin you use to reach the server, and publish the port on that interface. The image accepts plain HTTP for self-hosted use; use HTTPS when the console is reachable outside a trusted network.
-
-Use a numbered image tag such as `1.0.0` to pin the installation to that release. See the [installation guide](docs/installation.md) for HTTPS, storage, backups, and source builds.
+Publish the port on the interface you use to reach the server. The image accepts plain HTTP for self-hosted use. Use HTTPS when the console is reachable outside a trusted network.
 
 ### Basic Docker environment variables
 
-| Variable                        | Value or default                                                                          |
-| ------------------------------- | ----------------------------------------------------------------------------------------- |
-| `NODEYE_SERVER_ORIGIN`          | Public origin used for setup links and enrollment commands. Defaults to `http://127.0.0.1:4100`. |
-| `NODEYE_SERVER_ADDR`            | Listen address. The image uses `0.0.0.0:4100`.                                            |
-| `NODEYE_SERVER_TLS_CERT`        | PEM certificate chain for HTTPS.                                                          |
-| `NODEYE_SERVER_TLS_KEY`         | PEM private key for HTTPS.                                                                |
-| `NODEYE_SERVER_DATABASE_PATH`   | System SQLite file. The image uses `/var/lib/nodeye/server.sqlite3`.                      |
-| `NODEYE_SERVER_ALLOWED_ORIGINS` | Set to `*` to accept the dashboard from other hostnames. Defaults to the configured origin. |
-| `NODEYE_LOG_LEVEL`              | Defaults to `info`. Use `debug` for diagnostics.                                          |
+| Variable                        | Value or default                                                                                                                           |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `NODEYE_SERVER_ORIGIN`          | Defaults to `*` for browser access through alternate hostnames. Set a public HTTP or HTTPS origin for setup links and enrollment commands. |
+| `NODEYE_SERVER_ADDR`            | Listen address. The image uses `0.0.0.0:4100`.                                                                                             |
+| `NODEYE_SERVER_TLS_CERT`        | PEM certificate chain for HTTPS.                                                                                                           |
+| `NODEYE_SERVER_TLS_KEY`         | PEM private key for HTTPS.                                                                                                                 |
+| `NODEYE_SERVER_DATABASE_PATH`   | System SQLite file. The image uses `/var/lib/nodeye/server.sqlite3`.                                                                       |
+| `NODEYE_SERVER_ALLOWED_ORIGINS` | Defaults to `*` to accept alternate browser hostnames. Set an empty value to require an exact origin match.                                |
+| `NODEYE_LOG_LEVEL`              | Defaults to `info`. Use `debug` for diagnostics.                                                                                           |
 
 See the [configuration reference](docs/configuration.md) for all settings.
 
@@ -74,7 +87,7 @@ See [agent operation](docs/operation.md#agents) for enrollment and monitoring be
 
 ## Server details and alerts
 
-The server detail page uses a selector for Containers, Images, Volumes, and Networks under **Docker**. The **Processes** tab shows ten Linux host processes per page and defaults to sorting by name, with CPU and resident RAM also available. The console updates the current page once per second while the tab is visible and displays each process’s command line. Data comes from a compatible, connected agent.
+The server detail page uses a selector for Containers, Images, Volumes, and Networks under **Docker**. The **Processes** tab shows ten Linux host processes per page and defaults to sorting by name, with CPU and resident RAM also available. The console updates the current page once per second while the tab is visible and displays each process’s uptime and command line when available. Data comes from a compatible, connected agent.
 
 CPU, memory, storage, and swap alerts require 60 seconds at or above the configured threshold and 60 seconds below it to recover. Offline alerts require 60 seconds without telemetry and 60 seconds of resumed telemetry to recover. Uptime monitors use their own retry settings.
 

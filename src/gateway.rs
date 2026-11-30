@@ -6,7 +6,7 @@ mod traffic;
 use traffic::GrpcTraffic;
 pub use traffic::{AgentResponseStream, GrpcTrafficTotals};
 
-pub(crate) use service::{accept_session, service};
+pub(crate) use service::service;
 use telemetry::{inventory, metric_data, when};
 
 use std::{

@@ -1,7 +1,5 @@
 mod views;
 
-use std::future::Future;
-
 use views::{View, snapshot};
 
 use std::{
@@ -35,7 +33,7 @@ use crate::{
     prune, settings,
 };
 
-pub(crate) const MAX_COMMAND_BYTES: usize = 160 * 1024;
+const MAX_COMMAND_BYTES: usize = 160 * 1024;
 
 pub fn routes() -> Router<App> {
     Router::new().route("/api/v1/live", get(upgrade))
@@ -107,13 +105,7 @@ async fn upgrade(
         .max_write_buffer_size(12 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            let db = app.db.clone();
-            serve(socket, app, ip, std::future::pending(), || async {
-                Ok(auth::operator(&db, &hash)
-                    .await?
-                    .map(|operator| operator.name))
-            })
-            .await;
+            serve(socket, app, ip, hash).await;
         }))
 }
 
@@ -294,16 +286,12 @@ impl LogSubscription {
     }
 }
 
-pub(crate) async fn serve<Auth>(
-    mut socket: WebSocket,
-    app: App,
-    ip: IpAddr,
-    shutdown: impl Future<Output = ()> + Send,
-    authorize: impl Fn() -> Auth + Send,
-) where
-    Auth: Future<Output = Result<Option<String>, Problem>> + Send,
-{
-    tokio::pin!(shutdown);
+async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
+    let authorize = || async {
+        auth::operator(&app.db, &hash)
+            .await
+            .map(|operator| operator.map(|operator| operator.name))
+    };
     let socket_id = Uuid::new_v4();
     log::debug!("WebSocket {socket_id} opened");
     let (sender, mut events) = mpsc::channel(64);
@@ -322,7 +310,6 @@ pub(crate) async fn serve<Auth>(
     let mut last_received = tokio::time::Instant::now();
     loop {
         let event = tokio::select! {
-            _ = &mut shutdown => break,
             _ = ticks.tick() => {
                 heartbeat += 1;
                 budget = 24;
@@ -452,13 +439,7 @@ pub(crate) async fn serve<Auth>(
     }
     // A pending history request removes its correlation from the gateway on completion.
     history.detach_all();
-    if app.cloud_enrollment.is_some() {
-        // The hosted workspace can be evicted after this socket releases its lease.
-        // Prune dispatch is durable, so cancel the waiter and recover the result via the agent.
-        prunes.shutdown().await;
-    } else {
-        prunes.detach_all();
-    }
+    prunes.detach_all();
     for log in connection.logs {
         app.gateway.close_logs(log.agent, log.stream);
     }
@@ -548,7 +529,6 @@ async fn execute(
                 actor,
                 request.id,
                 None,
-                app.cloud_enrollment.as_deref(),
             )
             .await
         }
@@ -559,7 +539,6 @@ async fn execute(
                 actor,
                 request.id,
                 Some(&name),
-                app.cloud_enrollment.as_deref(),
             )
             .await
         }
@@ -599,11 +578,6 @@ async fn execute(
         Command::SaveAutoUpdates { agent, settings } => {
             settings::save_auto_updates(app, actor, agent, settings).await
         }
-        Command::SaveServerUrl { .. } if app.cloud_enrollment.is_some() => Err(Problem(
-            axum::http::StatusCode::FORBIDDEN,
-            "managed_server_url",
-            "The Cloud agent URL is managed by Nodeye.",
-        )),
         Command::SaveServerUrl { url } => enrollment::save_server_url(app, actor, &url).await,
         Command::OpenLogs {
             agent,

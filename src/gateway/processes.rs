@@ -50,6 +50,7 @@ pub(crate) async fn list(
                 "name": process.name.chars().take(128).collect::<String>(),
                 "cpu_percent": process.cpu_percent,
                 "memory_bytes": process.memory_bytes,
+                "uptime_seconds": process.uptime_seconds,
                 "command_line": process.command_line.map(|line| line.chars().take(2049).collect::<String>()),
             })
         })

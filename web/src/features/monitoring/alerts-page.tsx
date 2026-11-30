@@ -35,6 +35,7 @@ export function AlertsPage({
       <Title title='Alerts' actions={<AlertSettingsDrawer live={live} />} />
       <ResourceTable
         className='alert-records'
+        scrollLabel='Alerts table'
         alwaysPaginate
         filter={{ label: 'Source', all: 'All sources' }}
         subscription={{ ...recordList, statuses: ['SERVER', 'UPTIME'] }}
@@ -80,13 +81,7 @@ export function AlertsPage({
             >
               {alert.timestamp}
             </time>,
-            <div>
-              {alert.message}
-              <div className='mt-1 text-xs text-muted-foreground @min-[30rem]/records:hidden'>
-                <span className='sr-only'>Source </span>
-                {alert.source}
-              </div>
-            </div>,
+            alert.message,
             <Badge
               variant='secondary'
               className='h-auto [overflow-wrap:normal] whitespace-normal'

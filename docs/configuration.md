@@ -1,13 +1,13 @@
 # Configuration
 
-The server reads configuration from the environment. The Docker image sets defaults for its listen address, database path, bundled console, and plain HTTP mode.
+The server has built-in defaults and accepts environment overrides. The Docker image sets defaults for its listen address, database path, bundled console, and plain HTTP mode.
 
 | Variable | Purpose |
 | --- | --- |
 | `NODEYE_SERVER_ADDR` | Listen address. Defaults to `127.0.0.1:4100`; the image uses `0.0.0.0:4100`. |
-| `NODEYE_SERVER_ORIGIN` | Public origin used for setup links, enrollment commands, and same-origin checks. Defaults to `http://127.0.0.1:<port>`. |
-| `NODEYE_SERVER_ALLOWED_ORIGINS` | Set to `*` to accept the dashboard from other hostnames. Leave empty to enforce `NODEYE_SERVER_ORIGIN`. |
-| `NODEYE_SERVER_INSECURE_LOCAL` | Allow plain HTTP. Set to `true` when `NODEYE_SERVER_ORIGIN` uses `http`. The image sets `true`. |
+| `NODEYE_SERVER_ORIGIN` | Defaults to `*` when unset or empty. Set a public HTTP or HTTPS origin for setup links and enrollment commands. |
+| `NODEYE_SERVER_ALLOWED_ORIGINS` | Defaults to `*` to accept alternate browser hostnames. Set an empty value to require an exact match with `NODEYE_SERVER_ORIGIN`, or with the default loopback origin when no concrete origin is configured. |
+| `NODEYE_SERVER_INSECURE_LOCAL` | Plain HTTP is enabled by default on loopback listeners. Set `true` to allow HTTP on other listeners or `false` to require HTTPS. The image sets `true`. |
 | `NODEYE_SERVER_TLS_CERT` | PEM certificate chain used when `NODEYE_SERVER_ORIGIN` uses `https`. |
 | `NODEYE_SERVER_TLS_KEY` | PEM private key used when `NODEYE_SERVER_ORIGIN` uses `https`. |
 | `NODEYE_SERVER_DATABASE_PATH` | System SQLite file. Defaults to `nodeye-server.sqlite3` locally and `/var/lib/nodeye/server.sqlite3` in the image. |
@@ -21,9 +21,9 @@ The server reads configuration from the environment. The Docker image sets defau
 
 ## Origins and TLS
 
-`NODEYE_SERVER_ORIGIN` must be a bare HTTP or HTTPS origin without a path, query, or credentials. An HTTP origin requires `NODEYE_SERVER_INSECURE_LOCAL=true`. An HTTPS origin requires both TLS file paths. The certificate must cover the configured hostname and include the full trusted chain.
+`NODEYE_SERVER_ORIGIN` accepts `*` or a bare HTTP or HTTPS origin without a path, query, or credentials. HTTP listeners outside loopback require `NODEYE_SERVER_INSECURE_LOCAL=true`. An HTTPS origin requires both TLS file paths. The certificate must cover the configured hostname and include the full trusted chain.
 
-The browser origin normally must match `NODEYE_SERVER_ORIGIN`. Set `NODEYE_SERVER_ALLOWED_ORIGINS=*` when the console is served from other hostnames. Wildcard mode still requires a same-site session and a short-lived proof for browser writes; it does not grant access to other sites.
+The default origin policy lets the console work through alternate hostnames. Browser writes and live connections from alternate origins use a short-lived request proof and same-site session cookies. Set the agent-reachable address under **Settings → Connections → Server URL** when `NODEYE_SERVER_ORIGIN` is `*`. Set a concrete origin and `NODEYE_SERVER_ALLOWED_ORIGINS=` to require an exact match.
 
 Keep the origin, TLS files, database volume, and generated enrollment commands private.
 

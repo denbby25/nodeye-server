@@ -87,7 +87,7 @@ export function MonitorEvents({
         {events ? (
           events.length ? (
             <div className='overflow-hidden rounded-md border'>
-              <Table className='table-fixed'>
+              <Table scrollLabel='Uptime events' className='table-fixed'>
                 <TableHeader>
                   <TableRow>
                     <TableHead className='w-[23%] wrap-anywhere whitespace-normal'>

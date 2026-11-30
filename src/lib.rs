@@ -4,8 +4,6 @@ mod auth;
 mod charts;
 mod client_ip;
 mod cloud;
-mod hosted;
-pub use hosted::{CloudEnrollment, CloudWorkspace};
 mod database;
 mod docker;
 mod enrollment;
@@ -59,7 +57,6 @@ struct App {
     general_settings: Arc<Mutex<()>>,
     setup_hash: Option<[u8; 32]>,
     browser_proof_key: [u8; 32],
-    cloud_enrollment: Option<Arc<CloudEnrollment>>,
 }
 
 struct Config {
@@ -80,7 +77,7 @@ impl Config {
             .parse::<SocketAddr>()?;
         let configured_origin = env::var("NODEYE_SERVER_ORIGIN")
             .ok()
-            .filter(|value| !value.is_empty())
+            .filter(|value| !matches!(value.as_str(), "" | "*"))
             .map(|value| Url::parse(&value))
             .transpose()?;
         let origin = match &configured_origin {
@@ -88,14 +85,14 @@ impl Config {
             None => Url::parse(&format!("http://127.0.0.1:{}", addr.port()))?,
         };
         let default_server_url = configured_origin
+            .as_ref()
             .map(|origin| origin.origin().ascii_serialization())
-            .unwrap_or_else(|| format!("http://0.0.0.0:{}", addr.port()));
+            .unwrap_or_else(|| format!("http://{addr}"));
         let cloud_override = env::var("NODEYE_CLOUD_API_URL").ok();
         let cloud_origin = cloud::origin(cloud_override.as_deref())?;
-        let browser_origin_wildcard = match env::var("NODEYE_SERVER_ALLOWED_ORIGINS") {
-            Ok(value) if value == "*" => true,
-            Ok(value) if value.is_empty() => false,
-            Err(env::VarError::NotPresent) => false,
+        let browser_origin_wildcard = match env::var("NODEYE_SERVER_ALLOWED_ORIGINS").as_deref() {
+            Ok("*") | Err(env::VarError::NotPresent) => true,
+            Ok("") => false,
             _ => return Err("NODEYE_SERVER_ALLOWED_ORIGINS must be empty or *".into()),
         };
         if origin.host().is_none()
@@ -107,12 +104,17 @@ impl Config {
         {
             return Err("NODEYE_SERVER_ORIGIN must be a bare HTTP(S) origin".into());
         }
+        let allow_http = match env::var("NODEYE_SERVER_INSECURE_LOCAL").as_deref() {
+            Ok("true") => true,
+            Err(env::VarError::NotPresent) => addr.ip().is_loopback(),
+            _ => false,
+        };
         let tls = match origin.scheme() {
             "https" => Some((
                 env::var("NODEYE_SERVER_TLS_CERT")?.into(),
                 env::var("NODEYE_SERVER_TLS_KEY")?.into(),
             )),
-            "http" if env::var("NODEYE_SERVER_INSECURE_LOCAL").as_deref() == Ok("true") => None,
+            "http" if allow_http => None,
             "http" => {
                 return Err("HTTP requires NODEYE_SERVER_INSECURE_LOCAL=true".into());
             }
@@ -209,7 +211,6 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
         general_settings: Arc::new(Mutex::new(())),
         setup_hash,
         browser_proof_key: rand::random(),
-        cloud_enrollment: None,
     };
     let workers = tokio::spawn(monitor::run(app.clone()));
     let audit_retention = tokio::spawn(audit::run_retention(app.db.clone()));

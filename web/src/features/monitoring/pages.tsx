@@ -111,11 +111,11 @@ function Servers({
 }: PageProps) {
   const [preferredView, setPreferredView] = useState<'table' | 'grid'>(() => {
     try {
-      return localStorage.getItem(serverViewStorageKey) === 'grid'
-        ? 'grid'
-        : 'table'
+      return localStorage.getItem(serverViewStorageKey) === 'table'
+        ? 'table'
+        : 'grid'
     } catch {
-      return 'table'
+      return 'grid'
     }
   })
   const [editing, setEditing] = useState<ServerEditor>()

@@ -144,7 +144,7 @@ export function ServerContainers({
   return (
     <section aria-label='Docker containers' className='grid min-w-0 gap-3'>
       {rows?.length ? (
-        <div className='min-w-0 rounded-lg border [&_[data-slot=table-container]]:rounded-lg [&_[data-slot=table-container]]:focus-visible:outline-2 [&_[data-slot=table-container]]:focus-visible:-outline-offset-2 [&_[data-slot=table-container]]:focus-visible:outline-ring'>
+        <div className='min-w-0 rounded-lg border [&_[data-slot=table-container]]:rounded-lg'>
           <Table
             scrollLabel='Docker container inventory'
             className='min-w-[70rem] table-fixed'
@@ -197,7 +197,9 @@ export function ServerContainers({
                 return (
                   <TableRow key={container.id} className='group/row'>
                     <TableCell className={`${cell} font-medium`}>
-                      {container.name || container.id.slice(0, 12)}
+                      <TruncatedValue>
+                        {container.name || container.id.slice(0, 12)}
+                      </TruncatedValue>
                     </TableCell>
                     <TableCell className={`${cell} tabular-nums`}>
                       <ContainerAddresses addresses={container.addresses} />

@@ -33,13 +33,6 @@ fn configured_path(key: &str) -> Result<Option<PathBuf>, String> {
 pub async fn open(
     paths: (PathBuf, PathBuf),
 ) -> Result<(SqlitePool, [File; 2]), Box<dyn Error + Send + Sync>> {
-    open_with_limits(paths, false).await
-}
-
-pub(crate) async fn open_with_limits(
-    paths: (PathBuf, PathBuf),
-    hosted: bool,
-) -> Result<(SqlitePool, [File; 2]), Box<dyn Error + Send + Sync>> {
     let ((path, state_lock), (metrics, metrics_lock)) = tokio::task::spawn_blocking(move || {
         let state = prepare(&paths.0)?;
         let metrics = prepare(&paths.1)?;
@@ -58,11 +51,6 @@ pub(crate) async fn open_with_limits(
         .max_connections(1)
         .connect_with(options(&metrics))
         .await?;
-    if hosted {
-        sqlx::query("PRAGMA max_page_count = 65536")
-            .execute(&metrics_pool)
-            .await?;
-    }
     sqlx::migrate!("./metrics-migrations")
         .run(&metrics_pool)
         .await?;
@@ -84,23 +72,13 @@ pub(crate) async fn open_with_limits(
                     .bind(metrics.as_ref())
                     .execute(&mut *conn)
                     .await?;
-                if hosted {
-                    sqlx::query("PRAGMA main.max_page_count = 32768")
-                        .execute(&mut *conn)
-                        .await?;
-                    sqlx::query("PRAGMA metrics.max_page_count = 65536")
-                        .execute(conn)
-                        .await?;
-                }
                 Ok(())
             })
         })
         .connect_with(options(&path))
         .await?;
     sqlx::migrate!().run(&pool).await?;
-    if !hosted {
-        crate::audit::backfill_search(&pool).await?;
-    }
+    crate::audit::backfill_search(&pool).await?;
     Ok((pool, [state_lock, metrics_lock]))
 }
 

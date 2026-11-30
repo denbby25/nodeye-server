@@ -10,7 +10,6 @@ use uuid::{Uuid, fmt::Hyphenated};
 use crate::{
     App,
     auth::{self, Problem},
-    hosted::HostedAgent,
     protocol::{
         self as wire, AgentFrame, ServerFrame,
         agent_frame::Payload as AgentPayload,
@@ -52,28 +51,22 @@ impl AgentGateway for AgentService {
         if !self.0.grpc_limits.allow(peer.0.ip()) {
             return Err(Status::resource_exhausted("connection rate exceeded"));
         }
-        accept_session(&self.0, request, None)
-            .await
-            .inspect_err(|error| {
-                log::warn!("gRPC OpenSession failed ({:?})", error.code());
-            })
+        accept_session(&self.0, request).await.inspect_err(|error| {
+            log::warn!("gRPC OpenSession failed ({:?})", error.code());
+        })
     }
 }
 
-pub(crate) async fn accept_session(
+async fn accept_session(
     app: &App,
     request: Request<Streaming<AgentFrame>>,
-    mut hosted: Option<HostedAgent>,
 ) -> Result<Response<AgentResponseStream>, Status> {
     let (agent, token) = request
         .metadata()
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .and_then(|token| match &app.cloud_enrollment {
-            Some(enrollment) => enrollment.verify(token).map(|agent| (agent, token)),
-            None => parse_token(token),
-        })
+        .and_then(parse_token)
         .ok_or_else(unauthenticated)?;
     let token_hash = auth::digest(token);
     let enrolled: bool = sqlx::query_scalar(
@@ -174,18 +167,10 @@ pub(crate) async fn accept_session(
                 if updated.rows_affected() == 0 {
                     return Err(unauthenticated());
                 }
-                if let Some(hosted) = &mut hosted {
-                    tokio::select! {
-                        result = drive(&app, agent, boot, inbound, &sender, cancel, recovers_prune) => result,
-                        _ = hosted.stop.wait_for(|stop| *stop) => Ok(()),
-                    }
-                } else {
-                    drive(&app, agent, boot, inbound, &sender, cancel, recovers_prune).await
-                }
+                drive(&app, agent, boot, inbound, &sender, cancel, recovers_prune).await
             }
             .await;
         app.gateway.remove(agent);
-        drop(hosted);
         match result {
             Ok(()) => log::info!("Agent {agent} disconnected"),
             Err(error) => {

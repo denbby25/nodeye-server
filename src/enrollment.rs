@@ -62,13 +62,12 @@ pub(crate) async fn create(
     actor: Actor<'_>,
     id: Uuid,
     name: Option<&str>,
-    cloud: Option<&crate::CloudEnrollment>,
 ) -> Result<Value, Problem> {
     if name.is_some_and(|name| !auth::valid_name(name)) {
         return Err(Problem::INVALID);
     }
     let ready = name.is_some();
-    let token = token(id, cloud);
+    let token = token(id);
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     if !ready
         && sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent WHERE NOT ready")
@@ -112,12 +111,8 @@ pub(crate) async fn create(
     Ok(json!({"agent":id,"token":token,"origin":origin}))
 }
 
-fn token(agent: Uuid, cloud: Option<&crate::CloudEnrollment>) -> String {
-    let credential = format!("{agent}.{}", auth::secret());
-    match cloud {
-        Some(cloud) => cloud.sign(&credential),
-        None => credential,
-    }
+fn token(agent: Uuid) -> String {
+    format!("{agent}.{}", auth::secret())
 }
 
 pub(crate) async fn replace_enrollment_token(
@@ -125,7 +120,7 @@ pub(crate) async fn replace_enrollment_token(
     actor: Actor<'_>,
     agent: Uuid,
 ) -> Result<Value, Problem> {
-    let token = token(agent, app.cloud_enrollment.as_deref());
+    let token = token(agent);
     let mut tx = app.db.begin().await?;
     let updated = sqlx::query("UPDATE agent SET token_hash=?2 WHERE id=?1 AND ready")
         .bind(agent.hyphenated())
@@ -289,7 +284,7 @@ mod tests {
         let actor = Actor::new("Operator", "127.0.0.1".parse().unwrap());
         let id = Uuid::new_v4();
         let origin = "https://nodeye.example";
-        let enrollment = create(&db, origin, actor, id, None, None).await.unwrap();
+        let enrollment = create(&db, origin, actor, id, None).await.unwrap();
         let token = enrollment["token"].as_str().unwrap();
         let (ready, token_hash): (bool, Vec<u8>) =
             sqlx::query_as("SELECT ready,token_hash FROM agent WHERE id=?")
@@ -312,9 +307,7 @@ mod tests {
         activate(&db, actor, id, "Host").await.unwrap();
         activate(&db, actor, id, "Host").await.unwrap();
         let expired = Uuid::new_v4();
-        create(&db, origin, actor, expired, None, None)
-            .await
-            .unwrap();
+        create(&db, origin, actor, expired, None).await.unwrap();
         sqlx::query("UPDATE agent SET enrolled_at='2000-01-01' WHERE id=?")
             .bind(expired.hyphenated())
             .execute(&db)
@@ -355,14 +348,14 @@ mod tests {
         let actor = Actor::new("Operator", "127.0.0.1".parse().unwrap());
         let origin = "https://nodeye.example";
         for name in ["One", "Two", "Three"] {
-            create(&db, origin, actor, Uuid::new_v4(), Some(name), None)
+            create(&db, origin, actor, Uuid::new_v4(), Some(name))
                 .await
                 .unwrap();
         }
         let id = Uuid::new_v4();
-        create(&db, origin, actor, id, None, None).await.unwrap();
+        create(&db, origin, actor, id, None).await.unwrap();
         activate(&db, actor, id, "Four").await.unwrap();
-        create(&db, origin, actor, Uuid::new_v4(), Some("Five"), None)
+        create(&db, origin, actor, Uuid::new_v4(), Some("Five"))
             .await
             .unwrap();
         assert_eq!(

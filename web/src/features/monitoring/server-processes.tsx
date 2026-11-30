@@ -19,9 +19,9 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { ApiError, type LiveClient } from './api'
-import { SectionHeading } from './components'
+import { SectionHeading, TruncatedValue } from './components'
 import { InventoryPagination } from './inventory-pagination'
-import { bytes } from './model'
+import { bytes, hostUptime } from './model'
 
 type Sort = 'name' | 'cpu' | 'memory'
 type Query = { sort: Sort; page: number }
@@ -34,17 +34,12 @@ type ProcessPage = {
     name: string
     cpu_percent: number | null
     memory_bytes: number | null
+    uptime_seconds?: number | null
     command_line?: string | null
   }[]
 }
 
 const refreshPeriod = 1_000
-const pidColumn = 'hidden @min-[38rem]/content:table-cell'
-const measurement = 'tabular-nums @min-[32rem]/content:text-right'
-const measurementCell =
-  'grid gap-0.5 px-0 py-1 wrap-anywhere whitespace-normal @min-[32rem]/content:table-cell @min-[32rem]/content:p-2'
-const compactLabel =
-  'text-xs font-medium text-muted-foreground @min-[32rem]/content:hidden'
 const cpu = new Intl.NumberFormat(undefined, {
   style: 'percent',
   maximumFractionDigits: 2,
@@ -203,58 +198,52 @@ export function ServerProcesses({
               Loading host processes
             </span>
           )}
-          <div className='min-w-0 rounded-md border'>
+          <div className='min-w-0 rounded-lg border [&_[data-slot=table-container]]:rounded-lg'>
             <Table
               aria-labelledby='host-processes'
               aria-busy={pending}
-              role='table'
-              className='block table-fixed @min-[32rem]/content:table'
+              scrollLabel='Host process inventory'
+              className='min-w-[70rem] table-fixed'
             >
-              <TableHeader
-                role='rowgroup'
-                className='sr-only @min-[32rem]/content:not-sr-only @min-[32rem]/content:table-header-group'
-              >
-                <TableRow role='row'>
+              <TableHeader className='bg-muted/45'>
+                <TableRow>
                   <TableHead
-                    role='columnheader'
+                    scope='col'
                     aria-sort={
                       reportedSort === 'name' ? 'ascending' : undefined
                     }
-                    className='w-[24%] @min-[38rem]/content:w-[20%]'
+                    className='w-[20%]'
                   >
                     Process
                   </TableHead>
-                  <TableHead
-                    role='columnheader'
-                    className={`${pidColumn} w-[10%]`}
-                  >
+                  <TableHead scope='col' className='w-[7%]'>
                     PID
                   </TableHead>
                   <TableHead
-                    role='columnheader'
+                    scope='col'
                     aria-sort={
                       reportedSort === 'cpu' ? 'descending' : undefined
                     }
-                    className={`${measurement} w-[14%] @min-[38rem]/content:w-[12%]`}
+                    className='w-[11%] text-end'
                   >
                     CPU
                   </TableHead>
                   <TableHead
-                    role='columnheader'
+                    scope='col'
                     aria-sort={
                       reportedSort === 'memory' ? 'descending' : undefined
                     }
-                    className={`${measurement} w-[16%] @min-[38rem]/content:w-[14%]`}
+                    className='w-[13%] text-end'
                   >
                     RAM
                   </TableHead>
-                  <TableHead role='columnheader'>Command line</TableHead>
+                  <TableHead scope='col' className='w-[14%] text-end'>
+                    Uptime
+                  </TableHead>
+                  <TableHead scope='col'>Command line</TableHead>
                 </TableRow>
               </TableHeader>
-              <TableBody
-                role='rowgroup'
-                className='block @min-[32rem]/content:table-row-group'
-              >
+              <TableBody>
                 {loading
                   ? Array.from({ length: 6 }, (_, index) => (
                       <ProcessRow key={`loading-${index}`} />
@@ -286,38 +275,18 @@ function ProcessRow({
   process?: ProcessPage['processes'][number]
 }) {
   return (
-    <TableRow
-      role='row'
-      aria-hidden={!process || undefined}
-      className='grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] items-start gap-x-3 px-3 py-2 @min-[32rem]/content:table-row'
-    >
-      <TableCell
-        role='cell'
-        className='col-span-2 p-0 font-medium wrap-anywhere whitespace-normal @min-[32rem]/content:p-2'
-      >
+    <TableRow aria-hidden={!process || undefined}>
+      <TableCell className='align-top font-medium'>
         {process ? (
-          <span>{process.name || '—'}</span>
+          <TruncatedValue>{process.name || '—'}</TruncatedValue>
         ) : (
           <Skeleton className='h-4 w-32 max-w-full' />
         )}
-        <div className='text-xs wrap-anywhere text-muted-foreground @min-[38rem]/content:hidden'>
-          {process ? (
-            `PID ${process.pid}`
-          ) : (
-            <Skeleton className='mt-1 h-3 w-12 max-w-full' />
-          )}
-        </div>
       </TableCell>
-      <TableCell
-        role='cell'
-        className={`${pidColumn} wrap-anywhere whitespace-normal tabular-nums`}
-      >
+      <TableCell className='align-top tabular-nums'>
         {process ? process.pid : <Skeleton className='h-4 w-10 max-w-full' />}
       </TableCell>
-      <TableCell role='cell' className={`${measurement} ${measurementCell}`}>
-        <span aria-hidden='true' className={compactLabel}>
-          CPU
-        </span>
+      <TableCell className='text-end align-top tabular-nums'>
         {process ? (
           process.cpu_percent == null ? (
             '—'
@@ -325,13 +294,10 @@ function ProcessRow({
             cpu.format(process.cpu_percent / 100)
           )
         ) : (
-          <Skeleton className='h-4 w-12 max-w-full @min-[32rem]/content:ms-auto' />
+          <Skeleton className='ms-auto h-4 w-12 max-w-full' />
         )}
       </TableCell>
-      <TableCell role='cell' className={`${measurement} ${measurementCell}`}>
-        <span aria-hidden='true' className={compactLabel}>
-          RAM
-        </span>
+      <TableCell className='text-end align-top tabular-nums'>
         {process ? (
           process.memory_bytes == null ? (
             '—'
@@ -339,18 +305,19 @@ function ProcessRow({
             bytes(process.memory_bytes)
           )
         ) : (
-          <Skeleton className='h-4 w-16 max-w-full @min-[32rem]/content:ms-auto' />
+          <Skeleton className='ms-auto h-4 w-16 max-w-full' />
         )}
       </TableCell>
-      <TableCell
-        role='cell'
-        className='col-span-2 px-0 py-1 align-top wrap-anywhere whitespace-pre-wrap @min-[32rem]/content:p-2'
-      >
-        <span aria-hidden='true' className={`block ${compactLabel}`}>
-          Command line
-        </span>
+      <TableCell className='text-end align-top tabular-nums'>
         {process ? (
-          <span>{process.command_line || '—'}</span>
+          (hostUptime(process.uptime_seconds) ?? '—')
+        ) : (
+          <Skeleton className='ms-auto h-4 w-12 max-w-full' />
+        )}
+      </TableCell>
+      <TableCell className='align-top'>
+        {process ? (
+          <TruncatedValue>{process.command_line || '—'}</TruncatedValue>
         ) : (
           <Skeleton className='h-4 w-64 max-w-full' />
         )}
