@@ -10,7 +10,7 @@ import {
 import { monitoring, monitoringPath } from '@/config/monitoring'
 import {
   Activity,
-  Bell,
+  Boxes,
   ClipboardList,
   LayoutGrid,
   LogIn,
@@ -41,7 +41,6 @@ import {
   SidebarHeader,
   SidebarInset,
   SidebarMenu,
-  SidebarMenuBadge,
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarProvider,
@@ -55,6 +54,7 @@ import { Header } from '@/components/layout/header'
 import { PasswordInput } from '@/components/password-input'
 import { ThemeSwitch } from '@/components/theme-switch'
 import { AccountPage } from './account'
+import { AlertNotifications } from './alert-notifications'
 import {
   ApiError,
   createRequestId,
@@ -80,13 +80,14 @@ import { useContainerActions } from './use-container-actions'
 const nav = [
   { page: 'overview', label: 'Overview', icon: LayoutGrid },
   { page: 'servers', label: 'Servers', icon: Server },
+  { page: 'docker', label: 'Docker', icon: Boxes },
   { page: 'uptime', label: 'Uptime', icon: Activity },
-  { page: 'alerts', label: 'Alerts', icon: Bell },
   { page: 'audit-logs', label: 'Audit log', icon: ClipboardList },
 ] as const
 const pageLabels: Record<Page, string> = {
   overview: 'Overview',
   servers: 'Servers',
+  docker: 'Docker',
   uptime: 'Uptime',
   alerts: 'Alerts',
   'audit-logs': 'Audit log',
@@ -107,7 +108,7 @@ function readRoute(): { page: Page; selection: Selection } {
   if (logs) {
     const agent = new URLSearchParams(location.search).get('agent')
     return {
-      page: 'servers',
+      page: 'docker',
       selection: {
         agent: agent && uuid.test(agent) ? agent.toLowerCase() : undefined,
         container: logs[1].toLowerCase(),
@@ -408,19 +409,14 @@ function Credentials({
 function Navigation({
   page,
   version,
-  unreadAlerts = 0,
   navigate,
 }: {
   page: Page
   version?: string
-  unreadAlerts?: number
   navigate: (page: Page) => void
 }) {
   const { collapsible, variant } = useLayout()
   const { setOpenMobile } = useSidebar()
-  const alertCount = unreadAlerts.toLocaleString()
-  const unreadLabel =
-    unreadAlerts === 1 ? '1 unread alert' : `${alertCount} unread alerts`
   function openPage(page: Page) {
     navigate(page)
     setOpenMobile(false)
@@ -455,66 +451,24 @@ function Navigation({
           <SidebarGroupLabel>Monitoring</SidebarGroupLabel>
           <SidebarGroupContent>
             <SidebarMenu>
-              {nav.map(({ page: route, label, icon: Icon }) => {
-                const hasBadge = route === 'alerts' && unreadAlerts > 0
-                const menuLabel = hasBadge ? `${label}, ${unreadLabel}` : label
-                return (
-                  <SidebarMenuItem key={route}>
-                    <SidebarMenuButton
-                      isActive={page === route}
-                      tooltip={menuLabel}
-                      className={
-                        hasBadge
-                          ? 'gap-0 group-data-[collapsible=icon]:overflow-visible'
-                          : undefined
-                      }
-                      asChild
+              {nav.map(({ page: route, label, icon: Icon }) => (
+                <SidebarMenuItem key={route}>
+                  <SidebarMenuButton
+                    isActive={page === route}
+                    tooltip={label}
+                    asChild
+                  >
+                    <a
+                      href={monitoringPath(`/${route}`)}
+                      aria-current={page === route ? 'page' : undefined}
+                      onClick={(event) => go(event, route)}
                     >
-                      <a
-                        href={monitoringPath(`/${route}`)}
-                        aria-current={page === route ? 'page' : undefined}
-                        aria-label={hasBadge ? menuLabel : undefined}
-                        onClick={(event) => go(event, route)}
-                      >
-                        <Icon
-                          className={
-                            hasBadge
-                              ? 'me-2 group-data-[collapsible=icon]:me-0'
-                              : undefined
-                          }
-                        />
-                        <span
-                          className={
-                            hasBadge
-                              ? 'min-w-0 wrap-anywhere group-data-[collapsible=icon]:sr-only'
-                              : undefined
-                          }
-                        >
-                          {label}
-                        </span>
-                        {hasBadge && (
-                          <SidebarMenuBadge
-                            aria-hidden='true'
-                            className='static ms-auto shrink-0 rounded-full bg-destructive text-white group-data-[collapsible=icon]:absolute group-data-[collapsible=icon]:inset-e-[-0.25rem] group-data-[collapsible=icon]:top-[-0.125rem] group-data-[collapsible=icon]:flex group-data-[collapsible=icon]:h-3.5 group-data-[collapsible=icon]:min-w-3.5 group-data-[collapsible=icon]:px-0.5 group-data-[collapsible=icon]:text-[0.625rem] dark:bg-destructive/60'
-                          >
-                            <span className='group-data-[collapsible=icon]:hidden'>
-                              {alertCount}
-                            </span>
-                            <span className='hidden group-data-[collapsible=icon]:inline'>
-                              {unreadAlerts > 9 ? '9+' : unreadAlerts}
-                            </span>
-                          </SidebarMenuBadge>
-                        )}
-                      </a>
-                    </SidebarMenuButton>
-                    {route === 'alerts' && (
-                      <span role='status' className='sr-only'>
-                        {hasBadge ? unreadLabel : ''}
-                      </span>
-                    )}
-                  </SidebarMenuItem>
-                )
-              })}
+                      <Icon aria-hidden='true' />
+                      <span>{label}</span>
+                    </a>
+                  </SidebarMenuButton>
+                </SidebarMenuItem>
+              ))}
             </SidebarMenu>
           </SidebarGroupContent>
         </SidebarGroup>
@@ -556,6 +510,9 @@ export function Workspace({
     data?: Snapshot
     error?: string
   }>()
+  const [notificationStatus, setNotificationStatus] = useState<
+    Pick<Snapshot, 'unread_alerts' | 'latest_alert_id' | 'time_zone'>
+  >({})
   const [confirm, setConfirm] = useState(false)
   const [busy, setBusy] = useState(false)
   const [retry, setRetry] = useState(0)
@@ -576,6 +533,7 @@ export function Workspace({
   const server =
     route.page === 'servers' && !logContainer ? agentFilter : undefined
   const alertsView = route.page === 'alerts'
+  const dockerView = route.page === 'docker' && !logContainer
   if (alertsView && alertAgent !== agentFilter) {
     setAlertAgent(agentFilter)
     setAlertList((previous) => ({ ...previous, cursors: [] }))
@@ -589,7 +547,7 @@ export function Workspace({
   const view = JSON.stringify({
     page: logContainer ? 'container_logs' : subscriptionPage,
     container: logContainer,
-    agent: alertsView || logContainer ? agentFilter : server,
+    agent: alertsView || dockerView || logContainer ? agentFilter : server,
     charts: server ? true : undefined,
     list: listView
       ? {
@@ -618,9 +576,24 @@ export function Workspace({
           time_zone: viewState.data.time_zone,
         }
       : undefined
+  const previousDocker =
+    dockerView && viewState?.data && 'docker_agent' in viewState.data
+      ? viewState.data
+      : undefined
+  const dockerSnapshot =
+    previousDocker && agentFilter && previousDocker.docker_agent !== agentFilter
+      ? {
+          docker_agent: agentFilter,
+          server_options: previousDocker.server_options,
+          favorite_docker_agent: previousDocker.favorite_docker_agent,
+        }
+      : previousDocker
   const snapshot =
     active?.data ??
-    (server && viewState?.server === server ? viewState.data : undefined) ??
+    (server && viewState?.server === server && !viewState.data?.docker_agent
+      ? viewState.data
+      : undefined) ??
+    dockerSnapshot ??
     previousUptime
   const serverName = server
     ? (
@@ -633,7 +606,7 @@ export function Workspace({
   const crumbs: Crumb[] = logContainer
     ? [
         { label: 'Overview', page: 'overview' },
-        { label: 'Servers', page: 'servers' },
+        { label: 'Docker', page: 'docker' },
         { label: 'Container logs' },
       ]
     : route.page === 'overview'
@@ -706,19 +679,27 @@ export function Workspace({
     const id = createRequestId()
     let active = true
     function receive(data: Snapshot) {
+      const chartAgent = server ?? data.docker_agent ?? undefined
+      setNotificationStatus({
+        unread_alerts: data.unread_alerts,
+        latest_alert_id: data.latest_alert_id,
+        time_zone: data.time_zone,
+      })
       setViewState((previous) => ({
         key: view,
-        server,
-        data: server
+        server: chartAgent,
+        data: chartAgent
           ? {
               ...data,
               detail:
                 data.detail ??
-                (previous?.server === server
-                  ? previous?.data?.detail
+                (previous?.server === chartAgent &&
+                Boolean(previous.data?.docker_agent) ===
+                  Boolean(data.docker_agent)
+                  ? previous.data?.detail
                   : undefined),
               live_frames: recordChart(
-                previous?.server === server
+                previous?.server === chartAgent
                   ? (previous?.data?.live_frames ?? [])
                   : [],
                 data.chart
@@ -786,7 +767,7 @@ export function Workspace({
       ? `/servers/${encodeURIComponent(agent)}`
       : `/${page}`
     const url =
-      container && page === 'servers'
+      container && page === 'docker'
         ? containerLogsPath(container, agent)
         : monitoringPath(`${path}${params.size ? `?${params}` : ''}`)
     if (url !== location.pathname + location.search) {
@@ -798,7 +779,9 @@ export function Workspace({
         !logContainer &&
         agent &&
         agent === route.selection.agent
-      if (!sameServer) window.scrollTo(0, 0)
+      const sameDocker =
+        page === 'docker' && route.page === page && !container && !logContainer
+      if (!sameServer && !sameDocker) window.scrollTo(0, 0)
     }
     setRoute({ page, selection })
   }
@@ -828,16 +811,22 @@ export function Workspace({
         <Navigation
           page={route.page}
           version={viewState?.data?.version}
-          unreadAlerts={viewState?.data?.unread_alerts}
           navigate={navigate}
         />
         <SidebarInset className='@container/content min-w-0'>
-          <Header className='h-auto min-h-16 [&>div]:min-h-16 [&>div]:flex-wrap'>
+          <Header className='h-auto min-h-16 [&>div]:min-h-16 [&>div]:flex-wrap [&>div]:py-3'>
             <Breadcrumbs items={crumbs} navigate={navigate} />
             <div className='ms-auto flex min-w-0 flex-wrap items-center gap-2'>
               <span role='status'>
                 <Status>{connectionLabels[connection]}</Status>
               </span>
+              <AlertNotifications
+                live={live}
+                count={notificationStatus.unread_alerts}
+                latest={notificationStatus.latest_alert_id}
+                timeZone={notificationStatus.time_zone}
+                viewAll={() => navigate('alerts')}
+              />
               <ThemeSwitch />
               <ProfileDropdown
                 name={operator.name}

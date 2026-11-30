@@ -76,7 +76,10 @@ export function Overview({
 
   return (
     <div className='monitoring-overview @container/overview grid min-w-0 gap-5 text-foreground'>
-      <Title title='Overview' />
+      <Title
+        title='Overview'
+        description='A snapshot of server health, uptime, and recent alerts.'
+      />
       <div className='grid min-w-0 gap-4 @min-[48rem]/overview:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]'>
         <div className='grid min-w-0 content-start gap-4'>
           <Panel

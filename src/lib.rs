@@ -202,6 +202,7 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
         "/",
         "/overview",
         "/servers",
+        "/docker",
         "/servers/{agent}",
         "/containers/{container}/logs",
         "/uptime",

@@ -21,6 +21,9 @@ pub(super) enum View {
         #[serde(default)]
         charts: bool,
     },
+    Docker {
+        agent: Option<Uuid>,
+    },
     Containers {
         agent: Option<Uuid>,
         container: Option<String>,
@@ -82,6 +85,7 @@ pub(super) async fn snapshot(app: &App, view: &View) -> Result<Value, Problem> {
             (None, None) => Ok(json!({"servers":server_rows(app, true, None).await?})),
             (Some(_), Some(_)) => Err(Problem::INVALID),
         },
+        View::Docker { agent } => docker(app, *agent).await,
         View::Containers { agent, container } => {
             containers(app, *agent, container.as_deref()).await
         }
@@ -114,10 +118,9 @@ pub(super) async fn snapshot(app: &App, view: &View) -> Result<Value, Problem> {
     }?;
     if let Value::Object(body) = &mut data {
         body.insert("time_zone".into(), json!(time_zone));
-        body.insert(
-            "unread_alerts".into(),
-            json!(alerts::unread_count(&app.db).await?),
-        );
+        let (unread, latest) = alerts::status(&app.db).await?;
+        body.insert("unread_alerts".into(), json!(unread));
+        body.insert("latest_alert_id".into(), json!(latest));
         body.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
     }
     Ok(data)
@@ -341,9 +344,6 @@ async fn server_detail(
     } else {
         None
     };
-    let mut containers = container_list(app, Some(agent), None).await?;
-    let limited = containers.len() > 500;
-    containers.truncate(500);
     let probes: Vec<(Hyphenated, Value)> = sqlx::query_as(
         "SELECT id,json_object('id',id,'name',name,
             'target',CASE WHEN settings->>'kind'='push' THEN '' ELSE target END,
@@ -365,20 +365,75 @@ async fn server_detail(
         ),
         None => None,
     };
+    let mut data = docker_detail(app, agent).await?;
+    data["servers"] = json!(servers);
+    data["detail"] = json!(detail);
+    data["history"] = json!(history);
+    data["origin"] = json!(enrollment::server_url(&app.db, &app.config.default_server_url).await?);
+    data["chart"] = json!(chart);
+    data["grpc_traffic"] = json!(app.gateway.grpc_traffic(agent));
+    data["server_probes"] = json!(
+        probes
+            .into_iter()
+            .map(|(_, probe)| probe)
+            .collect::<Vec<_>>()
+    );
+    data["latency"] = json!(latency);
+    Ok(data)
+}
+
+async fn docker(app: &App, requested: Option<Uuid>) -> Result<Value, Problem> {
+    let favorite = settings::docker_favorite(&app.db).await?;
+    let options = server_options(app, None).await?;
+    let option_id = |option: &Value| {
+        option["id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+    };
+    let agent = requested
+        .into_iter()
+        .chain(favorite)
+        .find(|id| options.iter().any(|option| option_id(option) == Some(*id)))
+        .or_else(|| options.first().and_then(option_id));
+    let mut data = json!({});
+    if let Some(agent) = agent {
+        let servers = server_rows(app, false, Some(&[agent])).await?;
+        if let Some(server) = servers.first() {
+            let logical_cpus = server["host"]["cpus"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok());
+            let sample = app.gateway.latest(agent);
+            data = docker_detail(app, agent).await?;
+            data["chart"] = json!(
+                sample
+                    .as_ref()
+                    .map(|sample| charts::frame(sample, logical_cpus))
+            );
+            data["detail"] = json!(sample.as_ref().map(|sample| json!({
+                "observed_at":sample["observed_at"], "metrics":null,
+            })));
+            data["servers"] = json!(servers);
+        }
+    }
+    data["server_options"] = json!(options);
+    data["docker_agent"] = json!(agent);
+    data["favorite_docker_agent"] = json!(favorite);
+    Ok(data)
+}
+
+async fn docker_detail(app: &App, agent: Uuid) -> Result<Value, Problem> {
+    let mut containers = container_list(app, Some(agent), None).await?;
+    let limited = containers.len() > 500;
+    containers.truncate(500);
     let inventory = app.gateway.inventory(agent);
-    Ok(
-        json!({"servers":servers,"detail":detail,"history":history,"containers":containers,
-        "origin":enrollment::server_url(&app.db, &app.config.default_server_url).await?,
-        "limited":limited,"chart":chart,"controls":app.gateway.controls(agent),
-        "grpc_traffic":app.gateway.grpc_traffic(agent),
+    Ok(json!({
+        "containers":containers,"limited":limited,"controls":app.gateway.controls(agent),
         "recreate":app.gateway.recreate(agent),"remove":app.gateway.remove_containers(agent),
         "prune":app.gateway.can_prune(agent),
         "auto_updates":settings::auto_updates(&app.db, agent).await?,
         "docker_summary":docker_summary(app, agent, inventory.as_deref()).await?,
         "docker_inventory_revision":inventory.map(|value| value.resource_revision),
-        "server_probes":probes.into_iter().map(|(_, probe)| probe).collect::<Vec<_>>(),
-        "latency":latency}),
-    )
+    }))
 }
 
 async fn docker_summary(

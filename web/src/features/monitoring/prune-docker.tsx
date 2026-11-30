@@ -2,6 +2,8 @@ import { useRef, useState } from 'react'
 import { BrushCleaning } from 'lucide-react'
 import { notify } from '@/lib/notifications'
 import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { ActionButton } from '@/components/action-button'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { ApiError, type LiveClient } from './api'
 import { bytes, type Server } from './model'
@@ -37,18 +39,14 @@ type PruneResult = {
   }[]
 }
 
-export function PruneDockerDialog({
+export function PruneDockerSection({
   item,
   live,
   unavailable,
-  close,
-  restoreFocus,
 }: {
   item: Server
   live?: LiveClient
   unavailable?: string
-  close: () => void
-  restoreFocus: (event: Event) => void
 }) {
   const [options, setOptions] = useState({
     images: true,
@@ -58,8 +56,10 @@ export function PruneDockerDialog({
     build_cache: false,
     volumes: false,
   })
+  const [confirming, setConfirming] = useState(false)
   const [busy, setBusy] = useState(false)
   const pending = useRef(false)
+  const trigger = useRef<HTMLButtonElement>(null)
   const anySelected = choices.some(
     ({ key }) => key !== 'all_unused_images' && options[key]
   )
@@ -125,62 +125,87 @@ export function PruneDockerDialog({
     } finally {
       pending.current = false
       setBusy(false)
-      close()
+      setConfirming(false)
     }
   }
 
   return (
-    <ConfirmDialog
-      open
-      onOpenChange={(open) => {
-        if (!open) close()
-      }}
-      onCloseAutoFocus={restoreFocus}
-      title='Prune Docker?'
-      description={`Docker will permanently remove the selected unused resources from ${item.name}. Removing stopped containers can make their images, networks, and volumes eligible for cleanup.`}
-      confirmText='Prune Docker'
-      destructive
-      icon={BrushCleaning}
-      busy={busy}
-      confirmDisabled={Boolean(unavailable) || !anySelected}
-      contentClassName='max-h-[calc(100dvh-2rem)] overflow-y-auto p-4 sm:p-6'
-      onConfirm={() => void submit()}
-    >
-      {unavailable && (
-        <Alert>
-          <AlertDescription>{unavailable}</AlertDescription>
-        </Alert>
+    <Card>
+      <CardHeader>
+        <CardTitle>
+          <h2>Prune Docker</h2>
+        </CardTitle>
+      </CardHeader>
+      <CardContent className='grid min-w-0 gap-4'>
+        {unavailable && (
+          <Alert>
+            <AlertDescription>{unavailable}</AlertDescription>
+          </Alert>
+        )}
+        <fieldset
+          disabled={busy || Boolean(unavailable)}
+          className='grid min-w-0 gap-1'
+        >
+          <legend className='sr-only'>Resources to prune</legend>
+          {choices.map(({ key, label }) => (
+            <label
+              key={key}
+              className={`flex min-h-8 min-w-0 items-start gap-3 py-1 text-sm wrap-anywhere has-disabled:text-muted-foreground ${key === 'all_unused_images' ? 'ms-6' : ''}`}
+            >
+              <input
+                type='checkbox'
+                className='mt-0.5 size-4 shrink-0 accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring'
+                checked={options[key]}
+                disabled={key === 'all_unused_images' && !options.images}
+                onChange={(event) => {
+                  const checked = event.target.checked
+                  setOptions((current) => ({
+                    ...current,
+                    [key]: checked,
+                    ...(key === 'images' && !checked
+                      ? { all_unused_images: false }
+                      : {}),
+                  }))
+                }}
+              />
+              <span className='min-w-0'>{label}</span>
+            </label>
+          ))}
+        </fieldset>
+        <ActionButton
+          ref={trigger}
+          icon={BrushCleaning}
+          variant='outline'
+          className='justify-self-start'
+          aria-haspopup='dialog'
+          disabled={Boolean(unavailable) || !anySelected}
+          onClick={() => setConfirming(true)}
+        >
+          Prune Docker
+        </ActionButton>
+      </CardContent>
+      {confirming && (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setConfirming(false)
+          }}
+          onCloseAutoFocus={(event) => {
+            if (trigger.current?.isConnected) {
+              event.preventDefault()
+              trigger.current.focus()
+            }
+          }}
+          title='Prune Docker?'
+          description={`Docker will permanently remove the selected unused resources from ${item.name}. Do you want to continue?`}
+          confirmText='Prune Docker'
+          destructive
+          icon={BrushCleaning}
+          busy={busy}
+          confirmDisabled={Boolean(unavailable) || !anySelected}
+          onConfirm={() => void submit()}
+        />
       )}
-      <fieldset
-        disabled={busy || Boolean(unavailable)}
-        className='grid min-w-0 gap-1'
-      >
-        <legend className='sr-only'>Resources to prune</legend>
-        {choices.map(({ key, label }) => (
-          <label
-            key={key}
-            className={`flex min-h-8 min-w-0 items-start gap-3 py-1 text-sm wrap-anywhere has-disabled:text-muted-foreground ${key === 'all_unused_images' ? 'ms-6' : ''}`}
-          >
-            <input
-              type='checkbox'
-              className='mt-0.5 size-4 shrink-0 accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring'
-              checked={options[key]}
-              disabled={key === 'all_unused_images' && !options.images}
-              onChange={(event) => {
-                const checked = event.target.checked
-                setOptions((current) => ({
-                  ...current,
-                  [key]: checked,
-                  ...(key === 'images' && !checked
-                    ? { all_unused_images: false }
-                    : {}),
-                }))
-              }}
-            />
-            <span className='min-w-0'>{label}</span>
-          </label>
-        ))}
-      </fieldset>
-    </ConfirmDialog>
+    </Card>
   )
 }

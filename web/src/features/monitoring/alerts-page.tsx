@@ -36,7 +36,6 @@ export function AlertsPage({
       <ResourceTable
         className='alert-records'
         scrollLabel='Alerts table'
-        alwaysPaginate
         filter={{ label: 'Source', all: 'All sources' }}
         subscription={{ ...recordList, statuses: ['SERVER', 'UPTIME'] }}
         extraFilters={

@@ -9,6 +9,9 @@ export const monitoring = {
   currency: env.VITE_MONITORING_CURRENCY || 'USD',
   api: '/api/v1',
   liveUrl: '/api/v1/live',
+  dockerDescription:
+    env.VITE_MONITORING_DOCKER_DESCRIPTION ||
+    'Monitor Docker resource usage and manage containers, images, volumes, and networks.',
   basePath: '',
   hosted: false,
 }

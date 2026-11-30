@@ -17,7 +17,6 @@ import {
   DropdownMenuLabel,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { Skeleton } from '@/components/ui/skeleton'
 import {
   Table,
   TableBody,
@@ -33,7 +32,12 @@ import {
 } from '@/components/ui/tooltip'
 import { IconButton } from '@/components/action-button'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { Status, TruncatedValue } from './components'
+import {
+  RecordTableSkeletonRows,
+  Status,
+  TruncatedValue,
+  recordTableFrame,
+} from './components'
 import { InventoryPagination } from './inventory-pagination'
 import {
   bytes,
@@ -100,9 +104,9 @@ const stateOrder = new Map([
 const otherStateOrder = 3
 
 const stopped = ['stopped', 'exited', 'down', 'dead', 'created']
-const cell = 'px-3 py-2.5 align-top whitespace-normal wrap-anywhere'
+const cell = 'align-top wrap-anywhere whitespace-normal'
 const actionCell =
-  'sticky end-0 w-16 border-s bg-card text-end group-hover/row:bg-muted'
+  'end-0 w-20 border-s bg-background text-end @min-[30rem]:sticky group-hover/row:bg-muted'
 
 export function ServerContainers({
   snapshot,
@@ -143,255 +147,258 @@ export function ServerContainers({
   const confirmation = selected && actions[selected.action]
   return (
     <section aria-label='Docker containers' className='grid min-w-0 gap-3'>
-      {rows?.length ? (
-        <div className='min-w-0 rounded-lg border [&_[data-slot=table-container]]:rounded-lg'>
-          <Table
-            scrollLabel='Docker container inventory'
-            className='min-w-[70rem] table-fixed'
-          >
-            <TableHeader className='bg-muted/45'>
-              <TableRow>
-                {Object.entries(columns).map(([column, className]) => (
-                  <TableHead
-                    key={column}
-                    scope='col'
-                    className={`px-3 whitespace-normal ${className}`}
-                  >
-                    {column}
-                  </TableHead>
-                ))}
-                <TableHead scope='col' className={actionCell}>
-                  <span className='sr-only'>Actions</span>
+      <div className={recordTableFrame}>
+        <Table
+          scrollLabel='Docker container inventory'
+          aria-busy={!rows}
+          className='min-w-[70rem]'
+        >
+          <TableHeader>
+            <TableRow>
+              {Object.entries(columns).map(([column, className]) => (
+                <TableHead
+                  key={column}
+                  scope='col'
+                  className={`whitespace-normal ${className}`}
+                >
+                  {column}
                 </TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map(({ container, state }) => {
-                const sample = container.fresh
-                  ? usage.get(container.id)
+              ))}
+              <TableHead scope='col' className={actionCell}>
+                Actions
+              </TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {rows?.map(({ container, state }) => {
+              const sample = container.fresh
+                ? usage.get(container.id)
+                : undefined
+              const health =
+                state === 'running' &&
+                ['healthy', 'unhealthy', 'starting'].includes(container.health)
+                  ? container.health
                   : undefined
-                const health =
-                  state === 'running' &&
-                  ['healthy', 'unhealthy', 'starting'].includes(
-                    container.health
-                  )
-                    ? container.health
-                    : undefined
-                const start = Date.parse(container.started_at ?? '')
-                const uptime =
-                  state === 'running' && observed >= start
-                    ? hostUptime(Math.floor((observed - start) / 1000))
-                    : undefined
-                const unavailableReason = !controls.available
-                  ? 'Waiting for the console connection.'
-                  : !serverOnline
-                    ? 'The agent is offline.'
-                    : !snapshot?.controls
-                      ? 'Update this agent to use container controls.'
-                      : !container.fresh
-                        ? 'Waiting for fresh Docker inventory.'
-                        : undefined
-                const pending = controls.pending.includes(
-                  `${container.agent}/${container.id}`
-                )
-                return (
-                  <TableRow key={container.id} className='group/row'>
-                    <TableCell className={`${cell} font-medium`}>
-                      <TruncatedValue>
-                        {container.name || container.id.slice(0, 12)}
-                      </TruncatedValue>
-                    </TableCell>
-                    <TableCell className={`${cell} tabular-nums`}>
-                      <ContainerAddresses addresses={container.addresses} />
-                    </TableCell>
-                    <TableCell className={`${cell} text-center`}>
+              const start = Date.parse(container.started_at ?? '')
+              const uptime =
+                state === 'running' && observed >= start
+                  ? hostUptime(Math.floor((observed - start) / 1000))
+                  : undefined
+              const unavailableReason = !controls.available
+                ? 'Waiting for the console connection.'
+                : !serverOnline
+                  ? 'The agent is offline.'
+                  : !snapshot?.controls
+                    ? 'Update this agent to use container controls.'
+                    : !container.fresh
+                      ? 'Waiting for fresh Docker inventory.'
+                      : undefined
+              const pending = controls.pending.includes(
+                `${container.agent}/${container.id}`
+              )
+              return (
+                <TableRow key={container.id} className='group/row'>
+                  <TableCell className={`${cell} font-medium`}>
+                    <TruncatedValue>
+                      {container.name || container.id.slice(0, 12)}
+                    </TruncatedValue>
+                  </TableCell>
+                  <TableCell className={`${cell} tabular-nums`}>
+                    <ContainerAddresses addresses={container.addresses} />
+                  </TableCell>
+                  <TableCell className={`${cell} text-center`}>
+                    <Status
+                      tone={
+                        state === 'running'
+                          ? 'success'
+                          : ['stopped', 'exited', 'down'].includes(state)
+                            ? 'danger'
+                            : ['starting', 'restarting'].includes(state)
+                              ? 'warning'
+                              : 'info'
+                      }
+                    >
+                      {state}
+                    </Status>
+                  </TableCell>
+                  <TableCell className={cell}>
+                    {health ? (
                       <Status
-                        tone={
-                          state === 'running'
-                            ? 'success'
-                            : ['stopped', 'exited', 'down'].includes(state)
-                              ? 'danger'
-                              : ['starting', 'restarting'].includes(state)
-                                ? 'warning'
-                                : 'info'
-                        }
+                        tone={health === 'healthy' ? 'success' : 'warning'}
                       >
-                        {state}
+                        {health}
                       </Status>
-                    </TableCell>
-                    <TableCell className={cell}>
-                      {health ? (
-                        <Status
-                          tone={health === 'healthy' ? 'success' : 'warning'}
-                        >
-                          {health}
-                        </Status>
-                      ) : (
-                        '—'
-                      )}
-                    </TableCell>
-                    <TableCell className={`${cell} tabular-nums`}>
-                      {percentage(sample?.[2])}
-                    </TableCell>
-                    <TableCell className={`${cell} tabular-nums`}>
-                      {bytes(sample?.[3])}
-                    </TableCell>
-                    <TableCell className={`${cell} text-end`}>
-                      <NetworkRates
-                        rates={
-                          sample && {
-                            receive_rate: sample[4],
-                            transmit_rate: sample[5],
-                          }
+                    ) : (
+                      '—'
+                    )}
+                  </TableCell>
+                  <TableCell className={`${cell} tabular-nums`}>
+                    {percentage(sample?.[2])}
+                  </TableCell>
+                  <TableCell className={`${cell} tabular-nums`}>
+                    {bytes(sample?.[3])}
+                  </TableCell>
+                  <TableCell className={`${cell} text-end`}>
+                    <NetworkRates
+                      rates={
+                        sample && {
+                          receive_rate: sample[4],
+                          transmit_rate: sample[5],
                         }
-                        stacked
-                      />
-                    </TableCell>
-                    <TableCell className={cell}>
-                      <Ports ports={container.ports} />
-                    </TableCell>
-                    <TableCell className={`${cell} text-muted-foreground`}>
-                      {container.image ? (
-                        <span className='flex min-w-0 items-start gap-1.5'>
-                          {container.image_update && (
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <span
-                                  tabIndex={0}
-                                  role='img'
-                                  aria-label='Image update available'
-                                  className='mt-0.5 shrink-0 rounded-sm text-(--monitoring-info-text) focus-visible:ring-2 focus-visible:ring-ring'
-                                >
-                                  <CircleArrowUp
-                                    className='size-4'
-                                    aria-hidden='true'
-                                  />
-                                </span>
-                              </TooltipTrigger>
-                              <TooltipContent>
-                                Image update available
-                              </TooltipContent>
-                            </Tooltip>
-                          )}
-                          <TruncatedValue>{container.image}</TruncatedValue>
-                        </span>
-                      ) : (
-                        '—'
-                      )}
-                    </TableCell>
-                    <TableCell className={`${cell} text-end tabular-nums`}>
-                      {uptime ?? '—'}
-                    </TableCell>
-                    <TableCell className={`px-2 py-1 align-top ${actionCell}`}>
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <IconButton
-                            icon={Ellipsis}
-                            label={`Actions for ${container.name || container.id.slice(0, 12)}`}
-                            size='icon'
-                            className='size-8'
-                            onPointerDown={(event) => {
-                              actionTrigger.current = event.currentTarget
-                            }}
-                            onKeyDown={(event) => {
-                              actionTrigger.current = event.currentTarget
-                            }}
-                          />
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent
-                          align='end'
-                          className='max-w-[calc(100vw-1rem)]'
-                        >
-                          <DropdownMenuItem asChild>
-                            <a
-                              href={containerLogsPath(
-                                container.id,
-                                container.agent
-                              )}
-                              onClick={(event) => {
-                                if (
-                                  event.metaKey ||
-                                  event.ctrlKey ||
-                                  event.shiftKey ||
-                                  event.altKey
-                                )
-                                  return
-                                event.preventDefault()
-                                openLogs(container)
-                              }}
-                            >
-                              <FileText aria-hidden='true' />
-                              Logs
-                            </a>
-                          </DropdownMenuItem>
-                          {unavailableReason && (
-                            <DropdownMenuLabel className='max-w-52 whitespace-normal text-muted-foreground'>
-                              {unavailableReason}
-                            </DropdownMenuLabel>
-                          )}
-                          {pending && (
-                            <DropdownMenuLabel className='text-muted-foreground'>
-                              Action in progress
-                            </DropdownMenuLabel>
-                          )}
-                          {Object.entries(actions).map(
-                            ([key, { label, icon: Icon }]) => {
-                              const action = key as ContainerAction
-                              const needsRemoveUpdate =
-                                action === 'remove' && !snapshot?.remove
-                              const unavailable =
-                                Boolean(unavailableReason) ||
-                                pending ||
-                                needsRemoveUpdate ||
-                                (action === 'recreate' &&
-                                  !snapshot?.recreate) ||
-                                (action === 'start' &&
-                                  !stopped.includes(state)) ||
-                                (action === 'stop' && stopped.includes(state))
-                              return (
-                                <DropdownMenuItem
-                                  key={key}
-                                  disabled={unavailable}
-                                  variant={
-                                    action === 'remove'
-                                      ? 'destructive'
-                                      : 'default'
-                                  }
-                                  onSelect={() =>
-                                    action === 'start'
-                                      ? void controls.run(container, action)
-                                      : setSelected({ container, action })
-                                  }
-                                >
-                                  <Icon aria-hidden='true' />
-                                  {needsRemoveUpdate && !unavailableReason
-                                    ? `${label} (update agent)`
-                                    : label}
-                                </DropdownMenuItem>
+                      }
+                      stacked
+                    />
+                  </TableCell>
+                  <TableCell className={cell}>
+                    <Ports ports={container.ports} />
+                  </TableCell>
+                  <TableCell className={`${cell} text-muted-foreground`}>
+                    {container.image ? (
+                      <span className='flex min-w-0 items-start gap-1.5'>
+                        {container.image_update && (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span
+                                tabIndex={0}
+                                role='img'
+                                aria-label='Image update available'
+                                className='mt-0.5 shrink-0 rounded-sm text-(--monitoring-info-text) focus-visible:ring-2 focus-visible:ring-ring'
+                              >
+                                <CircleArrowUp
+                                  className='size-4'
+                                  aria-hidden='true'
+                                />
+                              </span>
+                            </TooltipTrigger>
+                            <TooltipContent>
+                              Image update available
+                            </TooltipContent>
+                          </Tooltip>
+                        )}
+                        <TruncatedValue>{container.image}</TruncatedValue>
+                      </span>
+                    ) : (
+                      '—'
+                    )}
+                  </TableCell>
+                  <TableCell className={`${cell} text-end tabular-nums`}>
+                    {uptime ?? '—'}
+                  </TableCell>
+                  <TableCell className={`py-1 align-top ${actionCell}`}>
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <IconButton
+                          icon={Ellipsis}
+                          label={`Actions for ${container.name || container.id.slice(0, 12)}`}
+                          size='icon'
+                          className='size-8'
+                          onPointerDown={(event) => {
+                            actionTrigger.current = event.currentTarget
+                          }}
+                          onKeyDown={(event) => {
+                            actionTrigger.current = event.currentTarget
+                          }}
+                        />
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent
+                        align='end'
+                        className='max-w-[calc(100vw-1rem)]'
+                      >
+                        <DropdownMenuItem asChild>
+                          <a
+                            href={containerLogsPath(
+                              container.id,
+                              container.agent
+                            )}
+                            onClick={(event) => {
+                              if (
+                                event.metaKey ||
+                                event.ctrlKey ||
+                                event.shiftKey ||
+                                event.altKey
                               )
-                            }
-                          )}
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </TableCell>
-                  </TableRow>
-                )
-              })}
-            </TableBody>
-          </Table>
-        </div>
-      ) : (
-        <div className='rounded-lg border px-4 py-8 text-center text-sm text-muted-foreground'>
-          {rows ? (
-            'No containers reported for this server.'
-          ) : (
-            <Skeleton
-              className='mx-auto h-5 w-32'
-              aria-label='Loading containers'
-            />
-          )}
-        </div>
-      )}
+                                return
+                              event.preventDefault()
+                              openLogs(container)
+                            }}
+                          >
+                            <FileText aria-hidden='true' />
+                            Logs
+                          </a>
+                        </DropdownMenuItem>
+                        {unavailableReason && (
+                          <DropdownMenuLabel className='max-w-52 whitespace-normal text-muted-foreground'>
+                            {unavailableReason}
+                          </DropdownMenuLabel>
+                        )}
+                        {pending && (
+                          <DropdownMenuLabel className='text-muted-foreground'>
+                            Action in progress
+                          </DropdownMenuLabel>
+                        )}
+                        {Object.entries(actions).map(
+                          ([key, { label, icon: Icon }]) => {
+                            const action = key as ContainerAction
+                            const needsRemoveUpdate =
+                              action === 'remove' && !snapshot?.remove
+                            const unavailable =
+                              Boolean(unavailableReason) ||
+                              pending ||
+                              needsRemoveUpdate ||
+                              (action === 'recreate' && !snapshot?.recreate) ||
+                              (action === 'start' &&
+                                !stopped.includes(state)) ||
+                              (action === 'stop' && stopped.includes(state))
+                            return (
+                              <DropdownMenuItem
+                                key={key}
+                                disabled={unavailable}
+                                variant={
+                                  action === 'remove'
+                                    ? 'destructive'
+                                    : 'default'
+                                }
+                                onSelect={() =>
+                                  action === 'start'
+                                    ? void controls.run(container, action)
+                                    : setSelected({ container, action })
+                                }
+                              >
+                                <Icon aria-hidden='true' />
+                                {needsRemoveUpdate && !unavailableReason
+                                  ? `${label} (update agent)`
+                                  : label}
+                              </DropdownMenuItem>
+                            )
+                          }
+                        )}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </TableCell>
+                </TableRow>
+              )
+            })}
+            {!rows ? (
+              <RecordTableSkeletonRows
+                columns={Object.keys(columns).length + 1}
+              />
+            ) : (
+              rows.length === 0 && (
+                <TableRow>
+                  <TableCell
+                    colSpan={Object.keys(columns).length + 1}
+                    className='py-12 text-center whitespace-normal text-muted-foreground'
+                  >
+                    <span className='sticky start-2 block max-w-[calc(100cqw-1rem)]'>
+                      No containers reported for this server.
+                    </span>
+                  </TableCell>
+                </TableRow>
+              )
+            )}
+          </TableBody>
+        </Table>
+      </div>
       <InventoryPagination {...pagination} label='Docker container pages' />
       {snapshot?.limited && (
         <Alert>

@@ -64,6 +64,8 @@ const heartbeatColors: Record<HeartbeatStatus, string> = {
   pending: 'bg-(--monitoring-info-text)',
 }
 const compactHeartbeatSlots = 24
+// Reserve pixel gaps and round down to keep all bars the same painted width.
+const compactHeartbeatColumns = `round(down, calc((100% + 1px) / ${compactHeartbeatSlots} - 1px), 1px)`
 
 function monitorStatus(probe: Probe) {
   return probe.enabled ? probe.status : 'paused'
@@ -145,9 +147,12 @@ function HeartbeatBars({
       role='img'
       aria-label={`Recent checks: ${counts.up} up, ${counts.down} down, ${counts.pending} pending`}
       className={cn(
-        'flex min-w-0',
-        compact ? 'h-3.5 gap-x-[min(0.125rem,1%)]' : 'h-6 gap-0.5 sm:h-8'
+        'min-w-0',
+        compact
+          ? 'grid h-3.5 auto-cols-fr grid-flow-col justify-between gap-px'
+          : 'flex h-6 gap-0.5 sm:h-8'
       )}
+      style={compact ? { gridAutoColumns: compactHeartbeatColumns } : undefined}
     >
       {slots.map((heartbeat, index) => (
         <span
@@ -159,8 +164,8 @@ function HeartbeatBars({
               : heartbeat?.status
           }
           className={cn(
-            'min-w-0 flex-1 rounded-full',
-            !compact && 'max-w-3',
+            'min-w-0 rounded-full',
+            !compact && 'max-w-3 flex-1',
             heartbeat
               ? heartbeatColors[heartbeat.status]
               : 'bg-muted-foreground/20'

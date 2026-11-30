@@ -127,7 +127,6 @@ export default function AuditLog({ live }: { live?: LiveClient }) {
       <ResourceTable
         className='audit-records'
         scrollLabel='Audit log table'
-        alwaysPaginate
         columns={['Timestamp', 'Action', 'Module', 'IP address']}
         empty={
           hasFilters
