@@ -4,13 +4,13 @@ Start with the [Docker Compose quick start](../README.md#quick-start). The web c
 
 ## First setup
 
-Open `http://127.0.0.1:4100` after starting the Compose service. The console opens setup on the first visit. Enter the operator name and password. Complete setup while the service is bound to loopback before making it reachable from other hosts.
+Open `http://<server-ip>:4100` after starting the Compose service. On the server itself, use `http://localhost:4100`. The first visitor can create the operator account, so complete setup on a trusted network.
 
 ## Connect Linux hosts
 
 Open **Servers → Add server**, enter a name, and select **Save** to activate the token. Run the generated [Nodeye Agent](https://github.com/denbby25/nodeye-agent) command on the host you want to monitor. The agent initiates the connection to Nodeye Server.
 
-A host-networked agent running on the same Linux host as the server can use `http://127.0.0.1:4100` with the quick-start configuration. For agents on other hosts, choose a reachable `NODEYE_AGENT_SERVER_URL` and publish the server port on the corresponding interface. Set the default address in **Settings → Connections → Server URL** before generating commands for multiple hosts.
+A host-networked agent running on the same Linux host as the server can use `http://localhost:4100`. For agents on other hosts, set a reachable address in **Settings → Connections → Server URL** before generating their commands.
 
 ## HTTPS
 
@@ -31,6 +31,8 @@ After completing setup, add the following environment and TLS mount to the quick
 ```
 
 Use a directory containing the actual certificate and key files or mount their resolved targets. Certificate managers often use symlinks that point outside the visible directory. Restart the server after replacing a certificate so it loads the new files.
+
+If the agent runs in the same Compose project, change `NODEYE_AGENT_SERVER_URL` to the HTTPS origin used by the server.
 
 For a source checkout, [compose.yaml](../compose.yaml) builds locally and [compose.tls.yaml](../compose.tls.yaml) provides the TLS override. Set `NODEYE_SERVER_ORIGIN` and `NODEYE_SERVER_TLS_DIR` in `.env`, then run `docker compose -f compose.yaml -f compose.tls.yaml up --build -d`. See [configuration](configuration.md) for the remaining variables.
 

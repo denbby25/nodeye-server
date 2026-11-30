@@ -25,7 +25,7 @@ These variables apply to the repository's [Compose files](../compose.yaml).
 
 | Variable | Purpose |
 | --- | --- |
-| `NODEYE_SERVER_PUBLISH_ADDR` | Host interface for the published port. Defaults to `127.0.0.1`, or `0.0.0.0` with the TLS override. |
+| `NODEYE_SERVER_PUBLISH_ADDR` | Host address for the published port. Defaults to `0.0.0.0` for both HTTP and HTTPS. |
 | `NODEYE_SERVER_PUBLISH_PORT` | Host port in the TLS override. Defaults to `443`. |
 | `NODEYE_SERVER_TLS_DIR` | Host directory containing `fullchain.pem` and `privkey.pem`. Required by the TLS override. |
 
