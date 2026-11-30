@@ -144,12 +144,10 @@ fn bandwidth_interface(link: &Value) -> bool {
     let Some(name) = link["name"].as_str() else {
         return false;
     };
-    // Use the default interface exclusions from Beszel's bandwidth collector.
+
     !["lo", "docker", "br-", "veth", "bond", "cali"]
         .iter()
         .any(|prefix| name.starts_with(prefix))
-        && link["received"].as_u64().is_some_and(|bytes| bytes > 0)
-        && link["transmitted"].as_u64().is_some_and(|bytes| bytes > 0)
 }
 
 fn sum_rates<'a>(links: impl Iterator<Item = &'a Value>, field: &str) -> Option<f64> {
@@ -179,16 +177,17 @@ mod tests {
     }
 
     #[test]
-    fn bandwidth_combines_active_host_interfaces() {
+    fn bandwidth_combines_one_way_and_bidirectional_host_traffic() {
         let sample = json!({"host": {"network": [
-            {"name": "eth0", "received": 100, "transmitted": 100, "receive_rate": 12},
+            {"name": "eth0", "received": 100, "transmitted": 100, "receive_rate": 12, "transmit_rate": 4},
             {"name": "wlan0", "received": 100, "transmitted": 100, "receive_rate": 8},
             {"name": "docker0", "received": 100, "transmitted": 100, "receive_rate": 50, "transmit_rate": 50},
             {"name": "eth1", "received": 100, "transmitted": 0, "receive_rate": 40},
+            {"name": "eth2", "received": 0, "transmitted": 100, "transmit_rate": 7},
         ]}});
         assert_eq!(
             frame(&sample, None)["bandwidth"],
-            json!({"receive_rate": 20.0, "transmit_rate": null})
+            json!({"receive_rate": 60.0, "transmit_rate": 11.0})
         );
     }
 }
