@@ -7,22 +7,25 @@
 
 <h1 align="center">Nodeye Server</h1>
 
-<p align="center">Self-hosted monitoring for Linux hosts, Docker containers, and the services they run.</p>
+<p align="center"><strong>Know where to look when a server slows down or a site goes offline.</strong></p>
 
 <p align="center">
   <a href="https://nodeye.app">nodeye.app</a> ·
-  <a href="#quick-start">Quick start</a> ·
+  <a href="#quick-start">Try it with Docker</a> ·
   <a href="#documentation">Documentation</a> ·
   <a href="LICENSE">Apache-2.0</a>
 </p>
 
-- **Find overloaded hosts.** Track CPU, memory, disk space, and network traffic in real time. See which processes are using the most CPU or memory.
-- **Manage Docker from the browser.** Inspect containers, images, volumes, and networks. Stream logs, restart containers, and schedule image updates. Review changes in the audit log.
-- **Catch outages.** Run HTTP, DNS, and network checks from your hosts. Review alerts for downtime, expiring TLS certificates, and sustained resource usage.
+Check whether your home server is running out of space. When a website goes down, pull up its uptime history and the container logs from the same dashboard. Nodeye runs on your own infrastructure, whether you have one Linux host or a whole fleet.
 
-[Nodeye Agent](https://github.com/denbby25/nodeye-agent) runs on each monitored Linux host to collect metrics and run checks. Nodeye Server receives the results and provides the web console and backend for web and mobile clients. Self-hosted installations have no fixed enrollment limit.
+- **Find the server that’s struggling.** See which hosts are online, spot a disk filling up, and check which processes are using the most CPU or memory.
+- **Troubleshoot Docker from the browser.** See what’s running, read live logs, and start, stop, or restart a container from the console.
+- **See when a service went down.** Monitor websites and APIs, track response times, and see when they recovered.
+- **Keep track of what needs attention.** Review active and resolved alerts for offline hosts, unhealthy containers, and certificates nearing expiry.
 
-**Nodeye Mobile** is a paid companion app for push alerts. It is still in development and unavailable for beta testing.
+[Nodeye Agent](https://github.com/denbby25/nodeye-agent) collects metrics and runs checks on each Linux host. Nodeye Server brings those results together in the web console and provides the backend for web and mobile clients. Self-hosted installations have no fixed enrollment limit.
+
+**Nodeye Mobile** is a paid companion app for push alerts, still in development and unavailable for beta testing.
 
 ## Quick start
 
