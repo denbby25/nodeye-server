@@ -7,7 +7,7 @@
 
 <h1 align="center">Nodeye Server</h1>
 
-<p align="center"><strong>Know where to look when a server slows down or a site goes offline.</strong></p>
+<p align="center">Self-hosted monitoring for Linux hosts, Docker containers, and the services they run.</p>
 
 <p align="center">
   <a href="https://nodeye.app">nodeye.app</a> ·
@@ -16,7 +16,7 @@
   <a href="LICENSE">Apache-2.0</a>
 </p>
 
-Check whether your home server is running out of space. When a website goes down, pull up its uptime history and the container logs from the same dashboard. Nodeye runs on your own infrastructure, whether you have one Linux host or a whole fleet.
+Check whether your home server is running out of space. When a website goes down, pull up its uptime history and the container logs from the same dashboard. This is the self-hosted version of Nodeye, for a single Linux host or a whole fleet.
 
 - **Find the server that’s struggling.** See which hosts are online, spot a disk filling up, and check which processes are using the most CPU or memory.
 - **Troubleshoot Docker from the browser.** See what’s running, read live logs, and start, stop, or restart a container from the console.
@@ -24,6 +24,8 @@ Check whether your home server is running out of space. When a website goes down
 - **Keep track of what needs attention.** Review active and resolved alerts for offline hosts, unhealthy containers, and certificates nearing expiry.
 
 [Nodeye Agent](https://github.com/denbby25/nodeye-agent) collects metrics and runs checks on each Linux host. Nodeye Server brings those results together in the web console and provides the backend for web and mobile clients. Self-hosted installations have no fixed enrollment limit.
+
+If your dashboard is hard to reach from outside your network, Nodeye Cloud hosts it for you. Agents connect outbound, so you can monitor private hosts without a public IP or port forwarding. [Explore Nodeye Cloud](https://nodeye.app/#pricing).
 
 **Nodeye Mobile** is a paid companion app for push alerts, still in development and unavailable for beta testing.
 
