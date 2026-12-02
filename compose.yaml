@@ -4,9 +4,7 @@ services:
     build: .
     restart: unless-stopped
     environment:
-      NODEYE_SERVER_ORIGIN: "${NODEYE_SERVER_ORIGIN:-*}"
       NODEYE_CLOUD_API_URL: ${NODEYE_CLOUD_API_URL:-https://api.nodeye.app}
-      NODEYE_SERVER_ALLOWED_ORIGINS: "${NODEYE_SERVER_ALLOWED_ORIGINS-*}"
       NODEYE_CLOUDFLARE_CIDRS: "${NODEYE_CLOUDFLARE_CIDRS:-}"
       NODEYE_SERVER_INSECURE_LOCAL: "true"
       NODEYE_LOG_LEVEL: ${NODEYE_LOG_LEVEL:-info}

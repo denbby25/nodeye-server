@@ -89,7 +89,6 @@ async fn upgrade(
         return Err(Problem::LIMITED);
     }
     let hash = auth::credential(&app, &headers).ok_or(Problem::UNAUTHORIZED)?;
-    auth::guard_socket(&app, &headers, &hash)?;
     auth::operator(&app.db, &hash)
         .await?
         .ok_or(Problem::UNAUTHORIZED)?;

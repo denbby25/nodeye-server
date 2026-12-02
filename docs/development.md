@@ -12,7 +12,7 @@ cd ..
 cargo run --locked
 ```
 
-Open `http://127.0.0.1:4100` to use the console served from `web/dist`. For console development, run `npm run dev` in `web/` and start the server with `NODEYE_SERVER_ORIGIN=http://127.0.0.1:5174`. Open the Vite console on port `5174`. Vite proxies API and WebSocket traffic to port `4100`.
+Open `http://127.0.0.1:4100` to use the console served from `web/dist`. For console development, run `npm run dev` in `web/` and open the Vite console on port `5174`. Vite proxies API and WebSocket traffic to port `4100`.
 
 The repository's `compose.yaml` builds the checkout locally. Run `docker compose up --build -d` from the checkout root to run it in Docker.
 

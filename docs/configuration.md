@@ -7,11 +7,9 @@ The server reads its configuration from the process environment at startup. Dock
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `NODEYE_SERVER_ADDR` | `127.0.0.1:4100` from source, `0.0.0.0:4100` in Docker | Address and port the server binds inside its environment. |
-| `NODEYE_SERVER_ORIGIN` | `*` | External HTTP or HTTPS origin used for browser origin checks and agent enrollment defaults. |
-| `NODEYE_SERVER_ALLOWED_ORIGINS` | `*` | Accept alternate browser hostnames with a request proof. Set to an empty string to require the configured origin for requests that include an `Origin` header. |
-| `NODEYE_SERVER_INSECURE_LOCAL` | `true` for source loopback and the Docker image | Allow plain HTTP. Set to `false` to require HTTPS. A source build bound to a non-loopback interface requires explicit `true` for HTTP. |
-| `NODEYE_SERVER_TLS_CERT` | Unset | Path to the PEM certificate chain when the origin uses HTTPS. |
-| `NODEYE_SERVER_TLS_KEY` | Unset | Path to the PEM private key when the origin uses HTTPS. |
+| `NODEYE_SERVER_INSECURE_LOCAL` | `true` for source loopback and the Docker image | Allow plain HTTP when no TLS certificate is configured. Set to `false` to require HTTPS. A source build bound to a non-loopback interface requires explicit `true` for HTTP. |
+| `NODEYE_SERVER_TLS_CERT` | Unset | Path to the PEM certificate chain. Set together with the private key to enable HTTPS. |
+| `NODEYE_SERVER_TLS_KEY` | Unset | Path to the PEM private key. Set together with the certificate chain to enable HTTPS. |
 | `NODEYE_SERVER_DATABASE_PATH` | `nodeye-server.sqlite3` from source, `/var/lib/nodeye/server.sqlite3` in Docker | System SQLite database. |
 | `NODEYE_SERVER_METRICS_DATABASE_PATH` | System path with its extension replaced by `metrics.sqlite3` | SQLite database for uptime history and telemetry gaps. |
 | `NODEYE_SERVER_UI_DIR` | `web/dist` from source, `/usr/local/share/nodeye/console` in Docker | Path to the built web console. |
@@ -29,9 +27,9 @@ These variables apply to the repository's [Compose files](../compose.yaml).
 | `NODEYE_SERVER_PUBLISH_PORT` | Host port in the TLS override. Defaults to `443`. |
 | `NODEYE_SERVER_TLS_DIR` | Host directory containing `fullchain.pem` and `privkey.pem`. Required by the TLS override. |
 
-## Browser origins and TLS
+## TLS and proxies
 
-Use a bare origin such as `https://monitor.example.org`. Include the public port if it differs from the scheme default. Use a concrete origin and set `NODEYE_SERVER_ALLOWED_ORIGINS: ""` for a deployment with one canonical hostname. An HTTPS origin enables the built-in TLS listener, and the server requires both TLS files. Set **Settings → Connections → Server URL** when the agent needs a different reachable address.
+The server accepts requests from any hostname; there is no browser-origin configuration. Setting both `NODEYE_SERVER_TLS_CERT` and `NODEYE_SERVER_TLS_KEY` enables the built-in HTTPS listener. Plain HTTP is allowed only when `NODEYE_SERVER_INSECURE_LOCAL` permits it. Set **Settings → Connections → Server URL** when an agent needs a reachable address that differs from the enrollment default.
 
 A reverse proxy must forward WebSocket upgrades and gRPC over HTTP/2. Use the built-in TLS listener or pass TLS through to it for production. Nodeye sets the `Secure` session cookie flag when its own TLS listener is active.
 

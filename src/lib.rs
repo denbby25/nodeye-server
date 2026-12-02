@@ -38,6 +38,7 @@ use tokio::{
     sync::{Mutex, Semaphore, watch},
 };
 use tower_http::{
+    cors::CorsLayer,
     services::{ServeDir, ServeFile},
     set_header::SetResponseHeaderLayer,
 };
@@ -55,14 +56,11 @@ struct App {
     gateway: Arc<gateway::Gateway>,
     log_zone: watch::Sender<Tz>,
     general_settings: Arc<Mutex<()>>,
-    browser_proof_key: [u8; 32],
 }
 
 struct Config {
-    origin: Url,
     default_server_url: String,
     cloud_origin: Url,
-    browser_origin_wildcard: bool,
     cloudflare_ranges: Vec<ipnet::IpNet>,
     addr: SocketAddr,
     tls: Option<(PathBuf, PathBuf)>,
@@ -74,56 +72,37 @@ impl Config {
         let addr = env::var("NODEYE_SERVER_ADDR")
             .unwrap_or_else(|_| "127.0.0.1:4100".into())
             .parse::<SocketAddr>()?;
-        let configured_origin = env::var("NODEYE_SERVER_ORIGIN")
-            .ok()
-            .filter(|value| !matches!(value.as_str(), "" | "*"))
-            .map(|value| Url::parse(&value))
-            .transpose()?;
-        let origin = match &configured_origin {
-            Some(origin) => origin.clone(),
-            None => Url::parse(&format!("http://127.0.0.1:{}", addr.port()))?,
-        };
-        let default_server_url = configured_origin
-            .as_ref()
-            .map(|origin| origin.origin().ascii_serialization())
-            .unwrap_or_else(|| format!("http://{addr}"));
         let cloud_override = env::var("NODEYE_CLOUD_API_URL").ok();
         let cloud_origin = cloud::origin(cloud_override.as_deref())?;
-        let browser_origin_wildcard = match env::var("NODEYE_SERVER_ALLOWED_ORIGINS").as_deref() {
-            Ok("*") | Err(env::VarError::NotPresent) => true,
-            Ok("") => false,
-            _ => return Err("NODEYE_SERVER_ALLOWED_ORIGINS must be empty or *".into()),
-        };
-        if origin.host().is_none()
-            || !origin.username().is_empty()
-            || origin.password().is_some()
-            || origin.path() != "/"
-            || origin.query().is_some()
-            || origin.fragment().is_some()
-        {
-            return Err("NODEYE_SERVER_ORIGIN must be a bare HTTP(S) origin".into());
-        }
         let allow_http = match env::var("NODEYE_SERVER_INSECURE_LOCAL").as_deref() {
             Ok("true") => true,
             Err(env::VarError::NotPresent) => addr.ip().is_loopback(),
             _ => false,
         };
-        let tls = match origin.scheme() {
-            "https" => Some((
-                env::var("NODEYE_SERVER_TLS_CERT")?.into(),
-                env::var("NODEYE_SERVER_TLS_KEY")?.into(),
-            )),
-            "http" if allow_http => None,
-            "http" => {
-                return Err("HTTP requires NODEYE_SERVER_INSECURE_LOCAL=true".into());
+        let tls = match (
+            env::var("NODEYE_SERVER_TLS_CERT").ok(),
+            env::var("NODEYE_SERVER_TLS_KEY").ok(),
+        ) {
+            (Some(cert), Some(key)) => Some((cert.into(), key.into())),
+            (Some(_), None) => {
+                return Err("NODEYE_SERVER_TLS_KEY is required with NODEYE_SERVER_TLS_CERT".into());
             }
-            _ => return Err("NODEYE_SERVER_ORIGIN must be an HTTP or HTTPS origin".into()),
+            (None, Some(_)) => {
+                return Err("NODEYE_SERVER_TLS_CERT is required with NODEYE_SERVER_TLS_KEY".into());
+            }
+            (None, None) if allow_http => None,
+            (None, None) => {
+                return Err(
+                    "HTTP requires NODEYE_SERVER_INSECURE_LOCAL=true or both TLS certificate variables"
+                        .into(),
+                );
+            }
         };
+        let default_server_url =
+            format!("{}://{addr}", if tls.is_some() { "https" } else { "http" });
         Ok(Self {
-            origin,
             default_server_url,
             cloud_origin,
-            browser_origin_wildcard,
             cloudflare_ranges: client_ip::cloudflare_ranges()?,
             addr,
             tls,
@@ -191,7 +170,6 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
         gateway: Arc::new(gateway::Gateway::default()),
         log_zone,
         general_settings: Arc::new(Mutex::new(())),
-        browser_proof_key: rand::random(),
     };
     let workers = tokio::spawn(monitor::run(app.clone()));
     let audit_retention = tokio::spawn(audit::run_retention(app.db.clone()));
@@ -232,7 +210,8 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             axum::http::header::REFERRER_POLICY, HeaderValue::from_static("same-origin"),
-        ));
+        ))
+        .layer(CorsLayer::very_permissive());
     let mut router = tonic::service::Routes::new(gateway::service(app.clone()))
         .into_axum_router()
         .merge(api)
