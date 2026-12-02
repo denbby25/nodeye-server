@@ -3,6 +3,7 @@ import {
   Activity,
   Box,
   HardDrive,
+  HeartPulse,
   History,
   Package,
   PackageCheck,
@@ -188,6 +189,11 @@ function DockerStats({
       icon: Box,
     },
     {
+      label: 'Unhealthy',
+      value: summary?.unhealthy,
+      icon: HeartPulse,
+    },
+    {
       label: 'Image updates',
       value: summary?.updates,
       hint: checkedAt ? (
@@ -204,11 +210,11 @@ function DockerStats({
   return (
     <section
       aria-label='Docker statistics'
-      className='grid min-w-0 gap-3 @min-[25rem]/content:grid-cols-2 @min-[55rem]/content:grid-cols-4'
+      className='grid min-w-0 gap-3 @min-[25rem]/content:grid-cols-2 @min-[55rem]/content:grid-cols-5'
     >
       {stats.map(({ label, value, hint, icon: Icon }) => (
         <Card key={label} className='min-w-0 gap-2 py-4'>
-          <CardHeader className='px-4'>
+          <CardHeader className='px-3 @min-[25rem]/content:px-4'>
             <CardTitle className='flex min-w-0 items-start gap-2 text-sm font-medium'>
               <Icon
                 aria-hidden='true'
@@ -217,7 +223,7 @@ function DockerStats({
               <span className='min-w-0 wrap-anywhere'>{label}</span>
             </CardTitle>
           </CardHeader>
-          <CardContent className='grid gap-1 px-4'>
+          <CardContent className='grid gap-1 px-3 @min-[25rem]/content:px-4'>
             <p className='text-2xl font-semibold tracking-tight tabular-nums'>
               {value ?? '—'}
             </p>

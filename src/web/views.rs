@@ -463,6 +463,7 @@ async fn docker_summary(
         "images":inventory.map(|inventory| &inventory.data["resources"]["images_usage"]),
         "volumes":inventory.map(|inventory| &inventory.data["resources"]["volumes_usage"]),
         "running":items.map(|items| items.iter().filter(|item| item["state"] == "running").count()),
+        "unhealthy":items.map(|items| items.iter().filter(|item| item["health"] == "unhealthy").count()),
         "total":items.map(Vec::len),
         "updates":updates,
         "updates_checked_at":updates_checked_at,

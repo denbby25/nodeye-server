@@ -762,6 +762,7 @@ test('server details fit long names, addresses, charts, and the time range on na
                   docker_summary: {
                     running: 10,
                     total: 11,
+                    unhealthy: 1,
                     images: {
                       unused: 22,
                       reclaimable_bytes: 2_600_000_000,
@@ -933,6 +934,10 @@ test('server details fit long names, addresses, charts, and the time range on na
   }
 
   await page.goto('/docker')
+  const dockerStats = page.getByRole('region', {
+    name: 'Docker statistics',
+  })
+  await dockerStats.getByText('Unhealthy', { exact: true }).waitFor()
   const metrics = page.getByRole('dialog', { name: 'Docker CPU usage' })
   await chartCard('Docker CPU usage').locator('.recharts-surface').waitFor()
   for (const [width, height] of [
@@ -967,6 +972,9 @@ test('server details fit long names, addresses, charts, and the time range on na
 
   for (const width of [1440, 1024, 768, 390]) {
     await page.setViewportSize({ width, height: 900 })
+    expect(
+      await dockerStats.evaluate((node) => node.scrollWidth <= node.clientWidth)
+    ).toBe(true)
     const cpuCard = chartCard('Docker CPU usage')
     const memoryCard = chartCard('Docker memory usage')
     const networkCard = chartCard('Docker network I/O')

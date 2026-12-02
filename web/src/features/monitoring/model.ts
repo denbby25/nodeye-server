@@ -197,6 +197,7 @@ export type Snapshot = {
     volumes: DockerUsage | null
     running: number | null
     total: number | null
+    unhealthy?: number | null
     updates: number | null
     updates_checked_at?: string | null
   } | null
