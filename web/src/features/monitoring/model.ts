@@ -168,7 +168,6 @@ export type ProbeResult = {
 }
 export type GeneralSettings = {
   time_zone: string
-  image_update_checker: boolean
   audit_retention_days: number
   alert_retention_days: number
 }

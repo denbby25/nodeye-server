@@ -58,7 +58,6 @@ async fn image_updates(
          JOIN image_update u ON u.agent_id=a.id AND u.docker_id=c.value->>'id'
             AND u.reference=c.value->>'image' AND u.checked_at>=unixepoch()-900
          WHERE a.id=?1 AND a.ready AND a.enabled AND c.value->>'image_id' IS NOT NULL
-           AND (SELECT image_update_checker FROM local_instance)
          ORDER BY u.docker_id",
     )
     .bind(agent.hyphenated())
