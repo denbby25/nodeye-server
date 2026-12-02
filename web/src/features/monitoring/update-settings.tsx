@@ -33,7 +33,6 @@ export function GeneralSettingsForm({
   live?: LiveClient
 }) {
   const [zone, setZone] = useState(settings.time_zone)
-  const [checker, setChecker] = useState(settings.image_update_checker)
   const [audit, setAudit] = useState(String(settings.audit_retention_days))
   const [alerts, setAlerts] = useState(String(settings.alert_retention_days))
   const [validate, setValidate] = useState(false)
@@ -52,7 +51,6 @@ export function GeneralSettingsForm({
           op: 'save_general',
           settings: {
             time_zone: zone,
-            image_update_checker: checker,
             audit_retention_days: Number(audit),
             alert_retention_days: Number(alerts),
           },
@@ -82,21 +80,6 @@ export function GeneralSettingsForm({
         <p className='text-sm text-muted-foreground'>
           Used for console timestamps and scheduled container updates.
         </p>
-      </div>
-      <div className='flex min-w-0 items-start justify-between gap-3 border-y py-4'>
-        <div className='grid min-w-0 gap-1'>
-          <Label htmlFor='image-checker'>Container update checker</Label>
-          <p id='image-checker-help' className='text-sm text-muted-foreground'>
-            Check connected servers for image updates every five minutes.
-          </p>
-        </div>
-        <Switch
-          id='image-checker'
-          aria-describedby='image-checker-help'
-          checked={checker}
-          onCheckedChange={setChecker}
-          disabled={busy}
-        />
       </div>
       <div className='grid min-w-0 gap-4 @min-[32rem]/content:grid-cols-2'>
         <RetentionField

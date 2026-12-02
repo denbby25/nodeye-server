@@ -443,12 +443,12 @@ async fn docker_summary(
 ) -> Result<Value, sqlx::Error> {
     let containers = inventory.map(|inventory| &inventory.data["containers"]);
     let (updates, updates_checked_at): (Option<i64>, Option<String>) = sqlx::query_as(
-        "SELECT CASE WHEN image_update_checker AND ?2 IS NOT NULL THEN (
+        "SELECT CASE WHEN ?2 IS NOT NULL THEN (
             SELECT count(*) FROM json_each(?2) c
             JOIN image_update u ON u.agent_id=?1 AND u.docker_id=c.value->>'id'
                 AND u.reference=c.value->>'image' AND u.checked_at>=unixepoch()-900
         ) END, strftime('%Y-%m-%dT%H:%M:%SZ',a.last_image_check_at,'unixepoch')
-        FROM local_instance JOIN agent a ON a.id=?1",
+        FROM agent a WHERE a.id=?1",
     )
     .bind(agent.hyphenated())
     .bind(containers.map(sqlx::types::Json))
@@ -476,8 +476,7 @@ async fn container_list(
 ) -> Result<Vec<Value>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT json_set(c.value,'$.agent',a.id,'$.server_name',a.name,
-            '$.image_update',json(iif(u.docker_id IS NOT NULL AND
-                (SELECT image_update_checker FROM local_instance),'true','false')),
+            '$.image_update',json(iif(u.docker_id IS NOT NULL,'true','false')),
             '$.fresh',json(iif(a.enabled
                 AND a.last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-4 seconds'),'true','false')))
         FROM agent a JOIN json_each(?1) live ON live.key=a.id CROSS JOIN json_each(live.value) c

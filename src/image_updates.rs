@@ -6,7 +6,7 @@ use std::{
 
 use chrono::Utc;
 use chrono_tz::Tz;
-use sqlx::types::Json;
+use sqlx::{SqlitePool, types::Json};
 use tokio::{
     sync::{Mutex, Semaphore},
     task::JoinSet,
@@ -83,28 +83,13 @@ async fn scan(app: &App, checks: &Arc<Checks>) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM image_update WHERE checked_at<unixepoch()-900")
         .execute(&app.db)
         .await?;
-    let mut after = (String::new(), String::new());
+    let mut after = None;
     let mut tasks = JoinSet::new();
     loop {
-        if !settings::checker_enabled(&app.db).await? {
-            break;
-        }
-        let page: Vec<Candidate> = sqlx::query_as(
-            "SELECT a.id AS agent,c.value->>'id' AS docker_id,c.value->>'image' AS reference
-             FROM agent a JOIN json_each(?3) live ON live.key=a.id CROSS JOIN json_each(live.value) c
-             WHERE a.ready AND a.enabled
-               AND a.last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z','now','-4 seconds')
-               AND (a.id,c.value->>'id')>(?1,?2)
-               AND length(c.value->>'image') BETWEEN 1 AND 512
-             ORDER BY a.id,c.value->>'id' LIMIT 128",
-        )
-        .bind(&after.0)
-        .bind(&after.1)
-        .bind(app.gateway.container_lists(None))
-        .fetch_all(&app.db)
-        .await?;
+        let page =
+            scan_candidates(&app.db, app.gateway.container_lists(None), after.as_ref()).await?;
         let Some(last) = page.last() else { break };
-        after = (last.agent.to_string(), last.docker_id.clone());
+        after = Some((last.agent, last.docker_id.clone()));
         for candidate in page {
             if !app.gateway.can_check_images(candidate.agent.into_uuid())
                 || candidate.reference.contains('@')
@@ -130,6 +115,27 @@ async fn scan(app: &App, checks: &Arc<Checks>) -> Result<(), sqlx::Error> {
     }
     while tasks.join_next().await.is_some() {}
     Ok(())
+}
+
+async fn scan_candidates(
+    db: &SqlitePool,
+    containers: String,
+    after: Option<&(Hyphenated, String)>,
+) -> Result<Vec<Candidate>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id AS agent,c.value->>'id' AS docker_id,c.value->>'image' AS reference
+         FROM agent a JOIN json_each(?3) live ON live.key=a.id CROSS JOIN json_each(live.value) c
+         WHERE a.ready AND a.enabled
+           AND a.last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z','now','-4 seconds')
+           AND (?1 IS NULL OR (a.id,c.value->>'id')>(?1,?2))
+           AND length(c.value->>'image') BETWEEN 1 AND 512
+         ORDER BY a.id,c.value->>'id' LIMIT 128",
+    )
+    .bind(after.map(|(agent, _)| *agent))
+    .bind(after.map(|(_, docker_id)| docker_id.as_str()))
+    .bind(containers)
+    .fetch_all(db)
+    .await
 }
 
 async fn check(app: &App, checks: &Checks, candidate: &Candidate) -> Result<bool, sqlx::Error> {
@@ -379,6 +385,68 @@ async fn wait_for_operation(app: &App, id: Uuid) -> Result<(), sqlx::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn scan_paginates_live_enrolled_agents() {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+        let first = Uuid::nil().hyphenated();
+        let second = Uuid::from_u128(1).hyphenated();
+        let draft = Uuid::from_u128(2).hyphenated();
+        sqlx::query(
+            "WITH current(time) AS (SELECT strftime('%Y-%m-%dT%H:%M:%f000Z','now'))
+             INSERT INTO agent (id,name,token_hash,ready,last_seen_at) VALUES
+             (?1,'First',x'01',true,(SELECT time FROM current)),
+             (?2,'Second',x'02',true,(SELECT time FROM current)),
+             (?3,'Draft',x'03',false,(SELECT time FROM current))",
+        )
+        .bind(first)
+        .bind(second)
+        .bind(draft)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let first_containers: Vec<_> = (0..129)
+            .map(|index| json!({"id":format!("container-{index:03}"),"image":"redis:8"}))
+            .collect();
+        let containers = json!({
+            first.to_string(): first_containers,
+            second.to_string(): [{"id":"container-000","image":"postgres:18"}],
+            draft.to_string(): [{"id":"container-000","image":"redis:8"}],
+        })
+        .to_string();
+        let page = scan_candidates(&db, containers.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 128);
+        assert!(page.iter().all(|item| item.agent == first));
+        assert_eq!(page[0].docker_id, "container-000");
+        assert_eq!(page[127].docker_id, "container-127");
+
+        let after = (page[127].agent, page[127].docker_id.clone());
+        let page = scan_candidates(&db, containers.clone(), Some(&after))
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(
+            (page[0].agent, page[0].docker_id.as_str()),
+            (first, "container-128")
+        );
+        assert_eq!(
+            (page[1].agent, page[1].docker_id.as_str()),
+            (second, "container-000")
+        );
+
+        let after = (page[1].agent, page[1].docker_id.clone());
+        assert!(
+            scan_candidates(&db, containers, Some(&after))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn same_tag_aliases_share_the_rate_limit() {

@@ -17,19 +17,12 @@ use crate::{
 #[serde(deny_unknown_fields)]
 pub struct General {
     pub time_zone: String,
-    image_update_checker: bool,
     audit_retention_days: i32,
     alert_retention_days: i32,
 }
 
 pub async fn general(db: &SqlitePool) -> Result<General, sqlx::Error> {
-    sqlx::query_as("SELECT time_zone,image_update_checker,audit_retention_days,alert_retention_days FROM local_instance")
-        .fetch_one(db)
-        .await
-}
-
-pub async fn checker_enabled(db: &SqlitePool) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT coalesce((SELECT image_update_checker FROM local_instance), false)")
+    sqlx::query_as("SELECT time_zone,audit_retention_days,alert_retention_days FROM local_instance")
         .fetch_one(db)
         .await
 }
@@ -114,12 +107,15 @@ pub async fn save_general(app: &App, actor: Actor<'_>, value: General) -> Result
     // Serialize setting writes through publication so live observers see commit order.
     let _update = app.general_settings.lock().await;
     let mut tx = app.db.begin().await?;
-    let changed = sqlx::query("UPDATE local_instance SET time_zone=?1,image_update_checker=?2,
-        audit_retention_days=?3,alert_retention_days=?4
-        WHERE (time_zone,image_update_checker,audit_retention_days,alert_retention_days) IS NOT (?1,?2,?3,?4)")
-        .bind(&value.time_zone).bind(value.image_update_checker)
-        .bind(value.audit_retention_days).bind(value.alert_retention_days)
-        .execute(&mut *tx).await?;
+    let changed = sqlx::query(
+        "UPDATE local_instance SET time_zone=?1,audit_retention_days=?2,alert_retention_days=?3
+        WHERE (time_zone,audit_retention_days,alert_retention_days) IS NOT (?1,?2,?3)",
+    )
+    .bind(&value.time_zone)
+    .bind(value.audit_retention_days)
+    .bind(value.alert_retention_days)
+    .execute(&mut *tx)
+    .await?;
     if changed.rows_affected() > 0 {
         audit::record(
             &mut tx,
@@ -137,8 +133,7 @@ pub async fn save_general(app: &App, actor: Actor<'_>, value: General) -> Result
             app.log_zone.send_replace(zone);
         }
         log::info!(
-            "Updated general settings (time zone: {zone}, image checker: {}, audit retention days: {}, alert retention days: {})",
-            value.image_update_checker,
+            "Updated general settings (time zone: {zone}, audit retention days: {}, alert retention days: {})",
             value.audit_retention_days,
             value.alert_retention_days
         );

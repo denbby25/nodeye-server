@@ -1423,7 +1423,6 @@ test('general settings and the timezone picker fit at enlarged text sizes', asyn
           : {
               general: {
                 time_zone: 'UTC',
-                image_update_checker: true,
                 audit_retention_days: 90,
                 alert_retention_days: 90,
               },
