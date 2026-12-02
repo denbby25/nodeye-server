@@ -18,7 +18,6 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
-use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -28,7 +27,7 @@ use uuid::Uuid;
 use crate::{
     App,
     audit::{self, Actor, Module},
-    client_ip,
+    client_ip, settings,
 };
 
 #[derive(Debug)]
@@ -172,6 +171,12 @@ struct DisplayName {
     name: String,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AccountTimeZone {
+    time_zone: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChangePassword {
@@ -186,6 +191,10 @@ pub fn routes() -> Router<App> {
         .route("/api/v1/setup", axum::routing::post(setup))
         .route("/api/v1/account", patch(update_name))
         .route("/api/v1/account/password", put(update_password))
+        .route(
+            "/api/v1/account/time-zone",
+            get(account_time_zone).put(update_time_zone),
+        )
         .layer(DefaultBodyLimit::max(4096))
 }
 
@@ -259,122 +268,6 @@ fn verify_password(password: &str, hash: &str) -> bool {
     })
 }
 
-fn origin_allowed(expected: &str, headers: &HeaderMap, allow_redacted_origin: bool) -> bool {
-    let fetch_site = headers.get("sec-fetch-site").map(HeaderValue::as_bytes);
-    match headers.get(header::ORIGIN).map(HeaderValue::as_bytes) {
-        // An exact origin directly identifies the document, even in browsers that
-        // classify an embedded window's requests as cross-site.
-        Some(origin) if origin == expected.as_bytes() => true,
-        // A browser can redact a POST's origin under its referrer policy.
-        Some(b"null") => allow_redacted_origin && fetch_site == Some(b"same-origin"),
-        Some(_) => false,
-        None => matches!(fetch_site, None | Some(b"same-origin" | b"none")),
-    }
-}
-
-fn untrusted_origin() -> Problem {
-    Problem(
-        StatusCode::FORBIDDEN,
-        "untrusted_origin",
-        "This browser request could not be verified. Reload the dashboard before trying again.",
-    )
-}
-
-const PROOF_LIFETIME_SECONDS: i64 = 300;
-const PROOF_PAYLOAD_SIZE: usize = 24;
-
-fn proof_mac(key: &[u8; 32], payload: &[u8], session: Option<&[u8; 32]>) -> Hmac<Sha256> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("fixed-size HMAC key");
-    mac.update(payload);
-    if let Some(session) = session {
-        mac.update(session);
-    }
-    mac
-}
-
-fn issue_proof(key: &[u8; 32], session: Option<&[u8; 32]>, now: i64) -> String {
-    let mut signed = Vec::with_capacity(PROOF_PAYLOAD_SIZE + 32);
-    signed.extend_from_slice(&now.to_be_bytes());
-    signed.extend_from_slice(&rand::random::<[u8; 16]>());
-    let mac = proof_mac(key, &signed, session).finalize().into_bytes();
-    signed.extend_from_slice(&mac);
-    URL_SAFE_NO_PAD.encode(signed)
-}
-
-fn valid_proof(key: &[u8; 32], proof: &str, session: Option<&[u8; 32]>, now: i64) -> bool {
-    if proof.len() != 75 {
-        return false;
-    }
-    let Ok(signed) = URL_SAFE_NO_PAD.decode(proof) else {
-        return false;
-    };
-    let Some((payload, signature)) = signed.split_at_checked(PROOF_PAYLOAD_SIZE) else {
-        return false;
-    };
-    let Ok(issued_at) = payload[..8].try_into() else {
-        return false;
-    };
-    now.checked_sub(i64::from_be_bytes(issued_at))
-        .is_some_and(|age| (0..=PROOF_LIFETIME_SECONDS).contains(&age))
-        && proof_mac(key, payload, session)
-            .verify_slice(signature)
-            .is_ok()
-}
-
-pub fn guard_socket(app: &App, headers: &HeaderMap, session: &[u8; 32]) -> Result<(), Problem> {
-    let expected = app.config.origin.origin().ascii_serialization();
-    let browser_proof = headers
-        .get_all(header::SEC_WEBSOCKET_PROTOCOL)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .find_map(|value| value.trim().strip_prefix("proof."));
-    if origin_allowed(&expected, headers, false)
-        || app.config.browser_origin_wildcard
-            && browser_proof.is_some_and(|proof| {
-                valid_proof(
-                    &app.browser_proof_key,
-                    proof,
-                    Some(session),
-                    Utc::now().timestamp(),
-                )
-            })
-    {
-        return Ok(());
-    }
-    Err(untrusted_origin())
-}
-
-fn browser_client(headers: &HeaderMap) -> bool {
-    headers
-        .get("x-nodeye-client")
-        .is_some_and(|value| value == "v1")
-}
-
-pub(crate) fn guard_write(app: &App, headers: &HeaderMap) -> Result<(), Problem> {
-    if !browser_client(headers) {
-        return Err(Problem::FORBIDDEN);
-    }
-    let expected = app.config.origin.origin().ascii_serialization();
-    let browser_proof = headers
-        .get("x-nodeye-request-proof")
-        .and_then(|value| value.to_str().ok());
-    if origin_allowed(&expected, headers, true)
-        || app.config.browser_origin_wildcard
-            && browser_proof.is_some_and(|proof| {
-                valid_proof(
-                    &app.browser_proof_key,
-                    proof,
-                    credential(app, headers).as_ref(),
-                    Utc::now().timestamp(),
-                )
-            })
-    {
-        return Ok(());
-    }
-    Err(untrusted_origin())
-}
-
 fn cookie_name(app: &App) -> &'static str {
     if app.config.tls.is_some() {
         "__Host-nodeye_session"
@@ -436,20 +329,9 @@ async fn status(
         Some(token) => operator(&app.db, token).await?,
         None => None,
     };
-    // The custom header forces a cross-origin browser to preflight this request.
-    // The API does not opt in to CORS, so another site cannot read the proof.
-    let request_proof =
-        (app.config.browser_origin_wildcard && browser_client(&headers)).then(|| {
-            issue_proof(
-                &app.browser_proof_key,
-                credential.as_ref(),
-                Utc::now().timestamp(),
-            )
-        });
     Ok(Json(json!({
         "setup_required": setup_required,
         "session": session,
-        "request_proof": request_proof,
     })))
 }
 
@@ -459,7 +341,6 @@ async fn setup(
     headers: HeaderMap,
     Json(input): Json<Setup>,
 ) -> Result<Response, Problem> {
-    guard_write(&app, &headers)?;
     let ip = client_ip::resolve(peer.ip(), &headers, &app.config.cloudflare_ranges);
     if !app.auth_limits.allow(ip) {
         return Err(Problem::LIMITED);
@@ -504,7 +385,7 @@ async fn setup(
         &id.to_string(),
     )
     .await?;
-    let session = issue(&app, &mut tx, name.to_owned()).await?;
+    let session = issue(&app, &mut tx, name.to_owned(), &headers).await?;
     tx.commit().await?;
     log::info!("Completed initial installation setup");
     Ok(session)
@@ -516,7 +397,6 @@ async fn login(
     headers: HeaderMap,
     Json(input): Json<Login>,
 ) -> Result<Response, Problem> {
-    guard_write(&app, &headers)?;
     let ip = client_ip::resolve(peer.ip(), &headers, &app.config.cloudflare_ranges);
     if !app.auth_limits.allow(ip) {
         return Err(Problem::LIMITED);
@@ -569,7 +449,7 @@ async fn login(
         "installation",
     )
     .await?;
-    let session = issue(&app, &mut tx, name).await?;
+    let session = issue(&app, &mut tx, name, &headers).await?;
     tx.commit().await?;
     log::info!("Signed in operator");
     Ok(session)
@@ -581,7 +461,6 @@ async fn update_name(
     headers: HeaderMap,
     Json(input): Json<DisplayName>,
 ) -> Result<Json<Operator>, Problem> {
-    guard_write(&app, &headers)?;
     let ip = client_ip::resolve(peer.ip(), &headers, &app.config.cloudflare_ranges);
     let session = credential(&app, &headers).ok_or(Problem::UNAUTHORIZED)?;
     let mut tx = app.db.begin_with("BEGIN IMMEDIATE").await?;
@@ -612,13 +491,49 @@ async fn update_name(
     Ok(Json(profile))
 }
 
+async fn account_time_zone(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, Problem> {
+    let session = credential(&app, &headers).ok_or(Problem::UNAUTHORIZED)?;
+    operator(&app.db, &session)
+        .await?
+        .ok_or(Problem::UNAUTHORIZED)?;
+    let time_zone = settings::time_zone(&app.db).await?;
+    let time_zones: Vec<_> = settings::time_zones().collect();
+    Ok(Json(
+        json!({"time_zone": time_zone, "time_zones": time_zones}),
+    ))
+}
+
+async fn update_time_zone(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(input): Json<AccountTimeZone>,
+) -> Result<Json<AccountTimeZone>, Problem> {
+    let session = credential(&app, &headers).ok_or(Problem::UNAUTHORIZED)?;
+    let profile = operator(&app.db, &session)
+        .await?
+        .ok_or(Problem::UNAUTHORIZED)?;
+    let zone = input.time_zone.parse().map_err(|_| {
+        Problem(
+            StatusCode::BAD_REQUEST,
+            "invalid_time_zone",
+            "Choose a valid IANA time zone.",
+        )
+    })?;
+    let ip = client_ip::resolve(peer.ip(), &headers, &app.config.cloudflare_ranges);
+    settings::set_time_zone(&app, Actor::new(&profile.name, ip), zone).await?;
+    Ok(Json(input))
+}
+
 async fn update_password(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(input): Json<ChangePassword>,
 ) -> Result<StatusCode, Problem> {
-    guard_write(&app, &headers)?;
     let ip = client_ip::resolve(peer.ip(), &headers, &app.config.cloudflare_ranges);
     let session = credential(&app, &headers).ok_or(Problem::UNAUTHORIZED)?;
     operator(&app.db, &session)
@@ -698,23 +613,33 @@ async fn issue(
     app: &App,
     connection: &mut SqliteConnection,
     name: String,
+    headers: &HeaderMap,
 ) -> Result<Response, Problem> {
+    let (duration, max_age) = if headers
+        .get("x-nodeye-session")
+        .is_some_and(|value| value == "mobile")
+    {
+        ("+7 days", 604_800)
+    } else {
+        ("+30 days", 2_592_000)
+    };
     let token = secret();
     let expires_at = sqlx::query_scalar(
-        "INSERT INTO operator_session (token_hash) VALUES (?1) RETURNING expires_at",
+        "INSERT INTO operator_session (token_hash, expires_at)
+         VALUES (?1, strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', ?2)) RETURNING expires_at",
     )
     .bind(digest(&token).as_slice())
+    .bind(duration)
     .fetch_one(connection)
     .await?;
     Ok((
-        [(header::SET_COOKIE, cookie(app, &token, 2_592_000))],
+        [(header::SET_COOKIE, cookie(app, &token, max_age))],
         Json(Operator { name, expires_at }),
     )
         .into_response())
 }
 
 async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoResponse, Problem> {
-    guard_write(&app, &headers)?;
     if let Some(hash) = credential(&app, &headers) {
         sqlx::query("DELETE FROM operator_session WHERE token_hash = ?1")
             .bind(hash.as_slice())
@@ -730,59 +655,6 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoR
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn browser_proof_expires_and_is_bound_to_the_session_and_server() {
-        let key = [1; 32];
-        let session = [2; 32];
-        let other_session = [3; 32];
-        let now = 1_000;
-        let proof = issue_proof(&key, Some(&session), now);
-        assert!(valid_proof(&key, &proof, Some(&session), now + 300));
-        assert!(!valid_proof(&key, &proof, Some(&session), now + 301));
-        assert!(!valid_proof(&key, &proof, Some(&session), now - 1));
-        assert!(!valid_proof(&key, &proof, Some(&other_session), now));
-        assert!(!valid_proof(&key, &proof, None, now));
-        assert!(!valid_proof(&[4; 32], &proof, Some(&session), now));
-
-        let anonymous = issue_proof(&key, None, now);
-        assert!(valid_proof(&key, &anonymous, None, now));
-        assert!(!valid_proof(&key, &anonymous, Some(&session), now));
-    }
-
-    #[test]
-    fn exact_origin_takes_precedence_over_fetch_metadata() {
-        let origin = "http://127.0.0.1:4100";
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::ORIGIN,
-            HeaderValue::from_static("http://127.0.0.1:4100"),
-        );
-        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
-        assert!(origin_allowed(origin, &headers, false));
-        headers.insert(
-            header::ORIGIN,
-            HeaderValue::from_static("https://other.example"),
-        );
-        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
-        assert!(!origin_allowed(origin, &headers, true));
-    }
-
-    #[test]
-    fn redacted_origin_requires_same_origin_metadata_on_rest_writes() {
-        let origin = "http://127.0.0.1:4100";
-        let mut headers = HeaderMap::new();
-        assert!(origin_allowed(origin, &headers, true));
-        headers.insert(header::ORIGIN, HeaderValue::from_static("null"));
-        assert!(!origin_allowed(origin, &headers, true));
-        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
-        assert!(origin_allowed(origin, &headers, true));
-        assert!(!origin_allowed(origin, &headers, false));
-        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
-        assert!(!origin_allowed(origin, &headers, true));
-        headers.remove(header::ORIGIN);
-        assert!(!origin_allowed(origin, &headers, true));
-    }
 
     #[test]
     fn password_requires_length_uppercase_and_digit() {

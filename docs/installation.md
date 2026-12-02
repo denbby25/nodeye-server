@@ -18,8 +18,6 @@ After completing setup, add the following environment and TLS mount to the quick
 
 ```yaml
     environment:
-      NODEYE_SERVER_ORIGIN: https://monitor.example.org
-      NODEYE_SERVER_ALLOWED_ORIGINS: ""
       NODEYE_SERVER_INSECURE_LOCAL: "false"
       NODEYE_SERVER_TLS_CERT: /run/nodeye-tls/fullchain.pem
       NODEYE_SERVER_TLS_KEY: /run/nodeye-tls/privkey.pem
@@ -34,7 +32,7 @@ Use a directory containing the actual certificate and key files or mount their r
 
 If the agent runs in the same Compose project, change `NODEYE_AGENT_SERVER_URL` to the HTTPS origin used by the server.
 
-For a source checkout, [compose.yaml](../compose.yaml) builds locally and [compose.tls.yaml](../compose.tls.yaml) provides the TLS override. Set `NODEYE_SERVER_ORIGIN` and `NODEYE_SERVER_TLS_DIR` in `.env`, then run `docker compose -f compose.yaml -f compose.tls.yaml up --build -d`. See [configuration](configuration.md) for the remaining variables.
+For a source checkout, [compose.yaml](../compose.yaml) builds locally and [compose.tls.yaml](../compose.tls.yaml) provides the TLS override. Set `NODEYE_SERVER_TLS_DIR` in `.env`, then run `docker compose -f compose.yaml -f compose.tls.yaml up --build -d`. See [configuration](configuration.md) for the remaining variables.
 
 ## Backup and upgrades
 

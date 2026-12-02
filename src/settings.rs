@@ -111,8 +111,29 @@ pub async fn save_general(app: &App, actor: Actor<'_>, value: General) -> Result
     {
         return Err(Problem::INVALID);
     }
-    // Serialize setting writes through publication so live observers see commit order.
     let _update = app.general_settings.lock().await;
+    persist_general(app, actor, zone, &value).await?;
+    Ok(json!(value))
+}
+
+pub(crate) async fn set_time_zone(
+    app: &App,
+    actor: Actor<'_>,
+    zone: Tz,
+) -> Result<(), sqlx::Error> {
+    let _update = app.general_settings.lock().await;
+    let mut value = general(&app.db).await?;
+    value.time_zone = zone.name().to_owned();
+    persist_general(app, actor, zone, &value).await
+}
+
+// Call with the settings lock held so live observers see changes in commit order.
+async fn persist_general(
+    app: &App,
+    actor: Actor<'_>,
+    zone: Tz,
+    value: &General,
+) -> Result<(), sqlx::Error> {
     let mut tx = app.db.begin().await?;
     let changed = sqlx::query("UPDATE local_instance SET time_zone=?1,image_update_checker=?2,
         audit_retention_days=?3,alert_retention_days=?4
@@ -143,7 +164,7 @@ pub async fn save_general(app: &App, actor: Actor<'_>, value: General) -> Result
             value.alert_retention_days
         );
     }
-    Ok(json!(value))
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]

@@ -63,7 +63,6 @@ async fn set_device(
     input: DeviceInput,
     enabled: bool,
 ) -> Result<StatusCode, Problem> {
-    auth::guard_write(app, headers)?;
     let session = auth::credential(app, headers).ok_or(Problem::UNAUTHORIZED)?;
     auth::operator(&app.db, &session)
         .await?
