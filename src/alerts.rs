@@ -99,9 +99,9 @@ pub async fn save(
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Filters {
-    search: Option<String>,
-    source: Option<Source>,
-    after: Option<String>,
+    pub(crate) search: Option<String>,
+    pub(crate) source: Option<Source>,
+    pub(crate) after: Option<String>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -170,42 +170,30 @@ pub async fn mark_seen(db: &SqlitePool, through: Option<i64>) -> Result<(), sqlx
 
 pub async fn notifications(
     db: &SqlitePool,
-    after: Option<String>,
+    agent: Option<Uuid>,
+    filters: &Filters,
     mark_seen: bool,
 ) -> Result<Value, Problem> {
-    if mark_seen && after.is_some() {
+    if mark_seen && filters.after.is_some() {
         return Err(Problem::INVALID);
     }
-    let read_status = if mark_seen {
-        Some(
-            sqlx::query_as::<_, (i64, Option<i64>)>(
-                "SELECT alerts_seen_through,(SELECT max(id) FROM alert_event) FROM local_instance",
-            )
-            .fetch_one(db)
-            .await?,
-        )
-    } else {
-        None
-    };
+    let (previously_seen, latest): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT alerts_seen_through,(SELECT max(id) FROM alert_event) FROM local_instance",
+    )
+    .fetch_one(db)
+    .await?;
     let zone = crate::settings::time_zone(db)
         .await?
         .parse()
         .unwrap_or(Tz::UTC);
-    let mut page = list(
-        db,
-        None,
-        &Filters {
-            after,
-            ..Filters::default()
-        },
-        zone,
-    )
-    .await?;
-    if let Some((previously_seen, latest)) = read_status {
+    let mut page = list(db, agent, filters, zone).await?;
+    let mut seen = previously_seen;
+    if mark_seen {
         self::mark_seen(db, latest).await?;
+        seen = seen.max(latest.unwrap_or_default());
         page["previously_seen_through"] = json!(previously_seen);
-        page["seen_through"] = json!(latest.unwrap_or_default());
     }
+    page["seen_through"] = json!(seen);
     Ok(page)
 }
 
@@ -915,11 +903,15 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        let preview = notifications(&db, None, false).await.unwrap();
+        let preview = notifications(&db, None, &Filters::default(), false)
+            .await
+            .unwrap();
         assert_eq!(preview["alerts"].as_array().unwrap().len(), 2);
         assert_eq!(status(&db).await.unwrap().0, 2);
 
-        let opened = notifications(&db, None, true).await.unwrap();
+        let opened = notifications(&db, None, &Filters::default(), true)
+            .await
+            .unwrap();
         assert_eq!(opened["alerts"], preview["alerts"]);
         assert_eq!(opened["previously_seen_through"], 0);
         let seen = opened["seen_through"].as_i64();
@@ -933,8 +925,70 @@ mod tests {
         mark_seen(&db, seen).await.unwrap();
         assert_eq!(status(&db).await.unwrap().0, 1);
         assert_eq!(recent(&db, Tz::UTC).await.unwrap().len(), 3);
-        let reopened = notifications(&db, None, true).await.unwrap();
+        let reopened = notifications(&db, None, &Filters::default(), true)
+            .await
+            .unwrap();
         assert_eq!(reopened["previously_seen_through"].as_i64(), seen);
+    }
+
+    #[tokio::test]
+    async fn notification_filters_and_cursors_share_read_state() {
+        let db = database().await;
+        let agent = Uuid::new_v4();
+        let agent_id = agent.to_string();
+        let mut tx = db.begin().await.unwrap();
+        for _ in 0..=PAGE_SIZE {
+            record(&mut tx, Source::Server, Some(&agent_id), "CAFÉ warning")
+                .await
+                .unwrap();
+        }
+        for (source, id, message) in [
+            (Source::Server, None, "CAFÉ warning"),
+            (Source::Uptime, Some(agent_id.as_str()), "CAFÉ warning"),
+            (Source::Server, Some(agent_id.as_str()), "Café warning"),
+        ] {
+            record(&mut tx, source, id, message).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let mut filters = Filters {
+            search: Some("  cafÉ  ".to_owned()),
+            source: Some(Source::Server),
+            ..Filters::default()
+        };
+        let (_, latest) = status(&db).await.unwrap();
+        let first = notifications(&db, Some(agent), &filters, true)
+            .await
+            .unwrap();
+        let entries = first["alerts"].as_array().unwrap();
+        assert_eq!(entries.len(), PAGE_SIZE);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry["message"] == "CAFÉ warning")
+        );
+        assert_eq!(first["previously_seen_through"], 0);
+        assert_eq!(first["seen_through"], json!(latest));
+        assert_eq!(status(&db).await.unwrap().0, 0);
+
+        filters.after = first["next_cursor"].as_str().map(str::to_owned);
+        assert!(filters.after.is_some());
+        let next = notifications(&db, Some(agent), &filters, false)
+            .await
+            .unwrap();
+        assert_eq!(next["alerts"].as_array().unwrap().len(), 1);
+        assert_eq!(next["alerts"][0]["id"], 1);
+        assert_eq!(next["alerts"][0]["message"], "CAFÉ warning");
+        assert_eq!(next["seen_through"], json!(latest));
+        assert!(next["next_cursor"].is_null());
+        assert!(next.get("previously_seen_through").is_none());
+        assert_eq!(
+            notifications(&db, Some(agent), &filters, true)
+                .await
+                .unwrap_err()
+                .1,
+            Problem::INVALID.1
+        );
     }
 
     #[tokio::test]

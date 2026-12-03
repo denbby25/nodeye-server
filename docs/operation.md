@@ -54,6 +54,10 @@ REST and WebSocket endpoints are versioned under `/api/v1`. The console uses a s
 
 The WebSocket endpoint at `/api/v1/live` accepts JSON commands with a UUID `id` and an `op`. Subscriptions return an initial snapshot and then refresh snapshots every second. Replies are `{type:"reply",id,ok,data}` or `{type:"reply",id,ok:false,code,message}`. Session expiry or revocation closes the socket with code `4401`.
 
-Snapshots include `unread_alerts` and `latest_alert_id`. The `alert_notifications` command returns alert history with an optional `after` cursor. Set `mark_seen: true` on the first page to acknowledge the current unread alerts. Subscribe to `{page:"docker",agent}` for a server's Docker metrics and inventory summary. Omit `agent` to use the saved favorite or the first server. The `save_docker_favorite` command takes the server UUID as `agent` and a `favorite` boolean.
+Snapshots include `unread_alerts` and `latest_alert_id`. The `alert_notifications` command returns `alerts` and a `next_cursor` for the optional `after` request field. Use `agent` for a server UUID, `source` for `SERVER` or `UPTIME`, and `search` for a literal message substring. Search ignores ASCII letter case and matches non-ASCII characters exactly. Results are newest first, with the alert ID breaking timestamp ties.
+
+The first page includes `server_options`, a list of saved servers with `id` and `name` sorted by name and then ID. `include_servers` overrides the default on any page. Set `mark_seen: true` on the first page to acknowledge the current unread alerts, regardless of the selected filters. The reply always includes `seen_through` and includes `previously_seen_through` when acknowledging.
+
+Subscribe to `{page:"docker",agent}` for a server's Docker metrics and inventory summary. Omit `agent` to use the saved favorite or the first server. The `save_docker_favorite` command takes the server UUID as `agent` and a `favorite` boolean.
 
 `GET /health` reports process health. Native clients use the same JSON contract and a cookie jar for the session cookie. Authenticated clients can register or remove an opted-in push device with `PUT` or `DELETE /api/v1/notification-devices`. Send `{"token":"<Firebase registration token>"}` with the usual write headers. A successful update returns `204 No Content`.

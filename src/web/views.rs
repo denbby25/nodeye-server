@@ -617,11 +617,14 @@ fn display_timestamp(value: &Value, zone: Tz) -> Value {
     )
 }
 
-async fn server_options(app: &App, ids: Option<&[Uuid]>) -> Result<Vec<Value>, sqlx::Error> {
+pub(super) async fn server_options(
+    app: &App,
+    ids: Option<&[Uuid]>,
+) -> Result<Vec<Value>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT json_object('id',id,'name',name) FROM agent WHERE ready
             AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1)))
-         ORDER BY name,id",
+         ORDER BY name COLLATE BINARY,id",
     )
     .bind(ids.map(|ids| json!(ids)))
     .fetch_all(&app.db)
