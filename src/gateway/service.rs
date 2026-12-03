@@ -120,6 +120,7 @@ async fn accept_session(
                 history: hello
                     .capabilities
                     .contains(&(wire::Capability::MetricHistory as i32)),
+                history_request: None,
                 prune: hello
                     .capabilities
                     .contains(&(wire::Capability::DockerPrune as i32)),
@@ -378,8 +379,13 @@ async fn drive(
                     .map_err(database)?
             }
             Some(AgentPayload::MetricHistory(chunk)) => {
-                if let Some(sender) = history_sender {
-                    let _ = tokio::time::timeout(Duration::from_secs(1), sender.send(chunk)).await;
+                if let Some((id, sender)) = history_sender
+                    && tokio::time::timeout(Duration::from_secs(1), sender.send(chunk))
+                        .await
+                        .is_err()
+                {
+                    // A missing chunk makes the response incomplete.
+                    app.gateway.finish_history(agent, id);
                 }
             }
             Some(AgentPayload::Log(value)) => {

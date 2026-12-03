@@ -72,22 +72,29 @@ export function useChartHistory(
     if (!live || !agent) return
     let active = true
     let timer: ReturnType<typeof setTimeout>
+    let retryDelay = 1_500
     async function request(client: LiveClient, id: string) {
       let refresh = range === 'live' ? 0 : 60_000
       try {
-        const history = await client.request<ChartHistory>({
-          op: 'chart_history',
-          agent: id,
-          range,
-        })
+        const history = await client.request<ChartHistory>(
+          { op: 'chart_history', agent: id, range },
+          undefined,
+          20_000
+        )
+        retryDelay = 1_500
         if (active) setResult({ key, history })
       } catch (error) {
+        const code = error instanceof ApiError ? error.code : undefined
+        const busy = code === 'history_busy' || code === 'rate_limited'
         if (
-          error instanceof ApiError &&
-          ['history_busy', 'rate_limited'].includes(error.code)
+          busy ||
+          !code ||
+          ['history_unavailable', 'agent_offline', 'unavailable'].includes(code)
         ) {
-          refresh = 1_500
-        } else if (active) {
+          refresh = retryDelay
+          retryDelay = Math.min(retryDelay * 2, 30_000)
+        }
+        if (!busy && active) {
           setResult((previous) => ({
             key,
             history: previous?.key === key ? previous.history : undefined,

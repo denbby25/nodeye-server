@@ -27,12 +27,12 @@ use crate::{
 };
 
 const MAX_HISTORY_SAMPLES: usize = 120;
+const HISTORY_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub struct Gateway {
     agents: Mutex<HashMap<Uuid, Link>>,
     logs: Mutex<HashMap<(Uuid, Uuid), mpsc::Sender<Value>>>,
-    history: Mutex<HashMap<Uuid, PendingHistory>>,
     image_checks: Mutex<HashMap<(Uuid, Uuid), oneshot::Sender<wire::ImageCheckResult>>>,
 }
 
@@ -40,6 +40,18 @@ struct PendingHistory {
     id: Uuid,
     sender: mpsc::Sender<wire::MetricHistoryChunk>,
     remaining_chunks: usize,
+}
+
+struct HistoryRead<'a> {
+    gateway: &'a Gateway,
+    agent: Uuid,
+    id: Uuid,
+}
+
+impl Drop for HistoryRead<'_> {
+    fn drop(&mut self) {
+        self.gateway.finish_history(self.agent, self.id);
+    }
 }
 
 struct Link {
@@ -50,6 +62,7 @@ struct Link {
     recreate: bool,
     remove_containers: bool,
     history: bool,
+    history_request: Option<PendingHistory>,
     prune: bool,
     image_checks: bool,
     uptime: bool,
@@ -458,101 +471,103 @@ impl Gateway {
         step: u32,
         logical_cpus: Option<u32>,
     ) -> Result<Vec<Value>, Problem> {
-        let supported = self
-            .agents
-            .lock()
-            .expect("agent registry")
-            .get(&agent)
-            .ok_or(Problem::OFFLINE)?
-            .history;
-        if !supported {
-            return Err(Problem(
-                axum::http::StatusCode::CONFLICT,
-                "agent_upgrade_required",
-                "Update the agent to load its stored metrics.",
-            ));
-        }
         let id = Uuid::new_v4();
         let (sender, mut receiver) = mpsc::channel(8);
         {
-            let mut pending = self.history.lock().expect("history requests");
-            if pending.contains_key(&agent) {
+            let mut agents = self.agents.lock().expect("agent registry");
+            let link = agents
+                .get_mut(&agent)
+                .filter(|link| !*link.cancelled.borrow())
+                .ok_or(Problem::OFFLINE)?;
+            if !link.history {
+                return Err(Problem(
+                    axum::http::StatusCode::CONFLICT,
+                    "agent_upgrade_required",
+                    "Update the agent to load its stored metrics.",
+                ));
+            }
+            if link.history_request.is_some() {
                 return Err(Problem(
                     axum::http::StatusCode::TOO_MANY_REQUESTS,
                     "history_busy",
                     "This agent is already loading history. Try again shortly.",
                 ));
             }
-            pending.insert(
-                agent,
-                PendingHistory {
-                    id,
-                    sender,
-                    remaining_chunks: MAX_HISTORY_SAMPLES + 1,
-                },
-            );
+            link.commands
+                .try_send(Ok(ServerFrame {
+                    payload: Some(ServerPayload::ReadMetricHistory(wire::ReadMetricHistory {
+                        request_id: id.to_string(),
+                        start_millis: start,
+                        end_millis: end,
+                        step_seconds: step,
+                    })),
+                }))
+                .map_err(|_| Problem::OFFLINE)?;
+            link.history_request = Some(PendingHistory {
+                id,
+                sender,
+                remaining_chunks: MAX_HISTORY_SAMPLES + 1,
+            });
         }
-        let outcome = async {
-            self.send(
-                agent,
-                ServerPayload::ReadMetricHistory(wire::ReadMetricHistory {
-                    request_id: id.to_string(),
-                    start_millis: start,
-                    end_millis: end,
-                    step_seconds: step,
-                }),
-            )?;
-            match tokio::time::timeout(Duration::from_secs(6), async {
-                let mut frames = Vec::new();
-                while let Some(chunk) = receiver.recv().await {
-                    if chunk.failed {
-                        break;
-                    }
-                    if chunk.done {
-                        return Some(frames);
-                    }
-                    let sample = chunk.sample?;
-                    let observed = when(sample.observed_at)?;
-                    if frames.len() >= MAX_HISTORY_SAMPLES
-                        || !(start..end).contains(&observed.timestamp_millis())
-                    {
-                        return None;
-                    }
-                    frames.push(crate::charts::frame(
-                        &metric_data(sample, observed),
-                        logical_cpus,
-                    ));
+        let _read = HistoryRead {
+            gateway: self,
+            agent,
+            id,
+        };
+        let response = tokio::time::timeout(HISTORY_RESPONSE_TIMEOUT, async {
+            let mut frames = Vec::new();
+            while let Some(chunk) = receiver.recv().await {
+                if chunk.failed {
+                    break;
                 }
-                None
-            })
-            .await
-            .ok()
-            .flatten()
-            {
-                Some(frames) => Ok(frames),
-                None => Err(Problem(
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    "history_unavailable",
-                    "The agent could not load its stored metrics. Try again shortly.",
-                )),
+                if chunk.done {
+                    return Some(frames);
+                }
+                let sample = chunk.sample?;
+                let observed = when(sample.observed_at)?;
+                if frames.len() >= MAX_HISTORY_SAMPLES
+                    || !(start..end).contains(&observed.timestamp_millis())
+                {
+                    return None;
+                }
+                frames.push(crate::charts::frame(
+                    &metric_data(sample, observed),
+                    logical_cpus,
+                ));
             }
-        }
+            None
+        })
         .await;
-        self.history
-            .lock()
-            .expect("history requests")
-            .remove(&agent);
-        outcome
+        if response.is_err() {
+            log::warn!("Agent {agent} metric history request {id} timed out for step {step}s");
+        }
+        response.ok().flatten().ok_or(Problem(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "history_unavailable",
+            "The agent could not load its stored metrics. Try again shortly.",
+        ))
+    }
+
+    fn finish_history(&self, agent: Uuid, id: Uuid) {
+        let mut agents = self.agents.lock().expect("agent registry");
+        if let Some(link) = agents.get_mut(&agent)
+            && link
+                .history_request
+                .as_ref()
+                .is_some_and(|pending| pending.id == id)
+        {
+            link.history_request = None;
+        }
     }
 
     fn history_sender(
         &self,
         agent: Uuid,
         chunk: &wire::MetricHistoryChunk,
-    ) -> Option<mpsc::Sender<wire::MetricHistoryChunk>> {
+    ) -> Option<(Uuid, mpsc::Sender<wire::MetricHistoryChunk>)> {
         let id = Uuid::parse_str(&chunk.request_id).ok()?;
-        let mut requests = self.history.lock().expect("history requests");
-        let pending = requests.get_mut(&agent)?;
+        let mut agents = self.agents.lock().expect("agent registry");
+        let pending = agents.get_mut(&agent)?.history_request.as_mut()?;
         if pending.id != id || pending.remaining_chunks == 0 || pending.sender.is_closed() {
             return None;
         }
@@ -561,7 +576,7 @@ impl Gateway {
         } else {
             pending.remaining_chunks - 1
         };
-        Some(pending.sender.clone())
+        Some((id, pending.sender.clone()))
     }
 
     pub fn disconnect(&self, id: Uuid) {

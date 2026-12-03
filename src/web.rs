@@ -451,8 +451,6 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
             break;
         }
     }
-    // A pending history request removes its correlation from the gateway on completion.
-    history.detach_all();
     prunes.detach_all();
     for log in connection.logs {
         app.gateway.close_logs(log.agent, log.stream);
