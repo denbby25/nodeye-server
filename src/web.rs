@@ -1,6 +1,6 @@
 mod views;
 
-use views::{View, snapshot};
+use views::{View, server_options, snapshot};
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -123,8 +123,12 @@ enum Command {
     },
     AlertNotifications {
         after: Option<String>,
+        agent: Option<Uuid>,
+        search: Option<String>,
+        source: Option<alerts::Source>,
         #[serde(default)]
         mark_seen: bool,
+        include_servers: Option<bool>,
     },
     SaveDockerFavorite {
         agent: Uuid,
@@ -517,8 +521,29 @@ async fn execute(
             connection.view = Some((request.id, view));
             Ok(data)
         }
-        Command::AlertNotifications { after, mark_seen } => {
-            alerts::notifications(&app.db, after, mark_seen).await
+        Command::AlertNotifications {
+            after,
+            agent,
+            search,
+            source,
+            mark_seen,
+            include_servers,
+        } => {
+            let servers = if include_servers.unwrap_or(after.is_none()) {
+                Some(server_options(app, None).await?)
+            } else {
+                None
+            };
+            let filters = alerts::Filters {
+                search,
+                source,
+                after,
+            };
+            let mut page = alerts::notifications(&app.db, agent, &filters, mark_seen).await?;
+            if let Some(servers) = servers {
+                page["server_options"] = json!(servers);
+            }
+            Ok(page)
         }
         Command::SaveDockerFavorite { agent, favorite } => {
             settings::save_docker_favorite(&app.db, actor, agent, favorite).await

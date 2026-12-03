@@ -1605,6 +1605,7 @@ test('alert messages, pagination, and settings fit narrow and enlarged layouts',
 }) => {
   await signIn(page)
   const message = `Storage on ${'mount-point'.repeat(12)} reached 95.0%`
+  const serverName = 'Primary production monitoring server'
   const highUsage = { enabled: true, threshold: 95 }
   await page.routeWebSocket('**/api/v1/live', (socket) => {
     socket.onMessage((messageReceived) => {
@@ -1629,6 +1630,12 @@ test('alert messages, pagination, and settings fit narrow and enlarged layouts',
                   timestamp: '2026-11-24 09:02:03',
                   message,
                   source: 'SERVER',
+                },
+              ],
+              server_options: [
+                {
+                  id: '159cb024-0ce0-4e46-b5fb-989b66f9b696',
+                  name: serverName,
                 },
               ],
               next_cursor: null,
@@ -1657,6 +1664,13 @@ test('alert messages, pagination, and settings fit narrow and enlarged layouts',
     ).toBeVisible()
     await expect(messageCell).toBeVisible()
     await documentFits(page)
+    await page.getByRole('combobox', { name: 'Filter by server' }).click()
+    const server = page.getByRole('option', { name: serverName })
+    await expect(server).toBeInViewport()
+    expect(
+      await server.evaluate((item) => item.scrollWidth)
+    ).toBeLessThanOrEqual((await server.boundingBox())!.width + 1)
+    await page.keyboard.press('Escape')
     await expect
       .poll(() =>
         messageCell.evaluate((cell) => cell.scrollWidth <= cell.clientWidth + 1)
