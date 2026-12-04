@@ -208,10 +208,7 @@ function DockerDetails({
             live={live}
             selection={selection}
             onRangeChange={(range) =>
-              navigate('docker', {
-                ...selection,
-                range: range === 'live' ? undefined : range,
-              })
+              navigate('docker', { ...selection, range })
             }
           />
         )}

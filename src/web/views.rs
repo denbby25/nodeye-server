@@ -14,8 +14,8 @@ use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 use uuid::{Uuid, fmt::Hyphenated};
 
 use crate::{
-    App, alerts, auth::Problem, charts, enrollment, gateway::LiveInventory, monitor,
-    operations::exact_docker_id, settings,
+    App, alerts, auth::Problem, charts, enrollment, gateway::LiveInventory,
+    image_updates::RESULT_TTL_SECONDS, monitor, operations::exact_docker_id, settings,
 };
 
 #[derive(Deserialize, PartialEq)]
@@ -132,7 +132,7 @@ pub(super) async fn snapshot(app: &App, view: &View) -> Result<Value, Problem> {
     let time_zone = settings::time_zone(&app.db).await?;
     let display_zone = time_zone.parse().unwrap_or(Tz::UTC);
     let mut data = match view {
-        View::Overview => overview(app, display_zone).await,
+        View::Overview => overview(app, display_zone, false).await,
         View::Servers {
             agent,
             interface,
@@ -188,7 +188,11 @@ pub(super) async fn snapshot(app: &App, view: &View) -> Result<Value, Problem> {
     Ok(data)
 }
 
-async fn overview(app: &App, zone: Tz) -> Result<Value, Problem> {
+pub(super) async fn overview(
+    app: &App,
+    zone: Tz,
+    include_storage: bool,
+) -> Result<Value, Problem> {
     let online = app.gateway.online().into_iter().collect::<Vec<_>>();
     let mut counts: Value = sqlx::query_scalar(
         "SELECT json_object(
@@ -211,7 +215,7 @@ async fn overview(app: &App, zone: Tz) -> Result<Value, Problem> {
             FROM (SELECT *, coalesce(agent_id IN (SELECT value FROM json_each(?2)),false) AS connected FROM uptime_probe)
         ) checks"
     ).bind(json!(online)).bind(json!(app.gateway.uptime_agents())).fetch_one(&app.db).await?;
-    let servers = server_rows(app, false, None).await?;
+    let servers = server_rows(app, include_storage, None).await?;
     counts["containers"] = json!(
         servers
             .iter()
@@ -591,10 +595,11 @@ async fn container_servers(
             a.enabled AND coalesce(a.last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z','now','-4 seconds'),false) AS fresh,
             strftime('%Y-%m-%dT%H:%M:%SZ',a.last_image_check_at,'unixepoch') AS updates_checked_at,
             (SELECT json_group_object(u.docker_id,u.reference) FROM image_update u
-             WHERE u.agent_id=a.id AND u.checked_at>=unixepoch()-900) AS updates
+             WHERE u.agent_id=a.id AND u.checked_at>=unixepoch()-?2) AS updates
          FROM agent a WHERE a.ready AND a.id IN (SELECT value FROM json_each(?1))",
     )
     .bind(Json(ids))
+    .bind(RESULT_TTL_SECONDS)
     .fetch_all(db)
     .await
 }
@@ -860,9 +865,9 @@ mod tests {
         .unwrap();
         sqlx::query(
             "INSERT INTO image_update (agent_id,docker_id,reference,checked_at)
-             VALUES (?1,'same','redis:8',unixepoch()),
+             VALUES (?1,'same','redis:8',unixepoch()-3540),
                     (?1,'changed','redis:7',unixepoch()),
-                    (?1,'expired','redis:8',unixepoch()-901)",
+                    (?1,'expired','redis:8',unixepoch()-4260)",
         )
         .bind(agent.hyphenated())
         .execute(&db)

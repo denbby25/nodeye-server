@@ -22,7 +22,8 @@ use crate::{
     settings::{self, AutoUpdates},
 };
 
-const CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+pub(crate) const RESULT_TTL_SECONDS: i64 = CHECK_INTERVAL.as_secs() as i64 + 10 * 60;
 const REQUEST_SPACING: Duration = Duration::from_millis(500);
 const MAX_CHECKS: usize = 8;
 
@@ -96,7 +97,8 @@ pub async fn run(app: App) {
 }
 
 async fn scan(app: &App, checks: &Arc<Checks>) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM image_update WHERE checked_at<unixepoch()-900")
+    sqlx::query("DELETE FROM image_update WHERE checked_at<unixepoch()-?1")
+        .bind(RESULT_TTL_SECONDS)
         .execute(&app.db)
         .await?;
     let inventories = app.gateway.inventories();

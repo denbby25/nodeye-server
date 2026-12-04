@@ -2,7 +2,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{App, auth::Problem, image_updates::reference_key};
+use crate::{
+    App,
+    auth::Problem,
+    image_updates::{RESULT_TTL_SECONDS, reference_key},
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,12 +60,13 @@ async fn image_updates(
         "SELECT u.docker_id,c.value->>'image_id',u.reference FROM agent a
          CROSS JOIN json_each(?2) c
          JOIN image_update u ON u.agent_id=a.id AND u.docker_id=c.value->>'id'
-            AND u.reference=c.value->>'image' AND u.checked_at>=unixepoch()-900
+            AND u.reference=c.value->>'image' AND u.checked_at>=unixepoch()-?3
          WHERE a.id=?1 AND a.ready AND a.enabled AND c.value->>'image_id' IS NOT NULL
          ORDER BY u.docker_id",
     )
     .bind(agent.hyphenated())
     .bind(sqlx::types::Json(containers))
+    .bind(RESULT_TTL_SECONDS)
     .fetch_all(&app.db)
     .await
 }

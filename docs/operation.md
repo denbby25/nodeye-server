@@ -22,7 +22,7 @@ The agent samples its Linux host and Docker Engine, retains local history, and s
 
 Open **Docker** to select a server and see its resource overview and container, image, volume, and network inventory. Use the star next to the selector to save or clear the default server. The Containers tab provides logs and actions. Available actions are start, stop, restart, recreate, and remove. Open the Docker **Settings** tab to schedule container updates or choose **Prune Docker** and select which resources to remove from the selected server. The request is recorded before dispatch and confirmed removals are audited once. Connected agents can also apply scheduled container updates.
 
-The image update checker defaults to enabled and runs every five minutes. The audit log and alert retention settings default to 90 days. Change the searchable time zone, checker, and retention in **Settings → General**.
+The image update checker runs every hour. The audit log and alert retention settings default to 90 days. Change the searchable time zone and retention in **Settings → General**.
 
 ## Uptime monitoring
 
