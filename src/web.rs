@@ -1,9 +1,11 @@
 mod views;
 
-use views::{View, server_options, snapshot};
+pub(crate) use views::LiveSnapshots;
+use views::{LiveView, View, server_options, snapshot};
 
 use std::{
     net::{IpAddr, SocketAddr},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -283,7 +285,7 @@ struct CommandLog {
 }
 
 struct Connection {
-    view: Option<(Uuid, View)>,
+    view: Option<(Uuid, Arc<LiveView>)>,
     logs: Vec<LogSubscription>,
     events: mpsc::Sender<Value>,
 }
@@ -342,10 +344,17 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
                     break;
                 }
                 if let Some((id, view)) = &connection.view {
-                    Some(match snapshot(&app, view).await {
-                        Ok(data) => json!({"type":"snapshot","subscription":id,"data":data}),
-                        Err(error) => json!({"type":"snapshot.error","subscription":id,"code":error.1,"message":error.2}),
-                    })
+                    match view.refresh(&app).await {
+                        Ok(data) => {
+                            let message = format!(r#"{{"type":"snapshot","subscription":"{id}","data":{data}}}"#);
+                            if write(&mut socket, Message::Text(message.into())).await.is_err() {
+                                log::debug!("WebSocket {socket_id} write failed or timed out");
+                                break;
+                            }
+                            None
+                        }
+                        Err(error) => Some(json!({"type":"snapshot.error","subscription":id,"code":error.1,"message":error.2})),
+                    }
                 } else { None }
             }
             Some(Ok((id, result))) = processes.join_next(), if !processes.is_empty() => {
@@ -509,14 +518,17 @@ async fn execute(
     match request.command {
         Command::Subscribe { view } => {
             let entering_alerts = matches!(&view, View::Alerts { .. })
-                && !matches!(&connection.view, Some((_, View::Alerts { .. })));
+                && !connection
+                    .view
+                    .as_ref()
+                    .is_some_and(|(_, old)| matches!(&old.view, View::Alerts { .. }));
             connection.view = None;
             let mut data = snapshot(app, &view).await?;
             if entering_alerts {
                 alerts::mark_seen(&app.db, data["latest_alert_id"].as_i64()).await?;
                 data["unread_alerts"] = json!(0);
             }
-            connection.view = Some((request.id, view));
+            connection.view = Some((request.id, app.live_snapshots.subscribe(view)));
             Ok(data)
         }
         Command::AlertNotifications {

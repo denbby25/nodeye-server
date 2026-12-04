@@ -1,25 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 64 64"><defs><clipPath id="rounded"><rect width="64" height="64" rx="14"/></clipPath></defs><g clip-path="url(#rounded)">
-  
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 96 96">
+  <title>Nodeye pulse logo — light mode</title>
   <defs>
-    <linearGradient id="tile" x2="78%" y2="100%">
-      <stop stop-color="#C5F6E0"/>
-      <stop offset="1" stop-color="#6BDDB7"/>
-    </linearGradient>
-    <linearGradient id="nodes" gradientUnits="userSpaceOnUse" x1="14" y1="48" x2="50" y2="16">
-      <stop stop-color="#17615A"/>
-      <stop offset="1" stop-color="#102F36"/>
+    <linearGradient id="tile" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="96" y2="96">
+      <stop stop-color="#E4EEFF"/>
+      <stop offset=".5" stop-color="#DAE8FF"/>
+      <stop offset="1" stop-color="#CFE1FC"/>
     </linearGradient>
   </defs>
-  <rect width="64" height="64" fill="url(#tile)"/>
-  <path d="M13 28v-8a7 7 0 0 1 7-7h8m23 23v8a7 7 0 0 1-7 7h-8"
-        fill="none" stroke="#286E68" stroke-width="3.5" stroke-linecap="round"/>
-  <g fill="url(#nodes)">
-    <path d="M17 45 42 23.33" fill="none" stroke="url(#nodes)" stroke-width="5.5"/>
-    <rect x="10.5" y="38.5" width="13" height="13" rx="4"/>
-    <rect x="25.5" y="25.5" width="13" height="13" rx="4"/>
-    <path fill-rule="evenodd" d="M44 11.5h6a4.5 4.5 0 0 1 4.5 4.5v6a4.5 4.5 0 0 1-4.5 4.5
-                                  h-6a4.5 4.5 0 0 1-4.5-4.5v-6a4.5 4.5 0 0 1 4.5-4.5Z
-                                  M45.5 16h3a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1-1.5 1.5
-                                  h-3a1.5 1.5 0 0 1-1.5-1.5v-3a1.5 1.5 0 0 1 1.5-1.5Z"/>
-  </g>
-</g></svg>
+  <rect width="96" height="96" rx="24" fill="url(#tile)"/>
+  <rect x=".75" y=".75" width="94.5" height="94.5" rx="23.25" fill="none" stroke="#8EAEE2" stroke-width="1.5"/>
+  <path d="M19.5 42V30.5a11 11 0 0 1 11-11H42M76.5 54v11.5a11 11 0 0 1-11 11H54"
+    fill="none" stroke="#2563EB" stroke-opacity=".9" stroke-width="5.3" stroke-linecap="round"/>
+  <path d="M25.5 67.5 40.5 37.5 55.5 58.5 70.5 28.5"
+    fill="none" stroke="#2563EB" stroke-width="7.3" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="15.5" y="57.5" width="20" height="20" rx="6" fill="#2563EB"/>
+  <rect x="60.5" y="18.5" width="20" height="20" rx="6" fill="#2563EB"/>
+  <rect x="66.5" y="24.5" width="8" height="8" rx="2" fill="url(#tile)"/>
+</svg>

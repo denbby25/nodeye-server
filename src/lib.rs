@@ -54,6 +54,7 @@ struct App {
     passwords: Arc<Semaphore>,
     sockets: Arc<Semaphore>,
     gateway: Arc<gateway::Gateway>,
+    live_snapshots: Arc<web::LiveSnapshots>,
     log_zone: watch::Sender<Tz>,
     general_settings: Arc<Mutex<()>>,
 }
@@ -168,6 +169,7 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
         passwords: Arc::new(Semaphore::new(4)),
         sockets: Arc::new(Semaphore::new(64)),
         gateway: Arc::new(gateway::Gateway::default()),
+        live_snapshots: Arc::default(),
         log_zone,
         general_settings: Arc::new(Mutex::new(())),
     };

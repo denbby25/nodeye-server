@@ -140,7 +140,7 @@ pub fn frame(sample: &Value, logical_cpus: Option<u32>) -> Value {
     })
 }
 
-fn bandwidth_interface(link: &Value) -> bool {
+pub(crate) fn bandwidth_interface(link: &Value) -> bool {
     let Some(name) = link["name"].as_str() else {
         return false;
     };
@@ -150,7 +150,7 @@ fn bandwidth_interface(link: &Value) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-fn sum_rates<'a>(links: impl Iterator<Item = &'a Value>, field: &str) -> Option<f64> {
+pub(crate) fn sum_rates<'a>(links: impl Iterator<Item = &'a Value>, field: &str) -> Option<f64> {
     links
         .filter_map(|link| link[field].as_f64())
         .reduce(|total, rate| total + rate)

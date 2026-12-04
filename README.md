@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="web/public/brand/logo-dark.png">
-    <img src="web/public/brand/logo-light.png" width="84" height="84" alt="">
+    <img src="web/public/brand/logo-light.png" width="88" height="88" alt="">
   </picture>
 </p>
 

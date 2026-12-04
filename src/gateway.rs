@@ -157,23 +157,6 @@ impl Gateway {
             .collect()
     }
 
-    // SQL queries join this request parameter with persisted settings and update checks.
-    pub fn container_lists(&self, agent: Option<Uuid>) -> String {
-        let entries = match agent {
-            Some(id) => self
-                .inventory(id)
-                .map(|value| (id, value))
-                .into_iter()
-                .collect(),
-            None => self.inventories(),
-        };
-        let lists: HashMap<_, _> = entries
-            .iter()
-            .map(|(id, inventory)| (id, &inventory.data["containers"]))
-            .collect();
-        serde_json::to_string(&lists).expect("serializable Docker inventory")
-    }
-
     fn record_inventory(&self, agent: Uuid, snapshot: wire::InventorySnapshot) {
         let data = inventory(snapshot);
         if let Some(link) = self.agents.lock().expect("agent registry").get_mut(&agent) {
@@ -208,28 +191,19 @@ impl Gateway {
             .cloned()
     }
 
-    pub fn hosts(&self, selection: Option<&[Uuid]>) -> (Vec<Uuid>, Value) {
-        let hosts: Vec<_> = {
-            let agents = self.agents.lock().expect("agent registry");
-            if let Some(ids) = selection {
-                ids.iter()
-                    .filter_map(|id| Some((*id, agents.get(id)?.samples.back().cloned())))
-                    .collect()
-            } else {
-                agents
-                    .iter()
-                    .map(|(id, link)| (*id, link.samples.back().cloned()))
-                    .collect()
-            }
-        };
-        let online = hosts.iter().map(|(id, _)| *id).collect();
-        let metrics = Value::Object(
-            hosts
-                .into_iter()
-                .filter_map(|(id, sample)| Some((id.to_string(), sample?["host"].clone())))
-                .collect(),
-        );
-        (online, metrics)
+    pub fn hosts(&self, selection: Option<&[Uuid]>) -> HashMap<Uuid, Option<Arc<Value>>> {
+        let agents = self.agents.lock().expect("agent registry");
+        let sample = |link: &Link| link.samples.back().cloned();
+        if let Some(ids) = selection {
+            ids.iter()
+                .filter_map(|id| Some((*id, sample(agents.get(id)?))))
+                .collect()
+        } else {
+            agents
+                .iter()
+                .map(|(id, link)| (*id, sample(link)))
+                .collect()
+        }
     }
 
     pub fn hosts_matching(&self, search: &str) -> Vec<Uuid> {

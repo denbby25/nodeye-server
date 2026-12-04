@@ -42,3 +42,5 @@ The system database holds the operator account, sessions, settings, audit histor
 ## Console build settings
 
 [`web/.env.example`](../web/.env.example) lists the supported `VITE_MONITORING_*` variables for a source build. Rebuild the console after changing them. For the Vite development server, `NODEYE_MONITORING_PROXY` overrides the upstream URL, which defaults to `http://127.0.0.1:4100`.
+
+`VITE_MONITORING_FAVICON` sets the default favicon. Set `VITE_MONITORING_FAVICON_DARK` for a separate dark-mode favicon. The built-in Nodeye artwork includes both appearances. A custom default favicon also serves dark mode when no dark override is set.

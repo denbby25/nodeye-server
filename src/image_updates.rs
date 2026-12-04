@@ -6,6 +6,7 @@ use std::{
 
 use chrono::Utc;
 use chrono_tz::Tz;
+use serde_json::Value;
 use sqlx::{SqlitePool, types::Json};
 use tokio::{
     sync::{Mutex, Semaphore},
@@ -15,7 +16,9 @@ use tokio::{
 use uuid::{Uuid, fmt::Hyphenated};
 
 use crate::{
-    App, operations,
+    App,
+    gateway::LiveInventory,
+    monitor, operations,
     settings::{self, AutoUpdates},
 };
 
@@ -28,11 +31,24 @@ struct Checks {
     slots: Semaphore,
 }
 
-#[derive(sqlx::FromRow)]
 struct Candidate {
     agent: Hyphenated,
     docker_id: String,
     reference: String,
+}
+
+impl Candidate {
+    fn from_container(agent: Uuid, item: &Value) -> Option<Self> {
+        let reference = item["image"].as_str()?;
+        if reference.is_empty() || (reference.len() > 512 && reference.chars().count() > 512) {
+            return None;
+        }
+        Some(Self {
+            agent: agent.hyphenated(),
+            docker_id: item["id"].as_str()?.to_owned(),
+            reference: reference.to_owned(),
+        })
+    }
 }
 
 pub async fn run(app: App) {
@@ -83,35 +99,29 @@ async fn scan(app: &App, checks: &Arc<Checks>) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM image_update WHERE checked_at<unixepoch()-900")
         .execute(&app.db)
         .await?;
-    let mut after = None;
+    let inventories = app.gateway.inventories();
     let mut tasks = JoinSet::new();
-    loop {
-        let page =
-            scan_candidates(&app.db, app.gateway.container_lists(None), after.as_ref()).await?;
-        let Some(last) = page.last() else { break };
-        after = Some((last.agent, last.docker_id.clone()));
-        for candidate in page {
-            if !app.gateway.can_check_images(candidate.agent.into_uuid())
-                || candidate.reference.contains('@')
-                || candidate.reference.starts_with("sha256:")
-            {
-                continue;
-            }
-            if tasks.len() == MAX_CHECKS {
-                let _ = tasks.join_next().await;
-            }
-            let app = app.clone();
-            let checks = checks.clone();
-            tasks.spawn(async move {
-                if let Err(error) = check(&app, &checks, &candidate).await {
-                    log::error!(
-                        "Could not store image check for agent {} and container {}: {error}",
-                        candidate.agent,
-                        candidate.docker_id
-                    );
-                }
-            });
+    for candidate in scan_candidates(&app.db, &inventories).await? {
+        if !app.gateway.can_check_images(candidate.agent.into_uuid())
+            || candidate.reference.contains('@')
+            || candidate.reference.starts_with("sha256:")
+        {
+            continue;
         }
+        if tasks.len() == MAX_CHECKS {
+            let _ = tasks.join_next().await;
+        }
+        let app = app.clone();
+        let checks = checks.clone();
+        tasks.spawn(async move {
+            if let Err(error) = check(&app, &checks, &candidate).await {
+                log::error!(
+                    "Could not store image check for agent {} and container {}: {error}",
+                    candidate.agent,
+                    candidate.docker_id
+                );
+            }
+        });
     }
     while tasks.join_next().await.is_some() {}
     Ok(())
@@ -119,23 +129,33 @@ async fn scan(app: &App, checks: &Arc<Checks>) -> Result<(), sqlx::Error> {
 
 async fn scan_candidates(
     db: &SqlitePool,
-    containers: String,
-    after: Option<&(Hyphenated, String)>,
+    inventories: &[(Uuid, Arc<LiveInventory>)],
 ) -> Result<Vec<Candidate>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT a.id AS agent,c.value->>'id' AS docker_id,c.value->>'image' AS reference
-         FROM agent a JOIN json_each(?3) live ON live.key=a.id CROSS JOIN json_each(live.value) c
-         WHERE a.ready AND a.enabled
-           AND a.last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z','now','-4 seconds')
-           AND (?1 IS NULL OR (a.id,c.value->>'id')>(?1,?2))
-           AND length(c.value->>'image') BETWEEN 1 AND 512
-         ORDER BY a.id,c.value->>'id' LIMIT 128",
-    )
-    .bind(after.map(|(agent, _)| *agent))
-    .bind(after.map(|(_, docker_id)| docker_id.as_str()))
-    .bind(containers)
-    .fetch_all(db)
-    .await
+    if inventories.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<_> = inventories.iter().map(|(id, _)| *id).collect();
+    let online: HashSet<_> = monitor::online_agents(db, &ids)
+        .await?
+        .into_iter()
+        .collect();
+    let mut candidates: Vec<_> = inventories
+        .iter()
+        .filter(|(id, _)| online.contains(id))
+        .flat_map(|(id, inventory)| {
+            inventory.data["containers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| Candidate::from_container(*id, item))
+        })
+        .collect();
+    candidates.sort_unstable_by(|left, right| {
+        (left.agent.into_uuid(), &left.docker_id).cmp(&(right.agent.into_uuid(), &right.docker_id))
+    });
+    candidates
+        .dedup_by(|left, right| left.agent == right.agent && left.docker_id == right.docker_id);
+    Ok(candidates)
 }
 
 async fn check(app: &App, checks: &Checks, candidate: &Candidate) -> Result<bool, sqlx::Error> {
@@ -181,18 +201,22 @@ async fn check(app: &App, checks: &Checks, candidate: &Candidate) -> Result<bool
     let Some(inventory) = app.gateway.inventory(agent) else {
         return Ok(false);
     };
+    let current = inventory.data["containers"]
+        .as_array()
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item["id"] == candidate.docker_id && item["image"] == candidate.reference
+            })
+        });
+    if !current {
+        return Ok(false);
+    }
     let mut tx = app.db.begin().await?;
     let checked_at: Option<i64> = sqlx::query_scalar(
         "UPDATE agent SET last_image_check_at=unixepoch()
-         WHERE id=?1 AND ready AND enabled AND EXISTS (
-            SELECT 1 FROM json_each(?4) c
-            WHERE c.value->>'id'=?2 AND c.value->>'image'=?3
-         ) RETURNING last_image_check_at",
+         WHERE id=?1 AND ready AND enabled RETURNING last_image_check_at",
     )
     .bind(candidate.agent)
-    .bind(&candidate.docker_id)
-    .bind(&candidate.reference)
-    .bind(Json(&inventory.data["containers"]))
     .fetch_optional(&mut *tx)
     .await?;
     let Some(checked_at) = checked_at else {
@@ -312,21 +336,28 @@ async fn update_server(
     let Some(inventory) = app.gateway.inventory(agent.into_uuid()) else {
         return Ok(());
     };
-    let candidates: Vec<Candidate> = sqlx::query_as(
-        "SELECT a.id AS agent,c.value->>'id' AS docker_id,c.value->>'image' AS reference
-         FROM agent a CROSS JOIN json_each(?3) c
-         WHERE a.id=?1 AND a.ready AND a.enabled
-           AND c.value->>'state' IN ('running','created','exited')
-           AND length(c.value->>'image') BETWEEN 1 AND 512
-           AND (?2 IS NULL OR c.value->>'name' IN (SELECT value FROM json_each(?2)))
-         ORDER BY c.value->>'name',c.value->>'id'",
-    )
-    .bind(agent)
-    .bind(config.containers.as_ref().map(Json))
-    .bind(Json(&inventory.data["containers"]))
-    .fetch_all(&app.db)
-    .await?;
-    for candidate in candidates {
+    let mut items: Vec<_> = inventory.data["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            matches!(
+                item["state"].as_str(),
+                Some("running" | "created" | "exited")
+            ) && config.containers.as_ref().is_none_or(|names| {
+                item["name"]
+                    .as_str()
+                    .is_some_and(|name| names.iter().any(|value| value == name))
+            })
+        })
+        .collect();
+    items.sort_unstable_by(|a, b| {
+        (a["name"].as_str(), a["id"].as_str()).cmp(&(b["name"].as_str(), b["id"].as_str()))
+    });
+    for candidate in items
+        .into_iter()
+        .filter_map(|item| Candidate::from_container(agent.into_uuid(), item))
+    {
         let unchanged: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM agent WHERE id=?1 AND enabled AND ready AND auto_updates=json(?2))",
         )
@@ -388,7 +419,7 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn scan_paginates_live_enrolled_agents() {
+    async fn scan_live_enrolled_agents() {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!().run(&db).await.unwrap();
         let first = Uuid::nil().hyphenated();
@@ -411,41 +442,30 @@ mod tests {
         let first_containers: Vec<_> = (0..129)
             .map(|index| json!({"id":format!("container-{index:03}"),"image":"redis:8"}))
             .collect();
-        let containers = json!({
-            first.to_string(): first_containers,
-            second.to_string(): [{"id":"container-000","image":"postgres:18"}],
-            draft.to_string(): [{"id":"container-000","image":"redis:8"}],
-        })
-        .to_string();
-        let page = scan_candidates(&db, containers.clone(), None)
-            .await
-            .unwrap();
-        assert_eq!(page.len(), 128);
-        assert!(page.iter().all(|item| item.agent == first));
-        assert_eq!(page[0].docker_id, "container-000");
-        assert_eq!(page[127].docker_id, "container-127");
-
-        let after = (page[127].agent, page[127].docker_id.clone());
-        let page = scan_candidates(&db, containers.clone(), Some(&after))
-            .await
-            .unwrap();
-        assert_eq!(page.len(), 2);
-        assert_eq!(
-            (page[0].agent, page[0].docker_id.as_str()),
-            (first, "container-128")
-        );
-        assert_eq!(
-            (page[1].agent, page[1].docker_id.as_str()),
-            (second, "container-000")
-        );
-
-        let after = (page[1].agent, page[1].docker_id.clone());
-        assert!(
-            scan_candidates(&db, containers, Some(&after))
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        let inventory = |items| {
+            Arc::new(LiveInventory {
+                data: json!({"containers":items}),
+                resource_revision: Uuid::nil(),
+            })
+        };
+        let inventories = [
+            (
+                second.into_uuid(),
+                inventory(json!([{"id":"container-000","image":"postgres:18"}])),
+            ),
+            (
+                draft.into_uuid(),
+                inventory(json!([{"id":"container-000","image":"redis:8"}])),
+            ),
+            (first.into_uuid(), inventory(json!(first_containers))),
+        ];
+        let candidates = scan_candidates(&db, &inventories).await.unwrap();
+        assert_eq!(candidates.len(), 130);
+        assert!(candidates[..129].iter().all(|item| item.agent == first));
+        assert_eq!(candidates[0].docker_id, "container-000");
+        assert_eq!(candidates[128].docker_id, "container-128");
+        assert_eq!(candidates[129].agent, second);
+        assert_eq!(candidates[129].reference, "postgres:18");
     }
 
     #[test]

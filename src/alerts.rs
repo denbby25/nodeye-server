@@ -96,7 +96,7 @@ pub async fn save(
     Ok(json!(value))
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Filters {
     pub(crate) search: Option<String>,
@@ -104,7 +104,7 @@ pub struct Filters {
     pub(crate) after: Option<String>,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Source {
     Server,
@@ -302,7 +302,7 @@ impl AlertDay {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 #[serde(from = "StoredCondition")]
 struct Condition {
     active: bool,
@@ -467,7 +467,7 @@ impl Condition {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 struct ServerState {
     offline: Condition,
@@ -478,7 +478,7 @@ struct ServerState {
     containers: BTreeMap<String, ContainerState>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 struct ContainerState {
     unhealthy: Condition,
@@ -492,7 +492,8 @@ struct Server {
     id: Hyphenated,
     name: String,
     last_seen_at: DateTime<Utc>,
-    state: Option<String>,
+    has_state: bool,
+    stored_state: Option<Json<ServerState>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -501,9 +502,14 @@ struct ServerObservations {
     sample_at: Option<DateTime<Utc>>,
 }
 
+struct TrackedServer {
+    state: ServerState,
+    observations: ServerObservations,
+}
+
 #[derive(Default)]
 pub struct ServerEvaluator {
-    observations: HashMap<Uuid, ServerObservations>,
+    servers: HashMap<Uuid, TrackedServer>,
 }
 
 impl ServerEvaluator {
@@ -525,29 +531,34 @@ impl ServerEvaluator {
             date: time_zone::local_date(now, &zone),
             enabled: settings.enabled,
         };
+        let cached: Vec<_> = self.servers.keys().copied().collect();
+        // The evaluator owns these rows. A missing row invalidates a cached agent
+        // after enrollment is deleted, even if its ID was reused before this poll.
         let servers: Vec<Server> = sqlx::query_as(
-            "SELECT a.id,a.name,a.last_seen_at,s.state
-         FROM agent a LEFT JOIN agent_alert_state s ON s.agent_id=a.id
-         WHERE a.ready AND a.enabled AND a.last_seen_at IS NOT NULL",
+            "SELECT a.id,a.name,a.last_seen_at,s.agent_id IS NOT NULL AS has_state,
+                CASE WHEN a.id IN (SELECT value FROM json_each(?1)) THEN NULL ELSE s.state END AS stored_state
+             FROM agent a LEFT JOIN agent_alert_state s ON s.agent_id=a.id
+             WHERE a.ready AND a.enabled AND a.last_seen_at IS NOT NULL",
         )
+        .bind(Json(&cached))
         .fetch_all(&mut *tx)
         .await?;
         let mut recorded = 0;
-        let mut observations = HashMap::with_capacity(servers.len());
+        let mut tracked = HashMap::with_capacity(servers.len());
         for server in servers {
             let id = server.id.into_uuid();
-            let mut seen = self.observations.get(&id).copied().unwrap_or_default();
-            let mut baseline: ServerState = server
-                .state
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()
-                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?
+            let previous = self.servers.get(&id).filter(|_| server.has_state);
+            let mut seen = previous
+                .map(|server| server.observations)
                 .unwrap_or_default();
+            let before = previous
+                .map(|server| &server.state)
+                .or(server.stored_state.as_deref());
+            let mut baseline = before.cloned().unwrap_or_default();
             let mut messages = Vec::new();
             let offline = now - server.last_seen_at >= MAX_SAMPLE_GAP;
             let previous_online = seen.online_at;
-            if server.state.is_none() && now - server.last_seen_at >= SERVER_CONFIRMATION {
+            if !server.has_state && now - server.last_seen_at >= SERVER_CONFIRMATION {
                 // Start tracking existing outages without recording them on the first day.
                 baseline.offline.active = true;
                 baseline.offline.silenced_day = Some(day.date);
@@ -608,18 +619,23 @@ impl ServerEvaluator {
                 baseline.reset_resource_confirmation();
                 baseline.reset_container_streaks();
             }
-            observations.insert(id, seen);
-            let after = serde_json::to_string(&baseline).expect("serializable alert state");
-            if server.state.as_deref() != Some(&after) {
+            if before != Some(&baseline) {
                 sqlx::query(
                     "INSERT INTO agent_alert_state (agent_id,state) VALUES (?1,?2)
                  ON CONFLICT (agent_id) DO UPDATE SET state=excluded.state",
                 )
                 .bind(server.id)
-                .bind(after)
+                .bind(Json(&baseline))
                 .execute(&mut *tx)
                 .await?;
             }
+            tracked.insert(
+                id,
+                TrackedServer {
+                    state: baseline,
+                    observations: seen,
+                },
+            );
             if !messages.is_empty() {
                 let id = id.to_string();
                 for message in messages {
@@ -629,8 +645,8 @@ impl ServerEvaluator {
             }
         }
         tx.commit().await?;
-        // A failed transaction must leave the observations eligible for the next poll.
-        self.observations = observations;
+        // Publish the cached states and observations only after their alerts commit.
+        self.servers = tracked;
         if recorded > 0 {
             log::info!("Recorded {recorded} server alerts");
         }
@@ -1281,6 +1297,32 @@ mod tests {
                 "Server is offline"
             ]
         );
+
+        sqlx::query("DELETE FROM agent WHERE id=?1")
+            .bind(agent)
+            .execute(&db)
+            .await
+            .unwrap();
+        let reconnected = start + TimeDelta::seconds(314);
+        sqlx::query(
+            "INSERT INTO agent (id,name,token_hash,ready,last_seen_at)
+             VALUES (?1,'New enrollment',X'22',true,?2)",
+        )
+        .bind(agent)
+        .bind(time_zone::sqlite_instant(reconnected))
+        .execute(&db)
+        .await
+        .unwrap();
+        evaluator
+            .evaluate(&db, &gateway, reconnected)
+            .await
+            .unwrap();
+        let state: Json<ServerState> = sqlx::query_scalar("SELECT state FROM agent_alert_state")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert!(!state.offline.active);
+        assert_eq!(state.offline.last_alert, None);
     }
 
     #[tokio::test]

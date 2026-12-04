@@ -1,15 +1,24 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::types::Json;
+use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 use uuid::{Uuid, fmt::Hyphenated};
 
 use crate::{
-    App, alerts, auth::Problem, charts, enrollment, monitor, operations::exact_docker_id, settings,
+    App, alerts, auth::Problem, charts, enrollment, gateway::LiveInventory, monitor,
+    operations::exact_docker_id, settings,
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(tag = "page", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum View {
     Overview,
@@ -46,7 +55,7 @@ pub(super) enum View {
 
 const SERVER_PAGE_SIZE: usize = 10;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ServerList {
     search: Option<String>,
@@ -54,7 +63,7 @@ pub(super) struct ServerList {
     after: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum ServerStatus {
     Online,
@@ -65,6 +74,59 @@ enum ServerStatus {
 
 #[derive(Deserialize, Serialize)]
 struct ServerCursor(i64, String, Uuid);
+
+const SNAPSHOT_REUSE: Duration = Duration::from_millis(900);
+const MAX_CACHED_SNAPSHOT_BYTES: usize = 512 * 1024;
+
+/// Each workspace shares refreshes for identical views among its active sockets.
+#[derive(Default)]
+pub(crate) struct LiveSnapshots {
+    views: Mutex<Vec<Weak<LiveView>>>,
+}
+
+impl LiveSnapshots {
+    pub(super) fn subscribe(&self, view: View) -> Arc<LiveView> {
+        let mut views = self.views.lock().expect("live snapshot registry");
+        views.retain(|entry| entry.strong_count() != 0);
+        if let Some(shared) = views
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|entry| entry.view == view)
+        {
+            return shared;
+        }
+        let shared = Arc::new(LiveView {
+            view,
+            last: AsyncMutex::new(None),
+        });
+        views.push(Arc::downgrade(&shared));
+        shared
+    }
+}
+
+pub(super) struct LiveView {
+    pub(super) view: View,
+    last: AsyncMutex<Option<(Instant, Arc<str>)>>,
+}
+
+impl LiveView {
+    pub(super) async fn refresh(&self, app: &App) -> Result<Arc<str>, Problem> {
+        let mut last = self.last.lock().await;
+        if let Some((at, value)) = last.as_ref()
+            && at.elapsed() < SNAPSHOT_REUSE
+        {
+            return Ok(value.clone());
+        }
+        // Release an expired frame before the database read, including when it fails.
+        *last = None;
+        let started = Instant::now();
+        let frame: Arc<str> = snapshot(app, &self.view).await?.to_string().into();
+        if frame.len() <= MAX_CACHED_SNAPSHOT_BYTES {
+            *last = Some((started, frame.clone()));
+        }
+        Ok(frame)
+    }
+}
 
 pub(super) async fn snapshot(app: &App, view: &View) -> Result<Value, Problem> {
     let time_zone = settings::time_zone(&app.db).await?;
@@ -237,59 +299,53 @@ async fn server_rows(
     if ids.is_some_and(<[Uuid]>::is_empty) {
         return Ok(Vec::new());
     }
-    let (online, hosts) = app.gateway.hosts(ids);
-    let mut servers: Vec<Value> = sqlx::query_scalar("WITH agents AS (
-        SELECT agent.id,name,priority,enabled,enrolled_at,last_seen_at,agent_version,host.value AS metrics,
-            agent.id IN (SELECT value FROM json_each(?1)) AND enabled
-            AND coalesce(last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-4 seconds'),false) AS online
-        FROM agent LEFT JOIN json_each(?3) host ON host.key=agent.id
-        WHERE ready AND agent.id IN (
-            SELECT value FROM json_each(?4)
-            UNION ALL SELECT id FROM agent WHERE ?4 IS NULL AND ready
-        )
-    ), details AS (
-        SELECT agents.*, json_object(
-            'id',id,'name',name,'priority',priority,'last_seen_at',last_seen_at,
-            'enabled',json(iif(enabled,'true','false')),'online',json(iif(online,'true','false')),
-            'agent_version',agent_version,'cpu',metrics->'$.cpu','memory',metrics->'$.memory',
-            'uptime_seconds',CASE WHEN online THEN metrics->'$.uptime_seconds' END,
-            'network_rates',json(CASE WHEN online AND json_type(metrics,'$.network')='array' THEN (
-                SELECT json_object('receive_rate',sum(link.value->>'receive_rate'),
-                    'transmit_rate',sum(link.value->>'transmit_rate'))
-                FROM json_each(metrics, '$.network') link
-                WHERE link.value->>'name' NOT GLOB 'lo*'
-                    AND link.value->>'name' NOT GLOB 'docker*'
-                    AND link.value->>'name' NOT GLOB 'br-*'
-                    AND link.value->>'name' NOT GLOB 'veth*'
-                    AND link.value->>'name' NOT GLOB 'bond*'
-                    AND link.value->>'name' NOT GLOB 'cali*'
-                    AND link.value->>'received' > 0 AND link.value->>'transmitted' > 0
-            ) END)) AS summary
-        FROM agents
-    ) SELECT CASE WHEN ?2 THEN
-            json_set(summary,
-                '$.ip_address',metrics->>'$.addresses[0].address',
-                '$.load',CASE WHEN online THEN metrics->'$.load' END,
-                '$.storage',json((
-                    SELECT CASE WHEN count(*)=0 THEN NULL ELSE json_object(
-                        'path',CASE WHEN count(*)=1 THEN min(disk.value->>'path') END,
-                        'disks',count(*),
-                        'used',sum(disk.value->>'used'),
-                        'capacity',sum(disk.value->>'capacity'),
-                        'available',sum(disk.value->>'available')
-                    ) END
-                    FROM json_each(metrics, '$.filesystems') disk WHERE disk.type='object'
-                ))
-            )
-        ELSE summary END
-        FROM details ORDER BY -priority,enrolled_at,id")
-        .bind(json!(online)).bind(include_storage).bind(hosts).bind(ids.map(|ids| json!(ids)))
-        .fetch_all(&app.db).await?;
+    let hosts = app.gateway.hosts(ids);
+    let mut servers: Vec<Value> = sqlx::query_scalar(
+        "SELECT json_object('id',id,'name',name,'priority',priority,'last_seen_at',last_seen_at,
+            'enabled',json(iif(enabled,'true','false')),
+            'online',json(iif(enabled AND last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z','now','-4 seconds'),'true','false')),
+            'agent_version',agent_version)
+         FROM agent WHERE ready AND id IN (
+            SELECT value FROM json_each(?1)
+            UNION ALL SELECT id FROM agent WHERE ?1 IS NULL AND ready
+         )
+         ORDER BY -priority,enrolled_at,id",
+    )
+    .bind(ids.map(Json))
+    .fetch_all(&app.db)
+    .await?;
     for server in &mut servers {
-        let inventory = server["id"]
+        let id = server["id"]
             .as_str()
-            .and_then(|id| Uuid::parse_str(id).ok())
-            .and_then(|id| app.gateway.inventory(id));
+            .and_then(|id| Uuid::parse_str(id).ok());
+        let inventory = id.and_then(|id| app.gateway.inventory(id));
+        let live = id.and_then(|id| hosts.get(&id));
+        let online = live.is_some() && server["online"] == true;
+        let host = live
+            .and_then(Option::as_deref)
+            .map_or(&Value::Null, |sample| &sample["host"]);
+        server["online"] = json!(online);
+        server["cpu"] = host["cpu"].clone();
+        server["memory"] = host["memory"].clone();
+        server["uptime_seconds"] = if online {
+            host["uptime_seconds"].clone()
+        } else {
+            Value::Null
+        };
+        server["network_rates"] = if online {
+            network_rates(&host["network"])
+        } else {
+            Value::Null
+        };
+        if include_storage {
+            server["ip_address"] = host["addresses"][0]["address"].clone();
+            server["load"] = if online {
+                host["load"].clone()
+            } else {
+                Value::Null
+            };
+            server["storage"] = storage_summary(&host["filesystems"]);
+        }
         server["host"] = inventory
             .as_ref()
             .map_or(Value::Null, |value| value.data["docker_host"].clone());
@@ -301,6 +357,45 @@ async fn server_rows(
         );
     }
     Ok(servers)
+}
+
+fn network_rates(network: &Value) -> Value {
+    let Some(links) = network.as_array() else {
+        return Value::Null;
+    };
+    let eligible = links.iter().filter(|link| {
+        charts::bandwidth_interface(link)
+            && link["received"].as_u64().is_some_and(|bytes| bytes > 0)
+            && link["transmitted"].as_u64().is_some_and(|bytes| bytes > 0)
+    });
+    json!({
+        "receive_rate":charts::sum_rates(eligible.clone(), "receive_rate"),
+        "transmit_rate":charts::sum_rates(eligible, "transmit_rate")
+    })
+}
+
+fn storage_summary(filesystems: &Value) -> Value {
+    let Some(disks) = filesystems.as_array().filter(|disks| !disks.is_empty()) else {
+        return Value::Null;
+    };
+    let sum = |field: &str| {
+        disks
+            .iter()
+            .filter_map(|disk| disk[field].as_u64().map(u128::from))
+            .reduce(|total, bytes| total + bytes)
+            .map(|total| {
+                serde_json::Number::from_u128(total).unwrap_or_else(|| {
+                    serde_json::Number::from_f64(total as f64).expect("finite byte count")
+                })
+            })
+    };
+    json!({
+        "path":(disks.len() == 1).then(|| &disks[0]["path"]),
+        "disks":disks.len(),
+        "used":sum("used"),
+        "capacity":sum("capacity"),
+        "available":sum("available"),
+    })
 }
 
 async fn server_detail(
@@ -422,44 +517,35 @@ async fn docker(app: &App, requested: Option<Uuid>) -> Result<Value, Problem> {
 }
 
 async fn docker_detail(app: &App, agent: Uuid) -> Result<Value, Problem> {
-    let mut containers = container_list(app, Some(agent), None).await?;
+    let inventory = app.gateway.inventory(agent);
+    let mut servers = container_servers(&app.db, &[agent]).await?;
+    let server = servers.pop();
+    let mut containers = container_rows(server.iter().zip(inventory.as_deref()), None);
     let limited = containers.len() > 500;
     containers.truncate(500);
-    let inventory = app.gateway.inventory(agent);
     Ok(json!({
         "containers":containers,"limited":limited,"controls":app.gateway.controls(agent),
         "recreate":app.gateway.recreate(agent),"remove":app.gateway.remove_containers(agent),
         "prune":app.gateway.can_prune(agent),
         "auto_updates":settings::auto_updates(&app.db, agent).await?,
-        "docker_summary":docker_summary(app, agent, inventory.as_deref()).await?,
+        "docker_summary":docker_summary(server.as_ref(), inventory.as_deref()),
         "docker_inventory_revision":inventory.map(|value| value.resource_revision),
     }))
 }
 
-async fn docker_summary(
-    app: &App,
-    agent: Uuid,
-    inventory: Option<&crate::gateway::LiveInventory>,
-) -> Result<Value, sqlx::Error> {
-    let containers = inventory.map(|inventory| &inventory.data["containers"]);
-    let (updates, updates_checked_at): (Option<i64>, Option<String>) = sqlx::query_as(
-        "SELECT CASE WHEN ?2 IS NOT NULL THEN (
-            SELECT count(*) FROM json_each(?2) c
-            JOIN image_update u ON u.agent_id=?1 AND u.docker_id=c.value->>'id'
-                AND u.reference=c.value->>'image' AND u.checked_at>=unixepoch()-900
-        ) END, strftime('%Y-%m-%dT%H:%M:%SZ',a.last_image_check_at,'unixepoch')
-        FROM agent a WHERE a.id=?1",
-    )
-    .bind(agent.hyphenated())
-    .bind(containers.map(sqlx::types::Json))
-    .fetch_optional(&app.db)
-    .await?
-    .unwrap_or_default();
+fn docker_summary(server: Option<&ContainerServer>, inventory: Option<&LiveInventory>) -> Value {
+    let updates_checked_at = server.and_then(|server| server.updates_checked_at.as_ref());
     if inventory.is_none() && updates_checked_at.is_none() {
-        return Ok(Value::Null);
+        return Value::Null;
     }
-    let items = containers.and_then(Value::as_array);
-    Ok(json!({
+    let items = inventory.and_then(|inventory| inventory.data["containers"].as_array());
+    let updates = server.zip(items).map(|(server, items)| {
+        items
+            .iter()
+            .filter(|item| server.image_update(item))
+            .count()
+    });
+    json!({
         "images":inventory.map(|inventory| &inventory.data["resources"]["images_usage"]),
         "volumes":inventory.map(|inventory| &inventory.data["resources"]["volumes_usage"]),
         "running":items.map(|items| items.iter().filter(|item| item["state"] == "running").count()),
@@ -467,7 +553,99 @@ async fn docker_summary(
         "total":items.map(Vec::len),
         "updates":updates,
         "updates_checked_at":updates_checked_at,
-    }))
+    })
+}
+
+#[derive(sqlx::FromRow)]
+struct ContainerServer {
+    id: Hyphenated,
+    name: String,
+    fresh: bool,
+    updates_checked_at: Option<String>,
+    updates: Json<HashMap<String, String>>,
+}
+
+impl ContainerServer {
+    fn id(&self) -> Uuid {
+        self.id.into_uuid()
+    }
+
+    fn image_update(&self, item: &Value) -> bool {
+        item["id"]
+            .as_str()
+            .and_then(|id| self.updates.get(id))
+            .is_some_and(|reference| item["image"].as_str() == Some(reference.as_str()))
+    }
+}
+
+async fn container_servers(
+    db: &sqlx::SqlitePool,
+    ids: &[Uuid],
+) -> Result<Vec<ContainerServer>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Inventory stays in the gateway. Read only the metadata owned by the database.
+    sqlx::query_as(
+        "SELECT a.id,a.name,
+            a.enabled AND coalesce(a.last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z','now','-4 seconds'),false) AS fresh,
+            strftime('%Y-%m-%dT%H:%M:%SZ',a.last_image_check_at,'unixepoch') AS updates_checked_at,
+            (SELECT json_group_object(u.docker_id,u.reference) FROM image_update u
+             WHERE u.agent_id=a.id AND u.checked_at>=unixepoch()-900) AS updates
+         FROM agent a WHERE a.ready AND a.id IN (SELECT value FROM json_each(?1))",
+    )
+    .bind(Json(ids))
+    .fetch_all(db)
+    .await
+}
+
+fn container_rows<'a>(
+    sources: impl IntoIterator<Item = (&'a ContainerServer, &'a LiveInventory)>,
+    container: Option<&str>,
+) -> Vec<Value> {
+    let mut rows: Vec<_> = sources
+        .into_iter()
+        .flat_map(|(server, inventory)| {
+            inventory.data["containers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(move |item| container.is_none_or(|id| item["id"] == id))
+                .map(move |item| (server, item))
+        })
+        .collect();
+    let compare = |(a, left): &(&ContainerServer, &Value),
+                   (b, right): &(&ContainerServer, &Value)| {
+        (
+            a.name.as_str(),
+            left["name"].as_str(),
+            a.id(),
+            left["id"].as_str(),
+        )
+            .cmp(&(
+                b.name.as_str(),
+                right["name"].as_str(),
+                b.id(),
+                right["id"].as_str(),
+            ))
+    };
+    // Keep one extra row so clients can tell whether the 500-row list was truncated.
+    const LIMIT: usize = 501;
+    if rows.len() > LIMIT {
+        rows.select_nth_unstable_by(LIMIT, compare);
+        rows.truncate(LIMIT);
+    }
+    rows.sort_unstable_by(compare);
+    rows.into_iter()
+        .map(|(server, item)| {
+            let mut row = item.clone();
+            row["agent"] = json!(server.id());
+            row["server_name"] = json!(server.name);
+            row["image_update"] = json!(server.image_update(item));
+            row["fresh"] = json!(server.fresh);
+            row
+        })
+        .collect()
 }
 
 async fn container_list(
@@ -475,25 +653,23 @@ async fn container_list(
     agent: Option<Uuid>,
     container: Option<&str>,
 ) -> Result<Vec<Value>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT json_set(c.value,'$.agent',a.id,'$.server_name',a.name,
-            '$.image_update',json(iif(u.docker_id IS NOT NULL,'true','false')),
-            '$.fresh',json(iif(a.enabled
-                AND a.last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-4 seconds'),'true','false')))
-        FROM agent a JOIN json_each(?1) live ON live.key=a.id CROSS JOIN json_each(live.value) c
-        LEFT JOIN image_update u ON u.agent_id=a.id AND u.docker_id=c.value->>'id'
-            AND u.reference=c.value->>'image' AND u.checked_at>=unixepoch()-900
-        WHERE a.ready AND a.id IN (
-            SELECT ?2 WHERE ?2 IS NOT NULL
-            UNION ALL SELECT id FROM agent WHERE ?2 IS NULL AND ready
-        ) AND (?3 IS NULL OR c.value->>'id'=?3)
-        ORDER BY a.name,c.value->>'name',a.id,c.value->>'id' LIMIT 501",
-    )
-    .bind(app.gateway.container_lists(agent))
-    .bind(agent.map(|id| id.hyphenated()))
-    .bind(container)
-    .fetch_all(&app.db)
-    .await
+    let inventories: HashMap<_, _> = match agent {
+        Some(id) => app
+            .gateway
+            .inventory(id)
+            .map(|value| (id, value))
+            .into_iter()
+            .collect(),
+        None => app.gateway.inventories().into_iter().collect(),
+    };
+    let ids: Vec<_> = inventories.keys().copied().collect();
+    let servers = container_servers(&app.db, &ids).await?;
+    Ok(container_rows(
+        servers
+            .iter()
+            .filter_map(|server| Some((server, inventories.get(&server.id())?.as_ref()))),
+        container,
+    ))
 }
 
 async fn containers(
@@ -641,4 +817,75 @@ async fn probe_history(app: &App, probe: Uuid) -> Result<Vec<Value>, sqlx::Error
     .bind(probe.hyphenated())
     .fetch_all(&app.db)
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shared_snapshot_is_released_with_the_last_subscription() {
+        let registry = LiveSnapshots::default();
+        let first = registry.subscribe(View::Docker { agent: None });
+        let second = registry.subscribe(View::Docker { agent: None });
+        let other = registry.subscribe(View::Docker {
+            agent: Some(Uuid::nil()),
+        });
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &other));
+        let frame: Arc<str> = "{}".into();
+        *first.last.lock().await = Some((Instant::now(), frame.clone()));
+
+        drop(first);
+        assert_eq!(Arc::strong_count(&frame), 2);
+        drop(second);
+        assert_eq!(Arc::strong_count(&frame), 1);
+        let replacement = registry.subscribe(View::Docker { agent: None });
+        assert!(replacement.last.lock().await.is_none());
+        assert_eq!(registry.views.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn docker_snapshot_matches_only_current_image_checks() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+        let agent = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO agent (id,name,token_hash,ready,last_seen_at,last_image_check_at)
+             VALUES (?1,'Fixture',X'01',true,strftime('%Y-%m-%dT%H:%M:%f000Z','now'),unixepoch())",
+        )
+        .bind(agent.hyphenated())
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO image_update (agent_id,docker_id,reference,checked_at)
+             VALUES (?1,'same','redis:8',unixepoch()),
+                    (?1,'changed','redis:7',unixepoch()),
+                    (?1,'expired','redis:8',unixepoch()-901)",
+        )
+        .bind(agent.hyphenated())
+        .execute(&db)
+        .await
+        .unwrap();
+        let servers = container_servers(&db, &[agent]).await.unwrap();
+        let inventory = LiveInventory {
+            data: json!({"containers":[
+                {"id":"same","name":"redis1","image":"redis:8","state":"running"},
+                {"id":"changed","name":"redis2","image":"redis:8","state":"running"},
+                {"id":"expired","name":"redis3","image":"redis:8","state":"exited"}
+            ]}),
+            resource_revision: Uuid::new_v4(),
+        };
+        let rows = container_rows(servers.iter().map(|server| (server, &inventory)), None);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["fresh"], true);
+        assert_eq!(rows[0]["image_update"], true);
+        assert_eq!(rows[1]["image_update"], false);
+        assert_eq!(rows[2]["image_update"], false);
+        let summary = docker_summary(servers.first(), Some(&inventory));
+        assert_eq!(summary["running"], 2);
+        assert_eq!(summary["updates"], 1);
+        assert!(summary["updates_checked_at"].is_string());
+    }
 }

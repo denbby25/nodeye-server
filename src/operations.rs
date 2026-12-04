@@ -211,24 +211,46 @@ pub(crate) async fn operation_status(app: &App, ids: Vec<Uuid>) -> Result<Value,
     if ids.len() > 24 {
         return Err(Problem::INVALID);
     }
-    let statuses: Vec<Value> = sqlx::query_scalar(
-        "SELECT json_object('id',o.id,'state',o.state,'progress',o.progress,'message',o.message,
-            'confirmed',json(iif(o.state='succeeded' AND live.key IS NOT NULL
-                AND a.last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-4 seconds')
-                AND CASE WHEN o.action='pull_image' THEN true WHEN o.action='stop' THEN NOT EXISTS (
-                    SELECT 1 FROM json_each(live.value) c WHERE c.value->>'id'=o.docker_id
-                        AND c.value->>'state' IN ('running','paused','restarting','starting')
-                ) WHEN o.action='remove' THEN NOT EXISTS (
-                    SELECT 1 FROM json_each(live.value) c WHERE c.value->>'id'=o.docker_id
-                ) ELSE EXISTS (
-                    SELECT 1 FROM json_each(live.value) c
-                    WHERE c.value->>'id'=coalesce(o.replacement_id,o.docker_id) AND (o.automatic OR c.value->>'state'='running')
-                ) END, 'true','false')))
+    let mut statuses: Vec<(Value, Hyphenated, String, String, bool, bool)> = sqlx::query_as(
+        "SELECT json_object('id',o.id,'state',o.state,'progress',o.progress,'message',o.message),
+            o.agent_id,o.action,
+            CASE WHEN o.action IN ('stop','remove') THEN o.docker_id ELSE coalesce(o.replacement_id,o.docker_id) END,
+            o.automatic,
+            coalesce(a.last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z','now','-4 seconds'),false)
          FROM container_operation o JOIN agent a ON a.id=o.agent_id
-         LEFT JOIN json_each(?2) live ON live.key=a.id
-         WHERE a.ready AND o.id IN (SELECT value FROM json_each(?1))"
-    ).bind(json!(ids)).bind(app.gateway.container_lists(None)).fetch_all(&app.db).await?;
-    Ok(json!(statuses))
+         WHERE a.ready AND o.id IN (SELECT value FROM json_each(?1))",
+    )
+    .bind(json!(ids))
+    .fetch_all(&app.db)
+    .await?;
+    for (status, agent, action, container, automatic, fresh) in &mut statuses {
+        let confirmed = *fresh
+            && status["state"] == "succeeded"
+            && app
+                .gateway
+                .inventory(agent.into_uuid())
+                .is_some_and(|inventory| {
+                    let items = inventory.data["containers"]
+                        .as_array()
+                        .map_or(&[][..], Vec::as_slice);
+                    let mut matching = items.iter().filter(|item| item["id"] == container.as_str());
+                    match action.as_str() {
+                        "pull_image" => true,
+                        "stop" => !matching.any(|item| {
+                            matches!(
+                                item["state"].as_str(),
+                                Some("running" | "paused" | "restarting" | "starting")
+                            )
+                        }),
+                        "remove" => matching.next().is_none(),
+                        _ => matching.any(|item| *automatic || item["state"] == "running"),
+                    }
+                });
+        status["confirmed"] = json!(confirmed);
+    }
+    Ok(Value::Array(
+        statuses.into_iter().map(|(status, ..)| status).collect(),
+    ))
 }
 
 pub(crate) async fn record_result(
