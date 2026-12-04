@@ -132,7 +132,7 @@ pub(super) async fn snapshot(app: &App, view: &View) -> Result<Value, Problem> {
     let time_zone = settings::time_zone(&app.db).await?;
     let display_zone = time_zone.parse().unwrap_or(Tz::UTC);
     let mut data = match view {
-        View::Overview => overview(app, display_zone, false).await,
+        View::Overview => overview(app, display_zone).await,
         View::Servers {
             agent,
             interface,
@@ -188,11 +188,7 @@ pub(super) async fn snapshot(app: &App, view: &View) -> Result<Value, Problem> {
     Ok(data)
 }
 
-pub(super) async fn overview(
-    app: &App,
-    zone: Tz,
-    include_storage: bool,
-) -> Result<Value, Problem> {
+async fn overview(app: &App, zone: Tz) -> Result<Value, Problem> {
     let online = app.gateway.online().into_iter().collect::<Vec<_>>();
     let mut counts: Value = sqlx::query_scalar(
         "SELECT json_object(
@@ -215,7 +211,7 @@ pub(super) async fn overview(
             FROM (SELECT *, coalesce(agent_id IN (SELECT value FROM json_each(?2)),false) AS connected FROM uptime_probe)
         ) checks"
     ).bind(json!(online)).bind(json!(app.gateway.uptime_agents())).fetch_one(&app.db).await?;
-    let servers = server_rows(app, include_storage, None).await?;
+    let servers = server_rows(app, false, None).await?;
     counts["containers"] = json!(
         servers
             .iter()
