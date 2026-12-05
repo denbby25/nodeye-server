@@ -133,7 +133,6 @@ struct Cursor(DateTime<Utc>, i64);
 struct Entry {
     id: i64,
     created_at: DateTime<Utc>,
-    actor: String,
     action: String,
     module: String,
     ip_address: Option<String>,
@@ -174,7 +173,7 @@ pub async fn list(db: &SqlitePool, filters: Filters) -> Result<Value, Problem> {
     }
     let cursor = filters.after.as_deref().map(decode_cursor).transpose()?;
     let mut query = QueryBuilder::<Sqlite>::new(
-        "SELECT id, created_at, actor, action, module, ip_address FROM audit_event WHERE 1=1",
+        "SELECT id, created_at, action, module, ip_address FROM audit_event WHERE 1=1",
     );
     if let Some(module) = filters.module {
         query.push(" AND module=").push_bind(module.name());
@@ -226,15 +225,12 @@ pub async fn list(db: &SqlitePool, filters: Filters) -> Result<Value, Problem> {
     });
     let entries: Vec<_> = rows
         .into_iter()
-        .map(|mut entry| {
-            if let Some(initial) = entry.action.get_mut(..1) {
-                initial.make_ascii_lowercase();
-            }
+        .map(|entry| {
             json!({
                 "id": entry.id.to_string(),
                 "created_at": entry.created_at,
                 "timestamp": time_zone::display(entry.created_at, parsed_zone),
-                "action": format!("{} {}", entry.actor, entry.action),
+                "action": entry.action,
                 "module": entry.module,
                 "ip_address": entry.ip_address,
             })
@@ -392,7 +388,7 @@ mod tests {
         let entries = first["entries"].as_array().unwrap();
         assert_eq!(entries.len(), PAGE_SIZE);
         assert_eq!(entries[0]["timestamp"], "2026-11-24 17:00:59");
-        assert_eq!(entries[0]["action"], "Élodie logged in");
+        assert_eq!(entries[0]["action"], "Logged in");
         assert_eq!(entries[0]["ip_address"], "2001:db8::2");
         assert_eq!(entries[0]["created_at"], "2026-11-24T09:00:59.500Z");
 
@@ -458,7 +454,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result["entries"].as_array().unwrap().len(), 1);
-        assert_eq!(result["entries"][0]["action"], "Élodie newer record");
+        assert_eq!(result["entries"][0]["action"], "Newer record");
         assert!(result["entries"][0]["ip_address"].is_null());
     }
 
@@ -487,8 +483,8 @@ mod tests {
         .unwrap();
         let entries = result["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0]["action"], "Administrator second occurrence");
-        assert_eq!(entries[1]["action"], "Administrator first occurrence");
+        assert_eq!(entries[0]["action"], "Second occurrence");
+        assert_eq!(entries[1]["action"], "First occurrence");
 
         let skipped = list(&db, filters(json!({"from": "2026-03-08T02:30"})))
             .await

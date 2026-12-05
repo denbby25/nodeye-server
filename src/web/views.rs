@@ -73,7 +73,7 @@ enum ServerStatus {
 }
 
 #[derive(Deserialize, Serialize)]
-struct ServerCursor(i64, String, Uuid);
+struct ServerCursor(i32, i64, String, Uuid);
 
 const SNAPSHOT_REUSE: Duration = Duration::from_millis(900);
 const MAX_CACHED_SNAPSHOT_BYTES: usize = 512 * 1024;
@@ -244,37 +244,39 @@ async fn server_page(app: &App, page: &ServerList) -> Result<Value, Problem> {
         .trim()
         .to_lowercase();
     let host_matches = (!search.is_empty()).then(|| app.gateway.hosts_matching(&search));
-    let online = matches!(
-        page.status,
-        Some(ServerStatus::Online | ServerStatus::Offline)
-    )
-    .then(|| app.gateway.online());
+    let online = app.gateway.online();
     let status = page.status.as_ref().map(|value| match value {
         ServerStatus::Online => "online",
         ServerStatus::Offline => "offline",
         ServerStatus::Paused => "paused",
         ServerStatus::Pending => "pending",
     });
-    let mut keys: Vec<(i64, String, Hyphenated)> = sqlx::query_as(
-        "SELECT -priority,enrolled_at,id FROM agent
-         WHERE ready AND (?1 IS NULL OR (-priority,enrolled_at,id)>(?1,?2,?3))
-           AND (?4='' OR instr(lower(name),?4)>0
-                OR id IN (SELECT value FROM json_each(?5)))
-           AND (?6 IS NULL OR ?6=CASE
+    let mut keys: Vec<(i32, i64, String, Hyphenated)> = sqlx::query_as(
+        "WITH candidates AS (
+            SELECT -priority AS sort_priority,enrolled_at,id,CASE
                 WHEN NOT enabled THEN 'paused'
                 WHEN last_seen_at IS NULL THEN 'pending'
                 WHEN last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-4 seconds')
                     AND id IN (SELECT value FROM json_each(?7)) THEN 'online'
-                ELSE 'offline' END)
-         ORDER BY -priority,enrolled_at,id LIMIT ?8",
+                ELSE 'offline' END AS status
+            FROM agent WHERE ready AND (?5='' OR instr(lower(name),?5)>0
+                OR id IN (SELECT value FROM json_each(?6)))
+         ), ranked AS (
+            SELECT status<>'offline' AS rank,sort_priority,enrolled_at,id
+            FROM candidates WHERE ?8 IS NULL OR status=?8
+         )
+         SELECT rank,sort_priority,enrolled_at,id FROM ranked
+         WHERE ?1 IS NULL OR (rank,sort_priority,enrolled_at,id)>(?1,?2,?3,?4)
+         ORDER BY rank,sort_priority,enrolled_at,id LIMIT ?9",
     )
     .bind(after.as_ref().map(|cursor| cursor.0))
-    .bind(after.as_ref().map(|cursor| &cursor.1))
-    .bind(after.as_ref().map(|cursor| cursor.2.hyphenated()))
+    .bind(after.as_ref().map(|cursor| cursor.1))
+    .bind(after.as_ref().map(|cursor| &cursor.2))
+    .bind(after.as_ref().map(|cursor| cursor.3.hyphenated()))
     .bind(search)
     .bind(json!(host_matches))
-    .bind(status)
     .bind(json!(online))
+    .bind(status)
     .bind((SERVER_PAGE_SIZE + 1) as i64)
     .fetch_all(&app.db)
     .await?;
@@ -283,15 +285,18 @@ async fn server_page(app: &App, page: &ServerList) -> Result<Value, Problem> {
     let next = keys
         .last()
         .filter(|_| has_next)
-        .map(|(priority, enrolled, id)| {
-            let cursor = ServerCursor(*priority, enrolled.clone(), id.into_uuid());
+        .map(|(rank, priority, enrolled, id)| {
+            let cursor = ServerCursor(*rank, *priority, enrolled.clone(), id.into_uuid());
             URL_SAFE_NO_PAD.encode(json!(cursor).to_string())
         });
-    let ids: Vec<_> = keys.into_iter().map(|(_, _, id)| id.into_uuid()).collect();
+    let ids: Vec<_> = keys
+        .into_iter()
+        .map(|(_, _, _, id)| id.into_uuid())
+        .collect();
     Ok(json!({"servers":server_rows(app, true, Some(&ids)).await?, "next_cursor":next}))
 }
 
-async fn server_rows(
+pub(super) async fn server_rows(
     app: &App,
     include_storage: bool,
     ids: Option<&[Uuid]>,
@@ -309,7 +314,7 @@ async fn server_rows(
             SELECT value FROM json_each(?1)
             UNION ALL SELECT id FROM agent WHERE ?1 IS NULL AND ready
          )
-         ORDER BY -priority,enrolled_at,id",
+         ORDER BY (SELECT key FROM json_each(?1) WHERE value=agent.id),-priority,enrolled_at,id",
     )
     .bind(ids.map(Json))
     .fetch_all(&app.db)

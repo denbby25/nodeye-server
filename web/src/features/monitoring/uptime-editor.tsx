@@ -654,7 +654,7 @@ export function MonitorEditor({
                   type='number'
                   min={10}
                   max={3600}
-                  defaultValue={probe?.interval_seconds ?? 30}
+                  defaultValue={probe?.interval_seconds ?? 60}
                   required
                 />
                 {!['manual', 'group', 'push'].includes(kind) && (

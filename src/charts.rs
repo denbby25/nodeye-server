@@ -133,7 +133,7 @@ pub fn frame(sample: &Value, logical_cpus: Option<u32>) -> Value {
         .collect();
     json!({
         "time": sample["observed_at"],
-        "cpu": host["cpu"], "memory": host["memory"], "disk": root,
+        "cpu": host["cpu"], "memory": host["memory"], "swap": host["swap"], "disk": root,
         "disk_io": host["root_disk"], "load": host["load"],
         "network": network, "bandwidth": bandwidth, "containers": containers,
         "docker_available":sample["docker_available"]

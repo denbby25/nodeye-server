@@ -1,4 +1,5 @@
 mod views;
+mod widget_snapshot;
 
 pub(crate) use views::LiveSnapshots;
 use views::{LiveView, View, server_options, snapshot};
@@ -123,6 +124,7 @@ enum Command {
     Subscribe {
         view: View,
     },
+    WidgetSnapshot,
     AlertNotifications {
         after: Option<String>,
         agent: Option<Uuid>,
@@ -243,6 +245,7 @@ impl Command {
     fn name(&self) -> &'static str {
         match self {
             Self::Subscribe { .. } => "subscribe",
+            Self::WidgetSnapshot => "widget_snapshot",
             Self::AlertNotifications { .. } => "alert_notifications",
             Self::SaveDockerFavorite { .. } => "save_docker_favorite",
             Self::ChartHistory { .. } => "chart_history",
@@ -531,6 +534,7 @@ async fn execute(
             connection.view = Some((request.id, app.live_snapshots.subscribe(view)));
             Ok(data)
         }
+        Command::WidgetSnapshot => widget_snapshot::read(app).await,
         Command::AlertNotifications {
             after,
             agent,

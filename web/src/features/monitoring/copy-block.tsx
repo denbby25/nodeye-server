@@ -1,7 +1,8 @@
 import { useRef, useState } from 'react'
-import { Copy } from 'lucide-react'
+import { Check, Copy } from 'lucide-react'
 import { notify } from '@/lib/notifications'
 import { cn } from '@/lib/utils'
+import { useCopyFeedback } from '@/hooks/use-copy-feedback'
 import { ActionButton, IconButton } from '@/components/action-button'
 
 export function CopyBlock({
@@ -15,6 +16,7 @@ export function CopyBlock({
 }) {
   const block = useRef<HTMLPreElement>(null)
   const [busy, setBusy] = useState(false)
+  const { copied, markCopied } = useCopyFeedback()
   async function copy() {
     setBusy(true)
     try {
@@ -36,7 +38,7 @@ export function CopyBlock({
         }
         selection.removeAllRanges()
       }
-      notify.success('Copied to clipboard.')
+      markCopied()
     } catch (error) {
       notify.error(error)
     } finally {
@@ -45,11 +47,14 @@ export function CopyBlock({
   }
   return (
     <div className='grid min-w-0 gap-2'>
+      <span role='status' className='sr-only'>
+        {copied ? 'Copied to clipboard.' : ''}
+      </span>
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <span className='text-sm font-medium'>{title}</span>
         {!code && (
           <ActionButton
-            icon={Copy}
+            icon={copied ? Check : Copy}
             type='button'
             variant='outline'
             size='sm'
@@ -83,7 +88,7 @@ export function CopyBlock({
         {code && (
           <IconButton
             label={`Copy ${title}`}
-            icon={Copy}
+            icon={copied ? Check : Copy}
             variant='outline'
             className='me-1 mt-1 size-8 self-start dark:bg-muted dark:hover:bg-accent'
             loading={busy}
