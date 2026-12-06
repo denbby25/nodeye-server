@@ -3,7 +3,7 @@ use std::{fmt::Write, net::SocketAddr, time::Duration};
 use axum::{
     Json, Router,
     extract::{ConnectInfo, DefaultBodyLimit, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     routing::put,
 };
 use chrono::Utc;
@@ -41,7 +41,7 @@ async fn add(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(input): Json<DeviceInput>,
-) -> Result<StatusCode, Problem> {
+) -> Result<(StatusCode, HeaderMap), Problem> {
     set_device(&app, &client, peer, &headers, input, true).await
 }
 
@@ -51,7 +51,7 @@ async fn remove(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(input): Json<DeviceInput>,
-) -> Result<StatusCode, Problem> {
+) -> Result<(StatusCode, HeaderMap), Problem> {
     set_device(&app, &client, peer, &headers, input, false).await
 }
 
@@ -62,7 +62,7 @@ async fn set_device(
     headers: &HeaderMap,
     input: DeviceInput,
     enabled: bool,
-) -> Result<StatusCode, Problem> {
+) -> Result<(StatusCode, HeaderMap), Problem> {
     let session = auth::credential(app, headers).ok_or(Problem::UNAUTHORIZED)?;
     auth::operator(&app.db, &session)
         .await?
@@ -101,7 +101,16 @@ async fn set_device(
         .await
         .map_err(|_| Problem::UNAVAILABLE)?;
     match response.status() {
-        StatusCode::NO_CONTENT => Ok(StatusCode::NO_CONTENT),
+        StatusCode::NO_CONTENT => {
+            let mut headers = HeaderMap::new();
+            if enabled {
+                headers.insert(
+                    "x-nodeye-notification-scope",
+                    HeaderValue::try_from(id.to_string()).map_err(|_| Problem::UNAVAILABLE)?,
+                );
+            }
+            Ok((StatusCode::NO_CONTENT, headers))
+        }
         StatusCode::TOO_MANY_REQUESTS => Err(Problem::LIMITED),
         StatusCode::GONE => Err(Problem::FORBIDDEN),
         StatusCode::CONFLICT => Err(Problem(
