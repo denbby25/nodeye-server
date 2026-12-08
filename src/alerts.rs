@@ -24,21 +24,30 @@ const RECOVERY_CHECKS: u8 = 2;
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     uptime: Option<bool>,
+    #[serde(default = "default_true")]
     server_offline: bool,
     cpu: Threshold,
     memory: Threshold,
     storage: Threshold,
     swap: Threshold,
+    #[serde(default = "default_true")]
     container_unhealthy: bool,
+    #[serde(default = "default_true")]
     container_restart: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Threshold {
+    #[serde(default = "default_true")]
     enabled: bool,
     threshold: u8,
 }
@@ -48,7 +57,12 @@ pub async fn settings<'db>(db: impl SqliteExecutor<'db>) -> Result<Option<Settin
         sqlx::query_scalar("SELECT alert_settings FROM local_instance")
             .fetch_optional(db)
             .await?;
-    Ok(value.map(|value| value.0))
+    Ok(value.map(|value| {
+        let mut settings = value.0;
+        // Uptime alerts are enabled unless the stored settings explicitly opt out.
+        settings.uptime.get_or_insert(true);
+        settings
+    }))
 }
 
 pub async fn save(
@@ -64,13 +78,13 @@ pub async fn save(
     }
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     if value.uptime.is_none() {
-        // Settings clients that omit this option keep the existing opt-in.
+        // Settings clients that omit this option keep the stored value; an unset
+        // value means uptime alerts stay enabled.
         value.uptime = sqlx::query_scalar("SELECT alert_settings->>'uptime' FROM local_instance")
             .fetch_optional(&mut *tx)
             .await?
             .flatten();
     }
-    value.uptime = value.uptime.filter(|enabled| *enabled);
     let encoded = Json(&value);
     let changed =
         sqlx::query("UPDATE local_instance SET alert_settings=?1 WHERE alert_settings<>?1")
@@ -855,28 +869,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn saving_legacy_settings_preserves_the_uptime_opt_in() {
+    async fn uptime_alerts_default_to_enabled_and_keep_an_opt_out() {
         let db = database().await;
         let actor = Actor {
             name: "Operator",
             ip_address: None,
         };
-        let mut update = settings(&db).await.unwrap().unwrap();
-        assert_eq!(update.uptime, None);
-        update.uptime = Some(true);
-        save(&db, actor, update).await.unwrap();
+        let update = settings(&db).await.unwrap().unwrap();
+        assert_eq!(update.uptime, Some(true));
 
         let mut update = settings(&db).await.unwrap().unwrap();
         update.uptime = None;
         update.server_offline = false;
         save(&db, actor, update).await.unwrap();
 
-        let mut update = settings(&db).await.unwrap().unwrap();
+        let update = settings(&db).await.unwrap().unwrap();
         assert_eq!(update.uptime, Some(true));
         assert!(!update.server_offline);
+
+        let mut update = settings(&db).await.unwrap().unwrap();
         update.uptime = Some(false);
         save(&db, actor, update).await.unwrap();
-        assert_eq!(settings(&db).await.unwrap().unwrap().uptime, None);
+        assert_eq!(settings(&db).await.unwrap().unwrap().uptime, Some(false));
     }
 
     #[tokio::test]

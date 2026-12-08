@@ -516,7 +516,7 @@ async fn record_alerts(
     }
     let zone: Option<String> = sqlx::query_scalar(
         "SELECT time_zone FROM local_instance
-         WHERE alert_settings->>'enabled' AND alert_settings->>'uptime'",
+         WHERE alert_settings->>'enabled' AND COALESCE(alert_settings->>'uptime', 1)",
     )
     .fetch_optional(&mut **tx)
     .await?;
@@ -701,7 +701,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_assigned_agents_report_and_uptime_alerts_require_opt_in() {
+    async fn only_assigned_agents_report_and_uptime_alerts_follow_settings() {
         let db = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -750,6 +750,13 @@ mod tests {
             probe.to_string()
         );
         assert!(assignments(&db, Uuid::new_v4()).await.unwrap().is_empty());
+
+        sqlx::query(
+            "UPDATE local_instance SET alert_settings=json_set(alert_settings,'$.uptime',json('false'))",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
 
         let now: DateTime<Utc> = "2026-01-02T00:00:10Z".parse().unwrap();
         let mut result = UptimeResult {
@@ -817,10 +824,12 @@ mod tests {
                 .unwrap();
             }
             if offset == 8 {
-                sqlx::query("UPDATE local_instance SET alert_settings=json_remove(alert_settings,'$.uptime')")
-                    .execute(&db)
-                    .await
-                    .unwrap();
+                sqlx::query(
+                    "UPDATE local_instance SET alert_settings=json_set(alert_settings,'$.uptime',json('false'))",
+                )
+                .execute(&db)
+                .await
+                .unwrap();
             }
         }
         assert_eq!(
@@ -903,6 +912,26 @@ mod tests {
                 "TLS certificate for Private check is back within limits (90 days remaining)",
                 "TLS certificate for Private check expires in 7 days",
             ]
+        );
+
+        sqlx::query(
+            "UPDATE local_instance SET alert_settings=json_remove(alert_settings,'$.uptime')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        for (latency, offset) in [(None, 21), (None, 22), (None, 23)] {
+            let observed = now + chrono::Duration::seconds(offset);
+            result.latency_ms = latency;
+            result.observed_millis = observed.timestamp_millis();
+            accept(&db, agent, result.clone(), observed).await.unwrap();
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM alert_event")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            8
         );
     }
 }

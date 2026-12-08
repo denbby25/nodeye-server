@@ -187,7 +187,7 @@ function SettingsForm({
     for (const { key } of usageRules) {
       value[key] = { ...value[key], threshold: Number(thresholds[key]) }
     }
-    if ((value.uptime ?? false) !== (initial.uptime ?? false)) {
+    if ((value.uptime ?? true) !== (initial.uptime ?? true)) {
       setConfirmation(value)
       return
     }
@@ -234,7 +234,7 @@ function SettingsForm({
           </Label>
           <Switch
             id='alert-enabled'
-            checked={settings.enabled}
+            checked={settings.enabled ?? true}
             disabled={busy}
             onCheckedChange={(enabled) =>
               setSettings((value) => ({ ...value, enabled }))
@@ -245,7 +245,7 @@ function SettingsForm({
         <ToggleRow
           id='alert-uptime'
           label='Uptime alerts'
-          checked={settings.uptime ?? false}
+          checked={settings.uptime ?? true}
           disabled={disabled}
           onChange={(uptime) => setSettings((value) => ({ ...value, uptime }))}
         />
@@ -262,7 +262,7 @@ function SettingsForm({
             <ToggleRow
               id='alert-offline'
               label='Server goes offline'
-              checked={settings.server_offline}
+              checked={settings.server_offline ?? true}
               disabled={disabled}
               onChange={(server_offline) =>
                 setSettings((value) => ({ ...value, server_offline }))
@@ -274,7 +274,7 @@ function SettingsForm({
                 <UsageRule
                   key={rule.key}
                   rule={rule}
-                  enabled={settings[rule.key].enabled}
+                  enabled={settings[rule.key].enabled ?? true}
                   threshold={thresholds[rule.key]}
                   thresholdId={thresholdId}
                   error={validate && !validThreshold(thresholds[rule.key])}
@@ -309,7 +309,7 @@ function SettingsForm({
             <ToggleRow
               id='alert-unhealthy'
               label='Container becomes unhealthy'
-              checked={settings.container_unhealthy}
+              checked={settings.container_unhealthy ?? true}
               disabled={disabled}
               onChange={(container_unhealthy) =>
                 setSettings((value) => ({ ...value, container_unhealthy }))
@@ -318,7 +318,7 @@ function SettingsForm({
             <ToggleRow
               id='alert-restart'
               label='Container restarts automatically'
-              checked={settings.container_restart}
+              checked={settings.container_restart ?? true}
               disabled={disabled}
               onChange={(container_restart) =>
                 setSettings((value) => ({ ...value, container_restart }))
