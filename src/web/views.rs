@@ -14,8 +14,15 @@ use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 use uuid::{Uuid, fmt::Hyphenated};
 
 use crate::{
-    App, alerts, auth::Problem, charts, enrollment, gateway::LiveInventory,
-    image_updates::RESULT_TTL_SECONDS, monitor, operations::exact_docker_id, settings,
+    App, alerts,
+    auth::Problem,
+    charts, enrollment,
+    gateway::LiveInventory,
+    image_updates::RESULT_TTL_SECONDS,
+    monitor,
+    operations::exact_docker_id,
+    settings,
+    uptime_heartbeat::{self, DETAIL_HEARTBEAT_SLOTS, HeartbeatCheck, LIST_HEARTBEAT_SLOTS},
 };
 
 #[derive(Deserialize, PartialEq)]
@@ -746,10 +753,6 @@ async fn uptime(app: &App, probe: Option<Uuid>, display_zone: Tz) -> Result<Valu
         'latency_ms',p.latency_ms,'last_checked_at',p.last_checked_at,'message',p.last_message,
         'certificate_days',p.certificate_days,'agent_id',p.agent_id,'agent_name',a.name,
         'maintenance',json(iif(p.maintenance,'true','false')),
-        'heartbeats',json((SELECT json_group_array(CASE WHEN pending THEN 'pending'
-            WHEN success THEN 'up' ELSE 'down' END) FROM (
-            SELECT pending,success FROM metrics.probe_result WHERE probe_id=p.id
-            ORDER BY observed_at DESC LIMIT 24))),
         'availability',(SELECT avg(success)*100 FROM metrics.probe_result WHERE probe_id=p.id AND NOT pending
             AND observed_at>strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-24 hours')))
         FROM uptime_probe p LEFT JOIN agent a ON a.id=p.agent_id ORDER BY p.name,p.id",
@@ -758,10 +761,42 @@ async fn uptime(app: &App, probe: Option<Uuid>, display_zone: Tz) -> Result<Valu
     .bind(json!(online))
     .fetch_all(&app.db)
     .await?;
+    let now = Utc::now();
+    let mut checks: HashMap<String, Vec<HeartbeatCheck>> = HashMap::new();
+    for row in uptime_heartbeat::candidates(&app.db, None, LIST_HEARTBEAT_SLOTS as i64).await? {
+        checks
+            .entry(row.probe_id.clone())
+            .or_default()
+            .push(row.into());
+    }
+    uptime_heartbeat::apply_heartbeats(&mut probes, &checks, now);
     for probe in &mut probes {
         probe["last_checked_timestamp"] =
             display_timestamp(&probe["last_checked_at"], display_zone);
     }
+    let heartbeat_slots = if let Some(id) = probe {
+        let checks: Vec<HeartbeatCheck> =
+            uptime_heartbeat::candidates(&app.db, Some(id), DETAIL_HEARTBEAT_SLOTS as i64)
+                .await?
+                .into_iter()
+                .map(HeartbeatCheck::from)
+                .collect();
+        let selected_id = json!(id);
+        probes
+            .iter()
+            .find(|item| item["id"] == selected_id)
+            .map(|selected| {
+                uptime_heartbeat::selected_heartbeat_slots(
+                    selected,
+                    &checks,
+                    now,
+                    DETAIL_HEARTBEAT_SLOTS,
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut push_url = None;
     let mut history = if let Some(id) = probe {
         if let Some((agent, token)) = sqlx::query_as::<_, (Hyphenated, String)>(
@@ -786,7 +821,7 @@ async fn uptime(app: &App, probe: Option<Uuid>, display_zone: Tz) -> Result<Valu
         Value::Null
     };
     Ok(
-        json!({"probes":probes,"history":history,"push_url":push_url,"uptime_events":events,"uptime_summary":summary,
+        json!({"probes":probes,"history":history,"heartbeat_slots":heartbeat_slots,"push_url":push_url,"uptime_events":events,"uptime_summary":summary,
             "server_options":server_options(app, Some(&online)).await?}),
     )
 }

@@ -1,8 +1,12 @@
-#![allow(dead_code)]
+use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use uuid::Uuid;
+
+pub(crate) const LIST_HEARTBEAT_SLOTS: usize = 24;
+pub(crate) const DETAIL_HEARTBEAT_SLOTS: usize = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HeartbeatStatus {
@@ -88,6 +92,77 @@ pub(crate) fn build_slots(
     slots
 }
 
+fn probe_anchor(probe: &Value) -> Option<DateTime<Utc>> {
+    probe["last_checked_at"]
+        .as_str()
+        .and_then(|anchor| anchor.parse().ok())
+}
+
+fn probe_builder_now(
+    probe: &Value,
+    anchor: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> DateTime<Utc> {
+    if probe["enabled"].as_bool().unwrap_or(true) {
+        now
+    } else {
+        anchor.unwrap_or(now)
+    }
+}
+
+pub(crate) fn apply_heartbeats(
+    probes: &mut [Value],
+    checks: &HashMap<String, Vec<HeartbeatCheck>>,
+    now: DateTime<Utc>,
+) {
+    for probe in probes {
+        let Some(id) = probe["id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        let anchor = probe_anchor(probe);
+        let slots = build_slots(
+            anchor,
+            probe["interval_seconds"].as_i64().unwrap_or(0),
+            LIST_HEARTBEAT_SLOTS,
+            probe_builder_now(probe, anchor, now),
+            checks.get(&id).map(Vec::as_slice).unwrap_or(&[]),
+        );
+        probe["heartbeats"] = Value::Array(
+            slots
+                .into_iter()
+                .map(|slot| match slot.status {
+                    Some(status) => json!(status.as_str()),
+                    None => Value::Null,
+                })
+                .collect(),
+        );
+    }
+}
+
+pub(crate) fn selected_heartbeat_slots(
+    probe: &Value,
+    checks: &[HeartbeatCheck],
+    now: DateTime<Utc>,
+    slot_count: usize,
+) -> Vec<Value> {
+    let anchor = probe_anchor(probe);
+    build_slots(
+        anchor,
+        probe["interval_seconds"].as_i64().unwrap_or(0),
+        slot_count,
+        probe_builder_now(probe, anchor, now),
+        checks,
+    )
+    .into_iter()
+    .map(|slot| {
+        json!({
+            "status": slot.status.map(HeartbeatStatus::as_str),
+            "observed_at": slot.observed_at,
+        })
+    })
+    .collect()
+}
+
 #[derive(Debug, sqlx::FromRow)]
 pub(crate) struct CandidateRow {
     pub probe_id: String,
@@ -145,6 +220,8 @@ ORDER BY probe_id, observed_at DESC",
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use serde_json::{Value, json};
+    use std::collections::HashMap;
 
     fn at(seconds: i64) -> DateTime<Utc> {
         Utc.timestamp_opt(1_700_000_000 + seconds, 0).unwrap()
@@ -367,5 +444,55 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn apply_heartbeats_marks_missed_tail() {
+        let anchor = at(0);
+        let mut probes = vec![json!({
+            "id": "probe",
+            "interval_seconds": 60,
+            "enabled": true,
+            "last_checked_at": anchor,
+        })];
+        let mut checks = HashMap::new();
+        checks.insert("probe".into(), vec![check(0, anchor, true, false)]);
+        apply_heartbeats(&mut probes, &checks, at(120));
+        let heartbeats = probes[0]["heartbeats"].as_array().unwrap();
+        assert_eq!(heartbeats.len(), 24);
+        assert_eq!(heartbeats[0], Value::Null);
+        assert_eq!(heartbeats[1], Value::Null);
+        assert_eq!(heartbeats[2], "up");
+        assert_eq!(heartbeats[3], Value::Null);
+    }
+
+    #[test]
+    fn apply_heartbeats_freezes_disabled_probes() {
+        let anchor = at(0);
+        let mut probes = vec![json!({
+            "id": "probe",
+            "interval_seconds": 60,
+            "enabled": false,
+            "last_checked_at": anchor,
+        })];
+        let mut checks = HashMap::new();
+        checks.insert("probe".into(), vec![check(0, anchor, true, false)]);
+        apply_heartbeats(&mut probes, &checks, at(120));
+        let heartbeats = probes[0]["heartbeats"].as_array().unwrap();
+        assert_eq!(heartbeats[0], "up");
+    }
+
+    #[test]
+    fn selected_heartbeat_slots_include_observed_at() {
+        let anchor = at(0);
+        let probe = json!({
+            "interval_seconds": 60,
+            "enabled": true,
+            "last_checked_at": anchor,
+        });
+        let slots = selected_heartbeat_slots(&probe, &[check(0, anchor, true, false)], at(0), 2);
+        assert_eq!(slots[0]["status"], "up");
+        assert_eq!(slots[0]["observed_at"], json!(anchor));
+        assert_eq!(slots[1]["status"], Value::Null);
     }
 }
