@@ -16,6 +16,7 @@ mod operations;
 mod prune;
 mod settings;
 mod time_zone;
+mod uptime_heartbeat;
 mod uptime_history;
 mod uptime_settings;
 mod web;
