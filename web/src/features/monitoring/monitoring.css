@@ -23,6 +23,7 @@
   --monitoring-memory: #118579;
   --monitoring-receive: #2475d7;
   --monitoring-transmit: #118579;
+  --monitoring-no-data: #cbd5e1;
 }
 
 .dark {
@@ -43,6 +44,7 @@
   --monitoring-memory: #54c8b7;
   --monitoring-receive: #6da8f5;
   --monitoring-transmit: #54c8b7;
+  --monitoring-no-data: #475569;
 }
 
 .monitoring-tone {

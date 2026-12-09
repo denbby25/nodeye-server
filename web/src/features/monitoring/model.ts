@@ -102,7 +102,7 @@ export type ProbeSummary = {
   latency_ms: number | null
 }
 export type Probe = ProbeSummary & {
-  heartbeats?: HeartbeatStatus[]
+  heartbeats?: (HeartbeatStatus | null)[]
   maintenance?: boolean
   kind: MonitorType
   settings: MonitorSettings | null
@@ -116,6 +116,10 @@ export type Probe = ProbeSummary & {
   availability: number | null
 }
 export type HeartbeatStatus = 'up' | 'down' | 'pending'
+export type HeartbeatSlot = {
+  status: HeartbeatStatus | null
+  observed_at?: string | null
+}
 export type UptimeEvent = {
   probe: string
   name: string
@@ -221,6 +225,7 @@ export type Snapshot = {
   remove?: boolean
   prune?: boolean
   probes?: Probe[]
+  heartbeat_slots?: HeartbeatSlot[]
   push_url?: string | null
   uptime_events?: UptimeEvent[]
   uptime_summary?: UptimeSummary | null

@@ -1828,6 +1828,20 @@ test('uptime list, detail, and monitor drawers fit narrow viewports', async ({
                   latency_ms: 10,
                 },
               ],
+              heartbeat_slots: Array.from({ length: 60 }, (_, index) => {
+                const status = (['up', 'down', 'pending', null] as const)[
+                  index % 4
+                ]
+                return {
+                  status,
+                  observed_at:
+                    status === null
+                      ? null
+                      : new Date(
+                          Date.parse('2026-11-24T09:11:22Z') - index * 30_000
+                        ).toISOString(),
+                }
+              }),
               probes: [
                 {
                   id: probeId,
@@ -1842,7 +1856,7 @@ test('uptime list, detail, and monitor drawers fit narrow viewports', async ({
                   maintenance: true,
                   latency_ms: 10,
                   availability: 100,
-                  heartbeats: ['up', 'down', 'pending'],
+                  heartbeats: ['up', null, 'down'],
                 },
                 {
                   id: '28338249-3c75-48bf-a314-381a53c456d7',
