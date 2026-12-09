@@ -123,8 +123,9 @@ pub(crate) async fn candidates(
       ORDER BY r.observed_at DESC
     ) AS rank
   FROM uptime_probe p
-  JOIN metrics.probe_result r ON r.probe_id = p.id
-  WHERE p.last_checked_at IS NOT NULL
+  CROSS JOIN metrics.probe_result r
+  WHERE r.probe_id = p.id
+    AND p.last_checked_at IS NOT NULL
     AND (?2 IS NULL OR p.id = ?2)
     AND r.observed_at >= strftime('%Y-%m-%dT%H:%M:%f000Z', p.last_checked_at, '-' || ((?1 + 2) * p.interval_seconds) || ' seconds')
     AND r.observed_at <= p.last_checked_at
