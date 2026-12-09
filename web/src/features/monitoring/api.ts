@@ -87,6 +87,22 @@ type LiveEvent =
   | { type: 'snapshot.error'; subscription: string; message: string }
   | { type: 'log.chunk'; stream: string; text: string; channel: number }
   | { type: 'log.end'; stream: string; error?: string | null }
+  | {
+      type: 'operation.snapshot'
+      operation: string
+      text: string
+      progress?: string | null
+      state?: string | null
+      ended: boolean
+    }
+  | { type: 'operation.chunk'; operation: string; text: string }
+  | { type: 'operation.progress'; operation: string; message: string }
+  | {
+      type: 'operation.end'
+      operation: string
+      state: string
+      message?: string | null
+    }
 
 export class LiveClient {
   private socket: WebSocket

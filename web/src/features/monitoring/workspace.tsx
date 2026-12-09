@@ -66,6 +66,7 @@ import {
 import { Breadcrumbs, type Crumb } from './breadcrumbs'
 import { Status } from './components'
 import { CredentialField as Field } from './credential-field'
+import { DockerActivityDrawer } from './docker-activity'
 import {
   containerLogsPath,
   type Page,
@@ -76,6 +77,7 @@ import { ConsolePages } from './pages'
 import { ProfileDropdown } from './profile-dropdown'
 import { recordChart } from './server-history'
 import { useContainerActions } from './use-container-actions'
+import { useDockerActivity } from './use-docker-activity'
 
 const nav = [
   { page: 'overview', label: 'Overview', icon: LayoutGrid },
@@ -523,7 +525,8 @@ export function Workspace({
   })
   const [alertList, setAlertList] = useState(serverList)
   const [alertAgent, setAlertAgent] = useState<string>()
-  const containerActions = useContainerActions(live)
+  const activity = useDockerActivity(live)
+  const containerActions = useContainerActions(live, activity)
   const logContainer = route.selection.container
   const selectedAgent = route.selection.agent || undefined
   const agentFilter =
@@ -927,6 +930,7 @@ export function Workspace({
             )}
           </main>
         </SidebarInset>
+        <DockerActivityDrawer activity={activity} />
         <ConfirmDialog
           open={confirm}
           onOpenChange={setConfirm}

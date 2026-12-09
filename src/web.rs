@@ -234,6 +234,12 @@ enum Command {
     OperationStatus {
         ids: Vec<Uuid>,
     },
+    WatchOperation {
+        operation: Uuid,
+    },
+    CloseOperation {
+        operation: Uuid,
+    },
     ContainerAction {
         agent: Uuid,
         container: String,
@@ -276,6 +282,8 @@ impl Command {
             Self::CloseLogs { .. } => "close_logs",
             Self::PullImage { .. } => "pull_image",
             Self::OperationStatus { .. } => "operation_status",
+            Self::WatchOperation { .. } => "watch_operation",
+            Self::CloseOperation { .. } => "close_operation",
             Self::ContainerAction { .. } => "container_action",
         }
     }
@@ -290,6 +298,7 @@ struct CommandLog {
 struct Connection {
     view: Option<(Uuid, Arc<LiveView>)>,
     logs: Vec<LogSubscription>,
+    operations: Vec<Uuid>,
     events: mpsc::Sender<Value>,
 }
 
@@ -317,6 +326,7 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
     let mut connection = Connection {
         view: None,
         logs: Vec::new(),
+        operations: Vec::new(),
         events: sender,
     };
     let mut processes = tokio::task::JoinSet::new();
@@ -375,6 +385,7 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
                 {
                     connection.logs.retain(|log| log.stream != id);
                 }
+                release_operation(&mut connection.operations, &event);
                 Some(event)
             }
             message = socket.recv() => {
@@ -429,7 +440,7 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
                                         }
                                         command_reply(command, Err(Problem::LIMITED))
                                     } else {
-                                        command_reply(command, execute(&app, Actor::new(&name, ip), &mut connection, request).await)
+                                        command_reply(command, execute(&app, Actor::new(&name, ip), &mut connection, socket_id, request).await)
                                     }
                                 },
                                 operator => {
@@ -467,7 +478,22 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
     for log in connection.logs {
         app.gateway.close_logs(log.agent, log.stream);
     }
+    for operation in connection.operations {
+        app.gateway.close_operation(operation, socket_id);
+    }
     log::debug!("WebSocket {socket_id} closed");
+}
+
+fn release_operation(operations: &mut Vec<Uuid>, event: &Value) {
+    if event["type"] != "operation.end" {
+        return;
+    }
+    if let Some(id) = event["operation"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+    {
+        operations.retain(|operation| *operation != id);
+    }
 }
 
 impl CommandLog {
@@ -516,6 +542,7 @@ async fn execute(
     app: &App,
     actor: Actor<'_>,
     connection: &mut Connection,
+    socket_id: Uuid,
     request: Request,
 ) -> Result<Value, Problem> {
     match request.command {
@@ -675,6 +702,27 @@ async fn execute(
             .await
         }
         Command::OperationStatus { ids } => operations::operation_status(app, ids).await,
+        Command::WatchOperation { operation } => {
+            if !connection.operations.contains(&operation) {
+                if connection.operations.len() >= 8 {
+                    return Err(Problem::LIMITED);
+                }
+                operations::watching(app, operation).await?;
+                if !app
+                    .gateway
+                    .watch_operation(operation, socket_id, connection.events.clone())
+                {
+                    return Err(Problem::LIMITED);
+                }
+                connection.operations.push(operation);
+            }
+            Ok(Value::Null)
+        }
+        Command::CloseOperation { operation } => {
+            connection.operations.retain(|id| *id != operation);
+            app.gateway.close_operation(operation, socket_id);
+            Ok(Value::Null)
+        }
         Command::ContainerAction {
             agent,
             container,
@@ -690,5 +738,27 @@ async fn execute(
             )
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn operation_end_releases_the_subscription() {
+        let id = Uuid::new_v4();
+        let mut operations = vec![id];
+        release_operation(
+            &mut operations,
+            &json!({"type":"operation.chunk","operation":id,"text":"line"}),
+        );
+        assert_eq!(operations, vec![id]);
+        release_operation(
+            &mut operations,
+            &json!({"type":"operation.end","operation":id,"state":"succeeded","message":null}),
+        );
+        assert!(operations.is_empty());
     }
 }

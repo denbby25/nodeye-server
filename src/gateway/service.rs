@@ -374,7 +374,7 @@ async fn drive(
                 app.gateway.finish_prune(agent, result);
             }
             Some(AgentPayload::Operation(value)) => {
-                crate::operations::record_result(&app.db, agent, value)
+                crate::operations::record_result(&app.db, &app.gateway, agent, value)
                     .await
                     .map_err(database)?
             }

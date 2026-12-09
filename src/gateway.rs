@@ -1,3 +1,4 @@
+pub(crate) mod operation_stream;
 pub(crate) mod processes;
 mod service;
 mod telemetry;
@@ -33,6 +34,7 @@ const HISTORY_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct Gateway {
     agents: Mutex<HashMap<Uuid, Link>>,
     logs: Mutex<HashMap<(Uuid, Uuid), mpsc::Sender<Value>>>,
+    operation_streams: operation_stream::OperationStreams,
     image_checks: Mutex<HashMap<(Uuid, Uuid), oneshot::Sender<wire::ImageCheckResult>>>,
 }
 
@@ -600,6 +602,23 @@ impl Gateway {
             return Err(error);
         }
         Ok(())
+    }
+
+    pub(crate) fn watch_operation(
+        &self,
+        id: Uuid,
+        socket: Uuid,
+        sender: mpsc::Sender<Value>,
+    ) -> bool {
+        self.operation_streams.watch(id, socket, sender)
+    }
+
+    pub(crate) fn close_operation(&self, id: Uuid, socket: Uuid) {
+        self.operation_streams.close(id, socket);
+    }
+
+    pub(crate) fn record_operation(&self, id: Uuid, sequence: u64, event: operation_stream::Event) {
+        self.operation_streams.publish(id, sequence, event);
     }
 
     pub fn close_logs(&self, agent: Uuid, stream: Uuid) {

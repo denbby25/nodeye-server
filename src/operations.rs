@@ -8,6 +8,7 @@ use crate::{
     App,
     audit::{self, Actor, Module},
     auth::Problem,
+    gateway::{Gateway, operation_stream},
     protocol::{self as wire, ContainerAction, ExecuteContainerOperation, server_frame::Payload},
     settings,
 };
@@ -255,6 +256,7 @@ pub(crate) async fn operation_status(app: &App, ids: Vec<Uuid>) -> Result<Value,
 
 pub(crate) async fn record_result(
     db: &SqlitePool,
+    gateway: &Gateway,
     agent: Uuid,
     value: wire::ContainerOperationEvent,
 ) -> Result<(), sqlx::Error> {
@@ -266,6 +268,9 @@ pub(crate) async fn record_result(
     ) else {
         return Ok(());
     };
+    if let Some(stream) = stream_event(&event) {
+        gateway.record_operation(id, value.sequence, stream);
+    }
     match event {
         Event::Progress(progress) => {
             sqlx::query(
@@ -280,12 +285,7 @@ pub(crate) async fn record_result(
             .await?;
         }
         Event::Result(result) => {
-            let state = match wire::OperationOutcome::try_from(result.outcome).unwrap_or_default() {
-                wire::OperationOutcome::Succeeded => "succeeded",
-                wire::OperationOutcome::Rejected => "rejected",
-                wire::OperationOutcome::Failed => "failed",
-                _ => "unknown",
-            };
+            let state = outcome_state(result.outcome);
             let replacement = result
                 .replacement_docker_id
                 .filter(|id| exact_docker_id(id));
@@ -339,4 +339,76 @@ pub(crate) async fn record_result(
         Event::Output(_) => {}
     }
     Ok(())
+}
+
+fn outcome_state(outcome: i32) -> &'static str {
+    match wire::OperationOutcome::try_from(outcome).unwrap_or_default() {
+        wire::OperationOutcome::Succeeded => "succeeded",
+        wire::OperationOutcome::Rejected => "rejected",
+        wire::OperationOutcome::Failed => "failed",
+        _ => "unknown",
+    }
+}
+
+pub(crate) fn stream_event(
+    event: &wire::container_operation_event::Event,
+) -> Option<operation_stream::Event> {
+    use wire::container_operation_event::Event;
+    Some(match event {
+        Event::Output(chunk) => {
+            let bytes = &chunk.data[..chunk.data.len().min(4096)];
+            operation_stream::Event::Output(String::from_utf8_lossy(bytes).into_owned())
+        }
+        Event::Progress(progress) => operation_stream::Event::Progress(progress.message.clone()),
+        Event::Result(result) => operation_stream::Event::End {
+            state: outcome_state(result.outcome).into(),
+            message: result.error.as_ref().map(|error| error.message.clone()),
+        },
+    })
+}
+
+pub(crate) async fn watching(app: &App, id: Uuid) -> Result<(), Problem> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM container_operation WHERE id=?1)")
+            .bind(id.hyphenated())
+            .fetch_one(&app.db)
+            .await?;
+    if exists {
+        Ok(())
+    } else {
+        Err(Problem(
+            axum::http::StatusCode::NOT_FOUND,
+            "operation_not_found",
+            "The operation could not be found.",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_events_map_to_stream_output() {
+        use wire::container_operation_event::Event;
+        let event = Event::Output(wire::ConsoleChunk {
+            channel: 0,
+            data: b"line\n".to_vec(),
+        });
+        assert_eq!(
+            stream_event(&event),
+            Some(operation_stream::Event::Output("line\n".into()))
+        );
+        let result = Event::Result(wire::OperationResult {
+            outcome: wire::OperationOutcome::Succeeded as i32,
+            ..Default::default()
+        });
+        assert_eq!(
+            stream_event(&result),
+            Some(operation_stream::Event::End {
+                state: "succeeded".into(),
+                message: None,
+            })
+        );
+    }
 }

@@ -1,5 +1,11 @@
 import { monitoring } from '@/config/monitoring'
-import { Server as ServerIcon, Star } from 'lucide-react'
+import {
+  Activity as ActivityIcon,
+  Server as ServerIcon,
+  Star,
+} from 'lucide-react'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import {
   Select,
@@ -71,9 +77,25 @@ export function DockerPage({
 
   return (
     <>
-      <header className='min-w-0'>
-        <Title title='Docker' />
-        <p className='text-muted-foreground'>{monitoring.dockerDescription}</p>
+      <header className='flex min-w-0 flex-wrap items-start justify-between gap-3'>
+        <div className='min-w-0'>
+          <Title title='Docker' />
+          <p className='text-muted-foreground'>
+            {monitoring.dockerDescription}
+          </p>
+        </div>
+        <Button
+          variant='outline'
+          size='sm'
+          disabled={!live}
+          onClick={() => containerActions.activity.show()}
+        >
+          <ActivityIcon aria-hidden='true' />
+          Docker events
+          {containerActions.activity.runningCount > 0 && (
+            <Badge>{containerActions.activity.runningCount}</Badge>
+          )}
+        </Button>
       </header>
       {!servers ? (
         <Skeleton
@@ -235,6 +257,7 @@ function DockerDetails({
               kind={kind}
               agent={item.id}
               live={live}
+              activity={containerActions.activity}
               revision={snapshot?.docker_inventory_revision}
               fresh={
                 Boolean(live) &&
