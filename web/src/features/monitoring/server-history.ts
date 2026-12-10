@@ -26,6 +26,8 @@ export type ContainerUsage = [
   memory: number | null,
   receive: number | null,
   transmit: number | null,
+  diskRead?: number | null,
+  diskWrite?: number | null,
 ]
 
 export type ChartFrame = {
@@ -34,6 +36,8 @@ export type ChartFrame = {
   memory: Memory | null
   load?: Metrics['load']
   bandwidth: { receive_rate: number | null; transmit_rate: number | null }
+  disk_io?: { read_rate: number; write_rate: number } | null
+  temperatures?: { id: string; name: string; celsius: number }[] | null
   containers: ContainerUsage[]
   docker_available: boolean
 }

@@ -5,6 +5,7 @@ import {
   HardDrive,
   MemoryStick,
   Network,
+  Thermometer,
   type LucideIcon,
 } from 'lucide-react'
 import {
@@ -37,6 +38,12 @@ import type { ChartFrame, ChartRange } from './server-history'
 type Point = { time: number; [key: string]: number | null }
 type Series = { key: string; name: string; color: string }
 type Format = (value: number) => string
+export type ChartView = 'host' | 'docker' | 'temperatures'
+
+const temperatureNumber = new Intl.NumberFormat(undefined, {
+  maximumFractionDigits: 1,
+})
+const celsius: Format = (value) => `${temperatureNumber.format(value)} °C`
 
 const axisText = { fill: 'var(--muted-foreground)', fontSize: 11 }
 const blue = 'var(--monitoring-cpu)'
@@ -63,7 +70,7 @@ export default memo(
     range,
     containers,
     storage,
-    dockerOnly = false,
+    view,
   }: {
     timeZone?: string
     frames: ChartFrame[]
@@ -72,7 +79,7 @@ export default memo(
     range: ChartRange
     containers: Container[]
     storage?: Filesystem | null
-    dockerOnly?: boolean
+    view: ChartView
   }) {
     const times = useMemo(
       () => ({
@@ -92,13 +99,58 @@ export default memo(
       [range, timeZone]
     )
     const base = { window, gap, times }
-    if (dockerOnly) {
+    if (view === 'temperatures') {
+      const sensors = new Map<string, string>()
+      const readings = frames.map((frame) => {
+        const values = new Map<string, number>()
+        for (const { id, name, celsius } of frame.temperatures ?? []) {
+          sensors.set(id, name)
+          values.set(id, celsius)
+        }
+        return { time: Date.parse(frame.time), values }
+      })
+      if (!sensors.size) {
+        return (
+          <Card className='py-4'>
+            <CardContent className='px-4 text-sm text-muted-foreground'>
+              No temperature readings in this range.
+            </CardContent>
+          </Card>
+        )
+      }
+      return (
+        <div className={grid}>
+          {[...sensors]
+            .sort(
+              ([leftId, left], [rightId, right]) =>
+                left.localeCompare(right) || leftId.localeCompare(rightId)
+            )
+            .map(([id, name]) => (
+              <Chart
+                key={id}
+                {...base}
+                title={name}
+                data={readings.map(({ time, values }) => ({
+                  time,
+                  value: values.get(id) ?? null,
+                }))}
+                series={[{ key: 'value', name, color: blue }]}
+                format={celsius}
+                temperature
+                lines
+              />
+            ))}
+        </div>
+      )
+    }
+    if (view === 'docker') {
       const names = new Map(
         containers.map((container) => [container.id, container.name])
       )
       const cpu = dockerSeries(frames, names, 2)
       const ram = dockerSeries(frames, names, 3)
       const network = dockerSeries(frames, names, 4)
+      const disk = dockerSeries(frames, names, 6)
       return (
         <div className='grid min-w-0 gap-4'>
           <div className={grid}>
@@ -129,6 +181,15 @@ export default memo(
             icon={Network}
             format={decimalByteRate}
           />
+          <Chart
+            {...base}
+            {...disk}
+            title='Docker disk I/O'
+            description='Read and write rates combined per container'
+            icon={HardDrive}
+            format={decimalByteRate}
+            lines
+          />
         </div>
       )
     }
@@ -143,6 +204,11 @@ export default memo(
         one: frame.load?.one_minute ?? null,
         five: frame.load?.five_minutes ?? null,
         fifteen: frame.load?.fifteen_minutes ?? null,
+        diskRead: frame.disk_io?.read_rate ?? null,
+        diskWrite: frame.disk_io?.write_rate ?? null,
+        hottest: frame.temperatures?.length
+          ? Math.max(...frame.temperatures.map(({ celsius }) => celsius))
+          : null,
       }
     })
     const newestFirst = frames.slice().reverse()
@@ -184,6 +250,7 @@ export default memo(
             icon={Activity}
             data={host}
             lines
+            legend
             series={[
               { key: 'one', name: '1 min', color: violet },
               { key: 'five', name: '5 min', color: blue },
@@ -206,11 +273,36 @@ export default memo(
             format={decimalByteRate}
           />
         </section>
+        <div className={grid}>
+          <Chart
+            {...base}
+            title='Root disk I/O'
+            icon={HardDrive}
+            data={host}
+            series={[
+              { key: 'diskRead', name: 'Read', color: blue },
+              { key: 'diskWrite', name: 'Write', color: violet },
+            ]}
+            format={decimalByteRate}
+            lines
+            legend
+          />
+          <Chart
+            {...base}
+            title='Hottest sensor'
+            icon={Thermometer}
+            data={host}
+            series={[{ key: 'hottest', name: 'Hottest sensor', color: blue }]}
+            format={celsius}
+            temperature
+            lines
+          />
+        </div>
       </div>
     )
   },
   (previous, next) =>
-    previous.dockerOnly === next.dockerOnly &&
+    previous.view === next.view &&
     previous.timeZone === next.timeZone &&
     previous.frames === next.frames &&
     previous.window?.[0] === next.window?.[0] &&
@@ -314,20 +406,21 @@ function StorageChart({ storage }: { storage?: Filesystem | null }) {
 function dockerSeries(
   frames: ChartFrame[],
   names: Map<string, string>,
-  metric: 2 | 3 | 4
+  metric: 2 | 3 | 4 | 6
 ) {
   const totals = new Map<string, { total: number; name: string }>()
   const data = frames.map((frame) => {
     const point: Point = { time: Date.parse(frame.time) }
-    for (const [id, name, cpu, memory, receive, transmit] of frame.containers) {
+    for (const row of frame.containers) {
+      const [id, name] = row
+      const first = row[metric]
+      const second = row[metric === 6 ? 7 : 5]
       const value =
-        metric === 2
-          ? cpu
-          : metric === 3
-            ? memory
-            : receive == null && transmit == null
-              ? null
-              : (receive ?? 0) + (transmit ?? 0)
+        metric === 2 || metric === 3
+          ? first
+          : first == null && second == null
+            ? null
+            : (first ?? 0) + (second ?? 0)
       if (value == null) continue
       point[id] = value
       const entry = totals.get(id) ?? {
@@ -367,10 +460,12 @@ function Chart({
   capacity,
   stacked,
   lines,
+  legend,
+  temperature,
 }: {
   title: string
-  description: string
-  icon: LucideIcon
+  description?: string
+  icon?: LucideIcon
   data: Point[]
   series: Series[]
   format: Format
@@ -380,15 +475,22 @@ function Chart({
   capacity?: number
   stacked?: boolean
   lines?: boolean
+  legend?: boolean
+  temperature?: boolean
 }) {
   const points: Point[] = []
   const counts = new Map<string, number>()
+  const temperatureKey = temperature ? series[0]?.key : undefined
+  let latestTemperature: number | null = null
   for (const point of data) {
     if (!Number.isFinite(point.time)) continue
     const previous = points.at(-1)
     if (previous && point.time - previous.time > gap)
       points.push({ time: previous.time + gap / 2 })
     points.push(point)
+    if (temperatureKey) {
+      latestTemperature = point[temperatureKey] ?? latestTemperature
+    }
     for (const key of Object.keys(point)) {
       if (point[key] != null) counts.set(key, (counts.get(key) ?? 0) + 1)
     }
@@ -398,23 +500,32 @@ function Chart({
   return (
     <Card className='monitoring-trend min-w-0 gap-4 py-4'>
       <CardHeader className='px-4'>
-        <div className='flex min-w-0 items-center gap-3'>
-          <span className='overview-icon monitoring-tone' data-tone='info'>
-            <Icon className='size-4' aria-hidden='true' />
-          </span>
-          <div className='min-w-0'>
+        <div className='flex min-w-0 items-start gap-3'>
+          {Icon && (
+            <span className='overview-icon monitoring-tone' data-tone='info'>
+              <Icon className='size-4' aria-hidden='true' />
+            </span>
+          )}
+          <div className='min-w-0 flex-1'>
             <CardTitle>
-              <h3 className='text-sm leading-normal'>{title}</h3>
+              <h3 className='text-sm leading-normal wrap-anywhere'>{title}</h3>
             </CardTitle>
-            <p className='text-xs wrap-anywhere text-muted-foreground'>
-              {description}
-            </p>
+            {description && (
+              <p className='text-xs wrap-anywhere text-muted-foreground'>
+                {description}
+              </p>
+            )}
+            {latestTemperature != null && (
+              <p className='text-sm font-semibold wrap-anywhere tabular-nums'>
+                {format(latestTemperature)}
+              </p>
+            )}
           </div>
         </div>
-        {lines && (
+        {legend && (
           <ul
             className='mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground'
-            aria-label='Load intervals'
+            aria-label={`${title} series`}
           >
             {series.map(({ key, name, color }) => (
               <li key={key} className='flex items-center gap-1.5'>
@@ -461,12 +572,16 @@ function Chart({
                 <YAxis
                   width={68}
                   tickCount={4}
-                  domain={[
-                    0,
-                    capacity
-                      ? (max: number) => Math.max(max, capacity)
-                      : 'auto',
-                  ]}
+                  domain={
+                    temperature
+                      ? ['auto', 'auto']
+                      : [
+                          0,
+                          capacity
+                            ? (max: number) => Math.max(max, capacity)
+                            : 'auto',
+                        ]
+                  }
                   tickFormatter={format}
                   tick={axisText}
                   axisLine={false}
@@ -511,7 +626,9 @@ function Chart({
           </div>
         ) : (
           <p className='grid h-48 place-items-center rounded-md border border-dashed bg-muted/30 px-3 text-center text-sm text-muted-foreground'>
-            No measurements in this range.
+            {temperature
+              ? 'No temperature readings in this range.'
+              : 'No measurements in this range.'}
           </p>
         )}
       </CardContent>

@@ -14,6 +14,24 @@ pub(crate) async fn list(
     if page == 0 {
         return Err(Problem::INVALID);
     }
+    require_enabled(app, agent).await?;
+    let (page, name_sort_available) = app
+        .gateway
+        .read_host_processes(agent, sort, page, refresh)
+        .await?;
+    Ok(process_page(page, name_sort_available))
+}
+
+pub(crate) async fn activity(
+    app: &crate::App,
+    agent: Uuid,
+    query: nodeye_monitoring::activity::Query,
+) -> Result<Value, Problem> {
+    require_enabled(app, agent).await?;
+    Ok(nodeye_monitoring::activity::read(&app.gateway, agent, query).await?)
+}
+
+async fn require_enabled(app: &crate::App, agent: Uuid) -> Result<(), Problem> {
     let enabled = sqlx::query_scalar::<_, bool>("SELECT enabled FROM agent WHERE id=?1 AND ready")
         .bind(agent.hyphenated())
         .fetch_optional(&app.db)
@@ -22,9 +40,5 @@ pub(crate) async fn list(
     if !enabled {
         return Err(Problem::OFFLINE);
     }
-    let (page, name_sort_available) = app
-        .gateway
-        .read_host_processes(agent, sort, page, refresh)
-        .await?;
-    Ok(process_page(page, name_sort_available))
+    Ok(())
 }

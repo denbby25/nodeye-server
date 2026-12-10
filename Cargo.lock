@@ -1173,7 +1173,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 [[package]]
 name = "nodeye-monitoring"
 version = "0.1.0"
-source = "git+https://github.com/denbby25/nodeye-monitoring.git?branch=main#eeeffac9fe2c62a9109b8af1c10b336e46c62413"
+source = "git+https://github.com/denbby25/nodeye-monitoring.git?branch=main#6846bff761052fa0231433cf823106b3c759b354"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1797,7 +1797,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2270,10 +2270,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

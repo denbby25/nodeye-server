@@ -224,7 +224,7 @@ function DockerDetails({
       <TabsContent value='overview' className={panelClass}>
         {tab === 'overview' && (
           <ServerDashboard
-            dockerOnly
+            view='docker'
             item={item}
             snapshot={snapshot}
             live={live}

@@ -280,6 +280,9 @@ async fn drive(
                 }
                 acknowledge(sender, boot, through)?;
             }
+            Some(AgentPayload::ActivityHistory(history)) => {
+                app.gateway.finish_activity(agent, history);
+            }
             Some(AgentPayload::HostProcessPage(page)) => {
                 app.gateway.finish_host_processes(agent, page);
             }

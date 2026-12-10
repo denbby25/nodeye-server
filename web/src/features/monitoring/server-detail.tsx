@@ -41,6 +41,7 @@ const serverTabs = [
   ['dashboard', 'Dashboard'],
   ['processes', 'Processes'],
   ['storage', 'Storage'],
+  ['temperatures', 'Temperatures'],
   ['settings', 'Settings'],
 ] as const
 export function ServerDetailPage({
@@ -260,6 +261,23 @@ export function ServerDetailPage({
           </TabsContent>
           <TabsContent value='storage' className={panelClass}>
             <ServerStorage filesystems={metrics?.filesystems} />
+          </TabsContent>
+          <TabsContent value='temperatures' className={panelClass}>
+            {tab === 'temperatures' && (
+              <ServerDashboard
+                item={item}
+                snapshot={snapshot}
+                live={live}
+                selection={selection}
+                view='temperatures'
+                onRangeChange={(value) =>
+                  navigate('servers', {
+                    ...selection,
+                    range: value === 'live' ? undefined : value,
+                  })
+                }
+              />
+            )}
           </TabsContent>
           <TabsContent value='settings' className={panelClass}>
             <div className='grid min-w-0 gap-4'>

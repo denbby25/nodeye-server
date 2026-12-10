@@ -598,6 +598,7 @@ test('server details fit long names, addresses, charts, and the time range on na
   const processCommand =
     '/usr/bin/worker --config=' + 'long-config-path-'.repeat(10)
   const containerName = 'worker-'.repeat(14)
+  const cpuSensor = 'CPU-package-temperature-'.repeat(4) + 'sensor'
   const image = 'registry.example.com/' + 'image'.repeat(20)
   const volume = 'nodeye-data-'.repeat(14)
   const mountpoint = `/var/lib/docker/volumes/${volume}/_data`
@@ -617,8 +618,13 @@ test('server details fit long names, addresses, charts, and the time range on na
     memory,
     load,
     bandwidth: { receive_rate: 2048, transmit_rate: 1024 },
+    temperatures: [
+      { id: 'cpu', name: cpuSensor, celsius: 56 },
+      { id: 'nvme', name: 'nvme (nvme0) · Composite', celsius: 38 },
+    ],
+    disk_io: { read_rate: 0, write_rate: 512_000 },
     containers: [
-      [id, containerName, 0.02, 1_000_000, 2048, 1024],
+      [id, containerName, 0.02, 1_000_000, 2048, 1024, 2048, 8192],
       ...Array.from({ length: 32 }, (_, index) => [
         `worker-${index}`,
         `worker-${index}-with-a-long-unbroken-name`,
@@ -925,6 +931,8 @@ test('server details fit long names, addresses, charts, and the time range on na
     'Memory usage',
     'Load average',
     'Bandwidth',
+    'Root disk I/O',
+    'Hottest sensor',
   ]) {
     await hoverMetric(title)
     await expect(page.getByRole('dialog', { name: title })).toBeInViewport({
@@ -933,11 +941,24 @@ test('server details fit long names, addresses, charts, and the time range on na
     await page.mouse.move(0, 0)
   }
 
+  await tabs.getByRole('tab', { name: 'Temperatures' }).click()
+  await chartCard(cpuSensor).locator('.recharts-surface').waitFor()
+  for (const width of [320, 390, 768, 1440]) {
+    await page.setViewportSize({ width, height: 840 })
+    await documentFits(page)
+    expect(
+      await chartCard(cpuSensor).evaluate(
+        (card) => card.scrollWidth <= card.clientWidth + 1
+      )
+    ).toBe(true)
+  }
+
   await page.goto('/docker')
   const dockerStats = page.getByRole('region', {
     name: 'Docker statistics',
   })
   await dockerStats.getByText('Unhealthy', { exact: true }).waitFor()
+  await chartCard('Docker disk I/O').locator('.recharts-surface').waitFor()
   const metrics = page.getByRole('dialog', { name: 'Docker CPU usage' })
   await chartCard('Docker CPU usage').locator('.recharts-surface').waitFor()
   for (const [width, height] of [

@@ -242,6 +242,17 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
                                             continue;
                                         }
                                         command_reply(command, Err(Problem::LIMITED))
+                                    } else if let Operation::Monitoring(Command::ActivityHistory { agent, query }) = request.command {
+                                        if processes.is_empty() {
+                                            let app = app.clone();
+                                            processes.spawn(async move {
+                                                let result = crate::gateway::processes::activity(&app, agent, query).await;
+                                                command.log(result.as_ref().err());
+                                                (id, result)
+                                            });
+                                            continue;
+                                        }
+                                        command_reply(command, Err(Problem::LIMITED))
                                     } else if let Operation::Monitoring(Command::HostProcesses { agent, sort, page, refresh }) = request.command {
                                         if processes.is_empty() {
                                             let app = app.clone();
@@ -412,6 +423,9 @@ async fn execute(
             range,
             probe,
         } => charts::history(app, agent, range, probe).await,
+        Command::ActivityHistory { agent, query } => {
+            crate::gateway::processes::activity(app, agent, query).await
+        }
         Command::HostProcesses {
             agent,
             sort,

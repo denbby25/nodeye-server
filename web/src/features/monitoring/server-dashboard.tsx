@@ -7,6 +7,7 @@ import {
   History,
   Package,
   PackageCheck,
+  Thermometer,
 } from 'lucide-react'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -28,6 +29,7 @@ import {
   type Server,
   type Snapshot,
 } from './model'
+import type { ChartView } from './server-charts'
 import { chartRange, chartRanges, useChartHistory } from './server-history'
 
 const chartGrid = 'grid min-w-0 gap-4 @min-[45rem]/content:grid-cols-2'
@@ -39,14 +41,14 @@ export function ServerDashboard({
   live,
   selection,
   onRangeChange,
-  dockerOnly = false,
+  view = 'host',
 }: {
   item: Server
   snapshot?: Snapshot
   live?: LiveClient
   selection: Selection
   onRangeChange: (range: string) => void
-  dockerOnly?: boolean
+  view?: ChartView
 }) {
   const range = chartRange(selection.range)
   const { frames, window, gap, error, loading } = useChartHistory(
@@ -68,7 +70,7 @@ export function ServerDashboard({
     : item.storage
   return (
     <div className='grid min-w-0 gap-6'>
-      {dockerOnly && (
+      {view === 'docker' && (
         <DockerStats
           summary={snapshot?.docker_summary}
           timeZone={snapshot?.time_zone}
@@ -79,9 +81,15 @@ export function ServerDashboard({
         className='grid min-w-0 gap-3'
       >
         <div className='flex min-w-0 flex-wrap items-center justify-between gap-2'>
-          <SectionHeading id='server-resources' icon={Activity}>
-            Resource usage
-          </SectionHeading>
+          {view === 'temperatures' ? (
+            <SectionHeading id='server-resources' icon={Thermometer}>
+              Temperatures
+            </SectionHeading>
+          ) : (
+            <SectionHeading id='server-resources' icon={Activity}>
+              Resource usage
+            </SectionHeading>
+          )}
           <div className='flex min-w-0 flex-wrap items-center gap-3'>
             {range === 'live' && (
               <span className='flex items-center gap-2 text-xs text-muted-foreground'>
@@ -140,7 +148,7 @@ export function ServerDashboard({
               range={range}
               containers={snapshot?.containers ?? []}
               storage={storage}
-              dockerOnly={dockerOnly}
+              view={view}
             />
           </Suspense>
         )}
