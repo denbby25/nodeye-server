@@ -1,62 +1,25 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Duration,
-};
+use nodeye_monitoring::docker::{checkable_reference, schedule_slot, scheduled_containers};
+use nodeye_monitoring::gateway::LiveInventory;
+pub(crate) use nodeye_monitoring::image_checks::RESULT_TTL_SECONDS;
+use nodeye_monitoring::image_checks::{self, CHECK_INTERVAL, Candidate, Checks, MAX_CHECKS};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use chrono::Utc;
 use chrono_tz::Tz;
-use serde_json::Value;
 use sqlx::{SqlitePool, types::Json};
 use tokio::{
-    sync::{Mutex, Semaphore},
     task::JoinSet,
     time::{self, Instant, MissedTickBehavior},
 };
 use uuid::{Uuid, fmt::Hyphenated};
 
 use crate::{
-    App,
-    gateway::LiveInventory,
-    monitor, operations,
+    App, monitor, operations,
     settings::{self, AutoUpdates},
 };
 
-const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
-pub(crate) const RESULT_TTL_SECONDS: i64 = CHECK_INTERVAL.as_secs() as i64 + 10 * 60;
-const REQUEST_SPACING: Duration = Duration::from_millis(500);
-const MAX_CHECKS: usize = 8;
-
-struct Checks {
-    references: Mutex<HashMap<String, Arc<Mutex<Instant>>>>,
-    slots: Semaphore,
-}
-
-struct Candidate {
-    agent: Hyphenated,
-    docker_id: String,
-    reference: String,
-}
-
-impl Candidate {
-    fn from_container(agent: Uuid, item: &Value) -> Option<Self> {
-        let reference = item["image"].as_str()?;
-        if reference.is_empty() || (reference.len() > 512 && reference.chars().count() > 512) {
-            return None;
-        }
-        Some(Self {
-            agent: agent.hyphenated(),
-            docker_id: item["id"].as_str()?.to_owned(),
-            reference: reference.to_owned(),
-        })
-    }
-}
-
 pub async fn run(app: App) {
-    let checks = Arc::new(Checks {
-        references: Mutex::default(),
-        slots: Semaphore::new(MAX_CHECKS),
-    });
+    let checks = Arc::new(Checks::default());
     let mut scans = JoinSet::new();
     let mut updates = JoinSet::new();
     let mut updating = HashSet::new();
@@ -104,9 +67,8 @@ async fn scan(app: &App, checks: &Arc<Checks>) -> Result<(), sqlx::Error> {
     let inventories = app.gateway.inventories();
     let mut tasks = JoinSet::new();
     for candidate in scan_candidates(&app.db, &inventories).await? {
-        if !app.gateway.can_check_images(candidate.agent.into_uuid())
-            || candidate.reference.contains('@')
-            || candidate.reference.starts_with("sha256:")
+        if !app.gateway.can_check_images(candidate.agent)
+            || !checkable_reference(&candidate.reference)
         {
             continue;
         }
@@ -141,58 +103,16 @@ async fn scan_candidates(
         .await?
         .into_iter()
         .collect();
-    let mut candidates: Vec<_> = inventories
-        .iter()
-        .filter(|(id, _)| online.contains(id))
-        .flat_map(|(id, inventory)| {
-            inventory.data["containers"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|item| Candidate::from_container(*id, item))
-        })
-        .collect();
-    candidates.sort_unstable_by(|left, right| {
-        (left.agent.into_uuid(), &left.docker_id).cmp(&(right.agent.into_uuid(), &right.docker_id))
-    });
-    candidates
-        .dedup_by(|left, right| left.agent == right.agent && left.docker_id == right.docker_id);
+    let candidates = image_checks::scan_candidates(inventories, &online);
     Ok(candidates)
 }
 
 async fn check(app: &App, checks: &Checks, candidate: &Candidate) -> Result<bool, sqlx::Error> {
-    let agent = candidate.agent.into_uuid();
-    if !app.gateway.can_check_images(agent)
-        || candidate.reference.contains('@')
-        || candidate.reference.starts_with("sha256:")
-    {
+    let agent = candidate.agent;
+    if !app.gateway.can_check_images(agent) || !checkable_reference(&candidate.reference) {
         return Ok(false);
     }
-    let reference = {
-        let mut references = checks.references.lock().await;
-        let now = Instant::now();
-        references.retain(|_, next| {
-            Arc::strong_count(next) > 1 || next.try_lock().is_ok_and(|next| *next > now)
-        });
-        references
-            .entry(reference_key(&candidate.reference))
-            .or_insert_with(|| Arc::new(Mutex::new(now)))
-            .clone()
-    };
-    // Keep the same tag serialized across agents. Cooldown starts after the reply so
-    // local image inspection latency cannot bunch registry requests together.
-    let mut next = reference.lock().await;
-    time::sleep_until(*next).await;
-    let _permit = checks.slots.acquire().await.expect("image check slots");
-    let checked = app.gateway.check_image(agent, &candidate.docker_id).await;
-    *next = Instant::now() + REQUEST_SPACING;
-    let Some(available) = checked
-        .filter(|result| {
-            result.image_reference == candidate.reference
-                || reference_key(&result.image_reference) == reference_key(&candidate.reference)
-        })
-        .and_then(|result| result.update_available)
-    else {
+    let Some(checked) = checks.available(&app.gateway, candidate).await else {
         log::debug!(
             "No image check result for agent {agent} and container {}",
             candidate.docker_id
@@ -203,14 +123,7 @@ async fn check(app: &App, checks: &Checks, candidate: &Candidate) -> Result<bool
     let Some(inventory) = app.gateway.inventory(agent) else {
         return Ok(false);
     };
-    let current = inventory.data["containers"]
-        .as_array()
-        .is_some_and(|items| {
-            items.iter().any(|item| {
-                item["id"] == candidate.docker_id && item["image"] == candidate.reference
-            })
-        });
-    if !current {
+    if !candidate.in_inventory(&inventory) {
         return Ok(false);
     }
     let mut tx = app.db.begin().await?;
@@ -218,19 +131,19 @@ async fn check(app: &App, checks: &Checks, candidate: &Candidate) -> Result<bool
         "UPDATE agent SET last_image_check_at=unixepoch()
          WHERE id=?1 AND ready AND enabled RETURNING last_image_check_at",
     )
-    .bind(candidate.agent)
+    .bind(candidate.agent.hyphenated())
     .fetch_optional(&mut *tx)
     .await?;
     let Some(checked_at) = checked_at else {
         return Ok(false);
     };
-    if available {
+    if checked.available {
         sqlx::query(
             "INSERT INTO image_update (agent_id,docker_id,reference,checked_at) VALUES (?1,?2,?3,?4)
              ON CONFLICT(agent_id,docker_id) DO UPDATE
              SET reference=excluded.reference,checked_at=excluded.checked_at",
         )
-        .bind(candidate.agent)
+        .bind(candidate.agent.hyphenated())
         .bind(&candidate.docker_id)
         .bind(&candidate.reference)
         .bind(checked_at)
@@ -238,37 +151,14 @@ async fn check(app: &App, checks: &Checks, candidate: &Candidate) -> Result<bool
         .await?;
     } else {
         sqlx::query("DELETE FROM image_update WHERE agent_id=?1 AND docker_id=?2 AND reference=?3")
-            .bind(candidate.agent)
+            .bind(candidate.agent.hyphenated())
             .bind(&candidate.docker_id)
             .bind(&candidate.reference)
             .execute(&mut *tx)
             .await?;
     }
     tx.commit().await?;
-    Ok(available)
-}
-
-pub(crate) fn reference_key(reference: &str) -> String {
-    let (registry, path) = match reference.split_once('/') {
-        Some(("index.docker.io", path)) => ("docker.io", path),
-        Some((registry, path)) if registry.contains(['.', ':']) || registry == "localhost" => {
-            (registry, path)
-        }
-        _ => ("docker.io", reference),
-    };
-    let mut key = if registry == "docker.io" && !path.contains('/') {
-        format!("{registry}/library/{path}")
-    } else {
-        format!("{registry}/{path}")
-    };
-    if !path
-        .rsplit('/')
-        .next()
-        .is_some_and(|name| name.contains(':'))
-    {
-        key.push_str(":latest");
-    }
-    key
+    Ok(checked.available)
 }
 
 async fn schedule(
@@ -281,9 +171,7 @@ async fn schedule(
         .await?
         .parse::<Tz>()
         .unwrap_or(Tz::UTC);
-    let local = Utc::now().with_timezone(&zone);
-    let date = local.format("%F").to_string();
-    let minute = local.format("%H:%M").to_string();
+    let (date, minute) = schedule_slot(Utc::now(), zone);
     let due: Vec<(Hyphenated, Json<AutoUpdates>)> = sqlx::query_as(
         "SELECT id,auto_updates FROM agent
          WHERE ready AND enabled AND last_auto_update_date IS NOT ?1
@@ -338,24 +226,7 @@ async fn update_server(
     let Some(inventory) = app.gateway.inventory(agent.into_uuid()) else {
         return Ok(());
     };
-    let mut items: Vec<_> = inventory.data["containers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|item| {
-            matches!(
-                item["state"].as_str(),
-                Some("running" | "created" | "exited")
-            ) && config.containers.as_ref().is_none_or(|names| {
-                item["name"]
-                    .as_str()
-                    .is_some_and(|name| names.iter().any(|value| value == name))
-            })
-        })
-        .collect();
-    items.sort_unstable_by(|a, b| {
-        (a["name"].as_str(), a["id"].as_str()).cmp(&(b["name"].as_str(), b["id"].as_str()))
-    });
+    let items = scheduled_containers(&inventory.data, &config);
     for candidate in items
         .into_iter()
         .filter_map(|item| Candidate::from_container(agent.into_uuid(), item))
@@ -463,22 +334,14 @@ mod tests {
         ];
         let candidates = scan_candidates(&db, &inventories).await.unwrap();
         assert_eq!(candidates.len(), 130);
-        assert!(candidates[..129].iter().all(|item| item.agent == first));
+        assert!(
+            candidates[..129]
+                .iter()
+                .all(|item| item.agent == first.into_uuid())
+        );
         assert_eq!(candidates[0].docker_id, "container-000");
         assert_eq!(candidates[128].docker_id, "container-128");
-        assert_eq!(candidates[129].agent, second);
+        assert_eq!(candidates[129].agent, second.into_uuid());
         assert_eq!(candidates[129].reference, "postgres:18");
-    }
-
-    #[test]
-    fn same_tag_aliases_share_the_rate_limit() {
-        let name = reference_key("redis");
-        assert_eq!(name, reference_key("index.docker.io/redis:latest"));
-        assert_eq!(name, reference_key("docker.io/library/redis"));
-        assert_ne!(name, reference_key("redis:stable"));
-        assert_eq!(
-            reference_key("localhost:5000/redis"),
-            "localhost:5000/redis:latest"
-        );
     }
 }

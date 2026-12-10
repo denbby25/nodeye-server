@@ -1,20 +1,10 @@
-use serde::Deserialize;
+use nodeye_monitoring::docker::reference_key;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{
-    App,
-    auth::Problem,
-    image_updates::{RESULT_TTL_SECONDS, reference_key},
-};
+use crate::{App, auth::Problem, image_updates::RESULT_TTL_SECONDS};
 
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Inventory {
-    Volumes,
-    Images,
-    Networks,
-}
+pub(crate) use nodeye_monitoring::docker::Inventory;
 
 pub async fn inventory(app: &App, agent: Uuid, kind: Inventory) -> Result<Value, Problem> {
     let key = match kind {

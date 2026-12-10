@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
-use chrono::NaiveTime;
-use chrono_tz::{TZ_VARIANTS, Tz};
+use chrono_tz::Tz;
+use nodeye_monitoring::time_zone::settings_zone;
+pub use nodeye_monitoring::time_zone::time_zones;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{SqliteExecutor, SqlitePool};
@@ -90,18 +91,10 @@ pub async fn save_docker_favorite(
     Ok(json!({"favorite":favorite}))
 }
 
-pub fn time_zones() -> impl Iterator<Item = &'static str> {
-    TZ_VARIANTS.iter().copied().map(Tz::name)
-}
-
 pub async fn save_general(app: &App, actor: Actor<'_>, value: General) -> Result<Value, Problem> {
-    let zone = value
-        .time_zone
-        .parse::<Tz>()
-        .map_err(|_| Problem::INVALID)?;
-    if !(1..=36500).contains(&value.audit_retention_days)
-        || !(1..=36500).contains(&value.alert_retention_days)
-    {
+    let zone =
+        settings_zone(&value.time_zone, value.alert_retention_days).ok_or(Problem::INVALID)?;
+    if !(1..=36500).contains(&value.audit_retention_days) {
         return Err(Problem::INVALID);
     }
     let _update = app.general_settings.lock().await;
@@ -162,13 +155,7 @@ async fn persist_general(
     Ok(())
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AutoUpdates {
-    pub enabled: bool,
-    pub scheduled_at: String,
-    pub containers: Option<Vec<String>>,
-}
+pub(crate) use nodeye_monitoring::docker::AutoUpdates;
 
 pub async fn auto_updates<'db>(
     db: impl SqliteExecutor<'db>,
@@ -188,27 +175,7 @@ pub async fn save_auto_updates(
     agent: Uuid,
     mut value: AutoUpdates,
 ) -> Result<Value, Problem> {
-    let time =
-        NaiveTime::parse_from_str(&value.scheduled_at, "%H:%M").map_err(|_| Problem::INVALID)?;
-    if time.format("%H:%M").to_string() != value.scheduled_at
-        || value.containers.as_ref().is_some_and(|names| {
-            names.len() > 500
-                || (value.enabled && names.is_empty())
-                || names.iter().any(|name| {
-                    name.is_empty()
-                        || name.len() > 255
-                        || !name
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
-                })
-        })
-    {
-        return Err(Problem::INVALID);
-    }
-    if let Some(names) = &mut value.containers {
-        names.sort_unstable();
-        names.dedup();
-    }
+    value.normalize().ok_or(Problem::INVALID)?;
     let mut tx = app.db.begin_with("BEGIN IMMEDIATE").await?;
     if let Some(names) = &value.containers {
         // Keep preselected names when the container is temporarily absent from inventory.

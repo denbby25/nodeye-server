@@ -1,6 +1,5 @@
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use uuid::Uuid;
@@ -11,22 +10,11 @@ use crate::{
     time_zone,
 };
 
-#[derive(Clone, Copy, Deserialize)]
-pub enum Range {
-    #[serde(rename = "1h")]
-    Hour,
-    #[serde(rename = "24h")]
-    Day,
-    #[serde(rename = "7d")]
-    Week,
-    #[serde(rename = "30d")]
-    Month,
-    #[serde(rename = "1y")]
-    Year,
-}
+pub(crate) use nodeye_monitoring::uptime_history::Range;
+use nodeye_monitoring::uptime_history::{Chart, Summary};
 
 pub async fn summary(db: &SqlitePool, probe: Uuid) -> Result<Value, sqlx::Error> {
-    sqlx::query_scalar(
+    let (average, up, checks, older_up, older_checks): (Option<f64>, i64, i64, i64, i64) = sqlx::query_as(
         "WITH raw AS (
             SELECT count(*) AS checks,coalesce(sum(success),0) AS up,
                 avg(latency_ms) FILTER (WHERE observed_at>=strftime('%Y-%m-%dT%H:%M:%f000Z','now','-1 day')) AS average_ms
@@ -36,13 +24,17 @@ pub async fn summary(db: &SqlitePool, probe: Uuid) -> Result<Value, sqlx::Error>
             SELECT coalesce(sum(checks),0) AS checks,coalesce(sum(successes),0) AS up
             FROM metrics.probe_daily WHERE probe_id=?1 AND day>=date('now','-1 year') AND day<date('now','-30 days')
          )
-         SELECT json_object('average_ms',raw.average_ms,'month',100.0*raw.up/raw.checks,
-            'year',100.0*(raw.up+older.up)/(raw.checks+older.checks))
+         SELECT raw.average_ms,raw.up,raw.checks,older.up,older.checks
          FROM raw,older",
     )
     .bind(probe.hyphenated())
     .fetch_one(db)
-    .await
+    .await?;
+    Ok(json!(Summary::from_counts(
+        average,
+        (up, checks),
+        (older_up, older_checks)
+    )))
 }
 
 pub async fn events(
@@ -95,28 +87,20 @@ pub async fn clear(
 
 pub async fn chart(db: &SqlitePool, probe: Uuid, range: Range) -> Result<Value, Problem> {
     let end = Utc::now().timestamp();
-    let (start, points) = match range {
+    let start = end - range.seconds();
+    let points = match range {
         Range::Year => {
-            let rows: Vec<Value> = sqlx::query_scalar(
-                "SELECT json_object('time',strftime('%s',day)*1000,'value',1.0*latency_total/nullif(successes,0))
+            sqlx::query_as(
+                "SELECT CAST(strftime('%s',day) AS INTEGER)*1000,1.0*latency_total/nullif(successes,0)
                  FROM metrics.probe_daily WHERE probe_id=?1 AND day>=date('now','-1 year') ORDER BY day",
             )
             .bind(probe.hyphenated())
             .fetch_all(db)
-            .await?;
-            (end - 366 * 86_400, rows)
+            .await?
         }
         mode => {
-            let period = match mode {
-                Range::Hour => 3_600,
-                Range::Day => 86_400,
-                Range::Week => 7 * 86_400,
-                Range::Month => 30 * 86_400,
-                Range::Year => unreachable!(),
-            };
-            let start = end - period;
-            let rows: Vec<Value> = sqlx::query_scalar(
-                "SELECT json_object('time',(?2+slot*?3)*1000,'value',average_ms)
+            sqlx::query_as(
+                "SELECT (?2+slot*?3)*1000,average_ms
                  FROM (
                     SELECT (unixepoch(observed_at)-?2)/?3 AS slot,avg(latency_ms) AS average_ms
                     FROM metrics.probe_result WHERE probe_id=?1
@@ -126,11 +110,10 @@ pub async fn chart(db: &SqlitePool, probe: Uuid, range: Range) -> Result<Value, 
             )
             .bind(probe.hyphenated())
             .bind(start)
-            .bind(period / 120)
+            .bind(mode.seconds() / 120)
             .fetch_all(db)
-            .await?;
-            (start, rows)
+            .await?
         }
     };
-    Ok(json!({"start":start*1000,"end":end*1000,"points":points}))
+    Ok(json!(Chart::new(start, end, points)))
 }

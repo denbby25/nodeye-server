@@ -1,3 +1,5 @@
+use chrono::{DateTime, Utc};
+use nodeye_monitoring::enrollment::{Activation, MAX_PREPARED_ENROLLMENTS, activation};
 use serde_json::{Value, json};
 use sqlx::{SqliteExecutor, SqlitePool};
 use url::Url;
@@ -73,7 +75,7 @@ pub(crate) async fn create(
         && sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent WHERE NOT ready")
             .fetch_one(&mut *tx)
             .await?
-            >= 64
+            >= MAX_PREPARED_ENROLLMENTS
     {
         return Err(Problem::LIMITED);
     }
@@ -156,28 +158,39 @@ pub(crate) async fn activate(
     }
     let name = name.trim();
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let (ready, saved_name): (bool, String) = sqlx::query_as(
-        "SELECT ready,name FROM agent WHERE id=?1 AND
-            (ready OR enrolled_at>strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-1 day'))",
+    let enrollment: Option<(bool, String, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT ready,name,strftime('%Y-%m-%dT%H:%M:%f000Z',enrolled_at) FROM agent WHERE id=?1",
     )
     .bind(agent.hyphenated())
     .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(Problem(
-        axum::http::StatusCode::GONE,
-        "enrollment_expired",
-        "This enrollment expired. Open Add server again to generate a new token.",
-    ))?;
-    if ready {
-        return if saved_name == name {
-            Ok(Value::Null)
-        } else {
-            Err(Problem(
+    .await?;
+    match activation(
+        enrollment.as_ref().map(|(ready, name, at)| {
+            (
+                *ready,
+                name.as_str(),
+                at.unwrap_or(DateTime::<Utc>::MIN_UTC),
+            )
+        }),
+        name,
+        Utc::now(),
+    ) {
+        Activation::Activate => {}
+        Activation::AlreadySaved => return Ok(Value::Null),
+        Activation::Expired => {
+            return Err(Problem(
+                axum::http::StatusCode::GONE,
+                "enrollment_expired",
+                "This enrollment expired. Open Add server again to generate a new token.",
+            ));
+        }
+        Activation::NameConflict => {
+            return Err(Problem(
                 axum::http::StatusCode::CONFLICT,
                 "server_already_saved",
                 "This server is already saved. Use Edit server to change its name.",
-            ))
-        };
+            ));
+        }
     }
     sqlx::query("UPDATE agent SET name=?2,ready=1 WHERE id=?1 AND NOT ready")
         .bind(agent.hyphenated())

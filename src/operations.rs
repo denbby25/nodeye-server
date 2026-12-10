@@ -1,5 +1,4 @@
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{SqliteExecutor, SqlitePool};
 use uuid::{Uuid, fmt::Hyphenated};
@@ -8,39 +7,13 @@ use crate::{
     App,
     audit::{self, Actor, Module},
     auth::Problem,
-    gateway::{Gateway, operation_stream},
+    gateway::Gateway,
     protocol::{self as wire, ContainerAction, ExecuteContainerOperation, server_frame::Payload},
     settings,
 };
 
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Action {
-    Start,
-    Stop,
-    Restart,
-    Recreate,
-    Remove,
-    #[serde(skip)]
-    PullImage(String),
-}
-
-impl Action {
-    fn names(&self) -> (&'static str, ContainerAction) {
-        match self {
-            Self::Start => ("start", ContainerAction::Start),
-            Self::Stop => ("stop", ContainerAction::Stop),
-            Self::Restart => ("restart", ContainerAction::Restart),
-            Self::Recreate => ("recreate", ContainerAction::PullAndRecreateRunning),
-            Self::PullImage(_) => ("pull_image", ContainerAction::PullImage),
-            Self::Remove => ("remove", ContainerAction::Remove),
-        }
-    }
-}
-
-pub(crate) fn exact_docker_id(container: &str) -> bool {
-    container.len() == 64 && container.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
+pub(crate) use nodeye_monitoring::docker::{Action, exact_docker_id};
+use nodeye_monitoring::docker::{operation_description, outcome_state, stream_event};
 
 pub(crate) async fn target<'db>(
     app: &App,
@@ -309,14 +282,7 @@ pub(crate) async fn record_result(
             if let Some((actor, action, target, false, ip)) =
                 updated.as_ref().filter(|_| state == "succeeded")
             {
-                let description = match action.as_str() {
-                    "start" => "Started container",
-                    "stop" => "Stopped container",
-                    "restart" => "Restarted container",
-                    "remove" => "Removed container",
-                    "pull_image" => "Pulled Docker image",
-                    _ => "Recreated container",
-                };
+                let description = operation_description(action.as_str());
                 let actor = Actor {
                     name: actor,
                     ip_address: ip.as_deref().and_then(|value| value.parse().ok()),
@@ -341,32 +307,6 @@ pub(crate) async fn record_result(
     Ok(())
 }
 
-fn outcome_state(outcome: i32) -> &'static str {
-    match wire::OperationOutcome::try_from(outcome).unwrap_or_default() {
-        wire::OperationOutcome::Succeeded => "succeeded",
-        wire::OperationOutcome::Rejected => "rejected",
-        wire::OperationOutcome::Failed => "failed",
-        _ => "unknown",
-    }
-}
-
-pub(crate) fn stream_event(
-    event: &wire::container_operation_event::Event,
-) -> Option<operation_stream::Event> {
-    use wire::container_operation_event::Event;
-    Some(match event {
-        Event::Output(chunk) => {
-            let bytes = &chunk.data[..chunk.data.len().min(4096)];
-            operation_stream::Event::Output(String::from_utf8_lossy(bytes).into_owned())
-        }
-        Event::Progress(progress) => operation_stream::Event::Progress(progress.message.clone()),
-        Event::Result(result) => operation_stream::Event::End {
-            state: outcome_state(result.outcome).into(),
-            message: result.error.as_ref().map(|error| error.message.clone()),
-        },
-    })
-}
-
 pub(crate) async fn watching(app: &App, id: Uuid) -> Result<(), Problem> {
     let exists: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM container_operation WHERE id=?1)")
@@ -381,34 +321,5 @@ pub(crate) async fn watching(app: &App, id: Uuid) -> Result<(), Problem> {
             "operation_not_found",
             "The operation could not be found.",
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn output_events_map_to_stream_output() {
-        use wire::container_operation_event::Event;
-        let event = Event::Output(wire::ConsoleChunk {
-            channel: 0,
-            data: b"line\n".to_vec(),
-        });
-        assert_eq!(
-            stream_event(&event),
-            Some(operation_stream::Event::Output("line\n".into()))
-        );
-        let result = Event::Result(wire::OperationResult {
-            outcome: wire::OperationOutcome::Succeeded as i32,
-            ..Default::default()
-        });
-        assert_eq!(
-            stream_event(&result),
-            Some(operation_stream::Event::End {
-                state: "succeeded".into(),
-                message: None,
-            })
-        );
     }
 }

@@ -1,23 +1,18 @@
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, Weak},
-    time::Duration,
-};
+use nodeye_monitoring::views;
+use std::collections::HashMap;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::types::Json;
-use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 use uuid::{Uuid, fmt::Hyphenated};
 
 use crate::{
     App, alerts,
     auth::Problem,
     charts, enrollment,
-    gateway::LiveInventory,
     image_updates::RESULT_TTL_SECONDS,
     monitor,
     operations::exact_docker_id,
@@ -25,120 +20,19 @@ use crate::{
     uptime_heartbeat::{self, DETAIL_HEARTBEAT_SLOTS, HeartbeatCheck, LIST_HEARTBEAT_SLOTS},
 };
 
-#[derive(Deserialize, PartialEq)]
-#[serde(tag = "page", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum View {
-    Overview,
-    Servers {
-        agent: Option<Uuid>,
-        interface: Option<String>,
-        probe: Option<Uuid>,
-        list: Option<ServerList>,
-        #[serde(default)]
-        charts: bool,
-    },
-    Docker {
-        agent: Option<Uuid>,
-    },
-    Containers {
-        agent: Option<Uuid>,
-        container: Option<String>,
-    },
-    ContainerLogs {
-        agent: Option<Uuid>,
-        container: String,
-    },
-    Uptime {
-        probe: Option<Uuid>,
-    },
-    Alerts {
-        agent: Option<Uuid>,
-        #[serde(default)]
-        list: alerts::Filters,
-    },
-    Account,
-    Settings,
-}
-
-const SERVER_PAGE_SIZE: usize = 10;
-
-#[derive(Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ServerList {
-    search: Option<String>,
-    status: Option<ServerStatus>,
-    after: Option<String>,
-}
-
-#[derive(Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-enum ServerStatus {
-    Online,
-    Offline,
-    Paused,
-    Pending,
-}
+pub(super) use nodeye_monitoring::commands::View;
+use nodeye_monitoring::commands::{SERVER_PAGE_SIZE, ServerList, ServerStatus};
 
 #[derive(Deserialize, Serialize)]
 struct ServerCursor(i32, i64, String, Uuid);
 
-const SNAPSHOT_REUSE: Duration = Duration::from_millis(900);
-const MAX_CACHED_SNAPSHOT_BYTES: usize = 512 * 1024;
-
-/// Each workspace shares refreshes for identical views among its active sockets.
-#[derive(Default)]
-pub(crate) struct LiveSnapshots {
-    views: Mutex<Vec<Weak<LiveView>>>,
-}
-
-impl LiveSnapshots {
-    pub(super) fn subscribe(&self, view: View) -> Arc<LiveView> {
-        let mut views = self.views.lock().expect("live snapshot registry");
-        views.retain(|entry| entry.strong_count() != 0);
-        if let Some(shared) = views
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find(|entry| entry.view == view)
-        {
-            return shared;
-        }
-        let shared = Arc::new(LiveView {
-            view,
-            last: AsyncMutex::new(None),
-        });
-        views.push(Arc::downgrade(&shared));
-        shared
-    }
-}
-
-pub(super) struct LiveView {
-    pub(super) view: View,
-    last: AsyncMutex<Option<(Instant, Arc<str>)>>,
-}
-
-impl LiveView {
-    pub(super) async fn refresh(&self, app: &App) -> Result<Arc<str>, Problem> {
-        let mut last = self.last.lock().await;
-        if let Some((at, value)) = last.as_ref()
-            && at.elapsed() < SNAPSHOT_REUSE
-        {
-            return Ok(value.clone());
-        }
-        // Release an expired frame before the database read, including when it fails.
-        *last = None;
-        let started = Instant::now();
-        let frame: Arc<str> = snapshot(app, &self.view).await?.to_string().into();
-        if frame.len() <= MAX_CACHED_SNAPSHOT_BYTES {
-            *last = Some((started, frame.clone()));
-        }
-        Ok(frame)
-    }
-}
+pub(crate) use nodeye_monitoring::subscriptions::LiveSnapshots;
 
 pub(super) async fn snapshot(app: &App, view: &View) -> Result<Value, Problem> {
     let time_zone = settings::time_zone(&app.db).await?;
     let display_zone = time_zone.parse().unwrap_or(Tz::UTC);
     let mut data = match view {
+        View::Plans => Err(Problem::INVALID),
         View::Overview => overview(app, display_zone).await,
         View::Servers {
             agent,
@@ -332,82 +226,15 @@ pub(super) async fn server_rows(
             .and_then(|id| Uuid::parse_str(id).ok());
         let inventory = id.and_then(|id| app.gateway.inventory(id));
         let live = id.and_then(|id| hosts.get(&id));
-        let online = live.is_some() && server["online"] == true;
-        let host = live
-            .and_then(Option::as_deref)
-            .map_or(&Value::Null, |sample| &sample["host"]);
-        server["online"] = json!(online);
-        server["cpu"] = host["cpu"].clone();
-        server["memory"] = host["memory"].clone();
-        server["uptime_seconds"] = if online {
-            host["uptime_seconds"].clone()
-        } else {
-            Value::Null
-        };
-        server["network_rates"] = if online {
-            network_rates(&host["network"])
-        } else {
-            Value::Null
-        };
-        if include_storage {
-            server["ip_address"] = host["addresses"][0]["address"].clone();
-            server["load"] = if online {
-                host["load"].clone()
-            } else {
-                Value::Null
-            };
-            server["storage"] = storage_summary(&host["filesystems"]);
-        }
-        server["host"] = inventory
-            .as_ref()
-            .map_or(Value::Null, |value| value.data["docker_host"].clone());
-        server["containers"] = json!(
-            inventory
-                .as_ref()
-                .and_then(|value| value.data["containers"].as_array())
-                .map_or(0, Vec::len)
+        views::server_row(
+            server,
+            live.is_some(),
+            live.and_then(Option::as_deref),
+            inventory.as_ref().map(|inventory| &inventory.data),
+            include_storage,
         );
     }
     Ok(servers)
-}
-
-fn network_rates(network: &Value) -> Value {
-    let Some(links) = network.as_array() else {
-        return Value::Null;
-    };
-    let eligible = links.iter().filter(|link| {
-        charts::bandwidth_interface(link)
-            && link["received"].as_u64().is_some_and(|bytes| bytes > 0)
-            && link["transmitted"].as_u64().is_some_and(|bytes| bytes > 0)
-    });
-    json!({
-        "receive_rate":charts::sum_rates(eligible.clone(), "receive_rate"),
-        "transmit_rate":charts::sum_rates(eligible, "transmit_rate")
-    })
-}
-
-fn storage_summary(filesystems: &Value) -> Value {
-    let Some(disks) = filesystems.as_array().filter(|disks| !disks.is_empty()) else {
-        return Value::Null;
-    };
-    let sum = |field: &str| {
-        disks
-            .iter()
-            .filter_map(|disk| disk[field].as_u64().map(u128::from))
-            .reduce(|total, bytes| total + bytes)
-            .map(|total| {
-                serde_json::Number::from_u128(total).unwrap_or_else(|| {
-                    serde_json::Number::from_f64(total as f64).expect("finite byte count")
-                })
-            })
-    };
-    json!({
-        "path":(disks.len() == 1).then(|| &disks[0]["path"]),
-        "disks":disks.len(),
-        "used":sum("used"),
-        "capacity":sum("capacity"),
-        "available":sum("available"),
-    })
 }
 
 async fn server_detail(
@@ -532,7 +359,13 @@ async fn docker_detail(app: &App, agent: Uuid) -> Result<Value, Problem> {
     let inventory = app.gateway.inventory(agent);
     let mut servers = container_servers(&app.db, &[agent]).await?;
     let server = servers.pop();
-    let mut containers = container_rows(server.iter().zip(inventory.as_deref()), None);
+    let mut containers = views::container_rows(
+        server
+            .iter()
+            .map(ContainerServer::view)
+            .zip(inventory.as_deref()),
+        None,
+    );
     let limited = containers.len() > 500;
     containers.truncate(500);
     Ok(json!({
@@ -540,32 +373,9 @@ async fn docker_detail(app: &App, agent: Uuid) -> Result<Value, Problem> {
         "recreate":app.gateway.recreate(agent),"remove":app.gateway.remove_containers(agent),
         "prune":app.gateway.can_prune(agent),
         "auto_updates":settings::auto_updates(&app.db, agent).await?,
-        "docker_summary":docker_summary(server.as_ref(), inventory.as_deref()),
+        "docker_summary":views::docker_summary(server.as_ref().map(ContainerServer::view), inventory.as_deref(), json!(server.as_ref().and_then(|server| server.updates_checked_at.as_ref()))),
         "docker_inventory_revision":inventory.map(|value| value.resource_revision),
     }))
-}
-
-fn docker_summary(server: Option<&ContainerServer>, inventory: Option<&LiveInventory>) -> Value {
-    let updates_checked_at = server.and_then(|server| server.updates_checked_at.as_ref());
-    if inventory.is_none() && updates_checked_at.is_none() {
-        return Value::Null;
-    }
-    let items = inventory.and_then(|inventory| inventory.data["containers"].as_array());
-    let updates = server.zip(items).map(|(server, items)| {
-        items
-            .iter()
-            .filter(|item| server.image_update(item))
-            .count()
-    });
-    json!({
-        "images":inventory.map(|inventory| &inventory.data["resources"]["images_usage"]),
-        "volumes":inventory.map(|inventory| &inventory.data["resources"]["volumes_usage"]),
-        "running":items.map(|items| items.iter().filter(|item| item["state"] == "running").count()),
-        "unhealthy":items.map(|items| items.iter().filter(|item| item["health"] == "unhealthy").count()),
-        "total":items.map(Vec::len),
-        "updates":updates,
-        "updates_checked_at":updates_checked_at,
-    })
 }
 
 #[derive(sqlx::FromRow)]
@@ -582,11 +392,13 @@ impl ContainerServer {
         self.id.into_uuid()
     }
 
-    fn image_update(&self, item: &Value) -> bool {
-        item["id"]
-            .as_str()
-            .and_then(|id| self.updates.get(id))
-            .is_some_and(|reference| item["image"].as_str() == Some(reference.as_str()))
+    fn view(&self) -> views::ContainerServer<'_> {
+        views::ContainerServer {
+            id: self.id(),
+            name: &self.name,
+            fresh: self.fresh,
+            updates: &self.updates,
+        }
     }
 }
 
@@ -612,55 +424,6 @@ async fn container_servers(
     .await
 }
 
-fn container_rows<'a>(
-    sources: impl IntoIterator<Item = (&'a ContainerServer, &'a LiveInventory)>,
-    container: Option<&str>,
-) -> Vec<Value> {
-    let mut rows: Vec<_> = sources
-        .into_iter()
-        .flat_map(|(server, inventory)| {
-            inventory.data["containers"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(move |item| container.is_none_or(|id| item["id"] == id))
-                .map(move |item| (server, item))
-        })
-        .collect();
-    let compare = |(a, left): &(&ContainerServer, &Value),
-                   (b, right): &(&ContainerServer, &Value)| {
-        (
-            a.name.as_str(),
-            left["name"].as_str(),
-            a.id(),
-            left["id"].as_str(),
-        )
-            .cmp(&(
-                b.name.as_str(),
-                right["name"].as_str(),
-                b.id(),
-                right["id"].as_str(),
-            ))
-    };
-    // Keep one extra row so clients can tell whether the 500-row list was truncated.
-    const LIMIT: usize = 501;
-    if rows.len() > LIMIT {
-        rows.select_nth_unstable_by(LIMIT, compare);
-        rows.truncate(LIMIT);
-    }
-    rows.sort_unstable_by(compare);
-    rows.into_iter()
-        .map(|(server, item)| {
-            let mut row = item.clone();
-            row["agent"] = json!(server.id());
-            row["server_name"] = json!(server.name);
-            row["image_update"] = json!(server.image_update(item));
-            row["fresh"] = json!(server.fresh);
-            row
-        })
-        .collect()
-}
-
 async fn container_list(
     app: &App,
     agent: Option<Uuid>,
@@ -677,10 +440,10 @@ async fn container_list(
     };
     let ids: Vec<_> = inventories.keys().copied().collect();
     let servers = container_servers(&app.db, &ids).await?;
-    Ok(container_rows(
+    Ok(views::container_rows(
         servers
             .iter()
-            .filter_map(|server| Some((server, inventories.get(&server.id())?.as_ref()))),
+            .filter_map(|server| Some((server.view(), inventories.get(&server.id())?.as_ref()))),
         container,
     ))
 }
@@ -763,23 +526,22 @@ async fn uptime(app: &App, probe: Option<Uuid>, display_zone: Tz) -> Result<Valu
     .await?;
     let now = Utc::now();
     let mut checks: HashMap<String, Vec<HeartbeatCheck>> = HashMap::new();
-    for row in uptime_heartbeat::candidates(&app.db, None, LIST_HEARTBEAT_SLOTS as i64).await? {
-        checks
-            .entry(row.probe_id.clone())
-            .or_default()
-            .push(row.into());
+    for (probe, check) in
+        uptime_heartbeat::candidates(&app.db, None, LIST_HEARTBEAT_SLOTS as i64).await?
+    {
+        checks.entry(probe).or_default().push(check);
     }
     uptime_heartbeat::apply_heartbeats(&mut probes, &checks, now);
     for probe in &mut probes {
         probe["last_checked_timestamp"] =
-            display_timestamp(&probe["last_checked_at"], display_zone);
+            views::display_timestamp(&probe["last_checked_at"], display_zone);
     }
     let heartbeat_slots = if let Some(id) = probe {
         let checks: Vec<HeartbeatCheck> =
             uptime_heartbeat::candidates(&app.db, Some(id), DETAIL_HEARTBEAT_SLOTS as i64)
                 .await?
                 .into_iter()
-                .map(HeartbeatCheck::from)
+                .map(|(_, check)| check)
                 .collect();
         let selected_id = json!(id);
         probes
@@ -812,7 +574,7 @@ async fn uptime(app: &App, probe: Option<Uuid>, display_zone: Tz) -> Result<Valu
         Vec::new()
     };
     for sample in &mut history {
-        sample["timestamp"] = display_timestamp(&sample["observed_at"], display_zone);
+        sample["timestamp"] = views::display_timestamp(&sample["observed_at"], display_zone);
     }
     let events = crate::uptime_history::events(&app.db, probe, display_zone).await?;
     let summary = if let Some(probe) = probe {
@@ -823,15 +585,6 @@ async fn uptime(app: &App, probe: Option<Uuid>, display_zone: Tz) -> Result<Valu
     Ok(
         json!({"probes":probes,"history":history,"heartbeat_slots":heartbeat_slots,"push_url":push_url,"uptime_events":events,"uptime_summary":summary,
             "server_options":server_options(app, Some(&online)).await?}),
-    )
-}
-
-fn display_timestamp(value: &Value, zone: Tz) -> Value {
-    json!(
-        value
-            .as_str()
-            .and_then(|value| value.parse::<DateTime<Utc>>().ok())
-            .map(|instant| crate::time_zone::display(instant, zone))
     )
 }
 
@@ -863,28 +616,7 @@ async fn probe_history(app: &App, probe: Uuid) -> Result<Vec<Value>, sqlx::Error
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn shared_snapshot_is_released_with_the_last_subscription() {
-        let registry = LiveSnapshots::default();
-        let first = registry.subscribe(View::Docker { agent: None });
-        let second = registry.subscribe(View::Docker { agent: None });
-        let other = registry.subscribe(View::Docker {
-            agent: Some(Uuid::nil()),
-        });
-        assert!(Arc::ptr_eq(&first, &second));
-        assert!(!Arc::ptr_eq(&first, &other));
-        let frame: Arc<str> = "{}".into();
-        *first.last.lock().await = Some((Instant::now(), frame.clone()));
-
-        drop(first);
-        assert_eq!(Arc::strong_count(&frame), 2);
-        drop(second);
-        assert_eq!(Arc::strong_count(&frame), 1);
-        let replacement = registry.subscribe(View::Docker { agent: None });
-        assert!(replacement.last.lock().await.is_none());
-        assert_eq!(registry.views.lock().unwrap().len(), 2);
-    }
+    use nodeye_monitoring::gateway::LiveInventory;
 
     #[tokio::test]
     async fn docker_snapshot_matches_only_current_image_checks() {
@@ -918,13 +650,24 @@ mod tests {
             ]}),
             resource_revision: Uuid::new_v4(),
         };
-        let rows = container_rows(servers.iter().map(|server| (server, &inventory)), None);
+        let rows = views::container_rows(
+            servers.iter().map(|server| (server.view(), &inventory)),
+            None,
+        );
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0]["fresh"], true);
         assert_eq!(rows[0]["image_update"], true);
         assert_eq!(rows[1]["image_update"], false);
         assert_eq!(rows[2]["image_update"], false);
-        let summary = docker_summary(servers.first(), Some(&inventory));
+        let summary = views::docker_summary(
+            servers.first().map(ContainerServer::view),
+            Some(&inventory),
+            json!(
+                servers
+                    .first()
+                    .and_then(|server| server.updates_checked_at.as_ref())
+            ),
+        );
         assert_eq!(summary["running"], 2);
         assert_eq!(summary["updates"], 1);
         assert!(summary["updates_checked_at"].is_string());

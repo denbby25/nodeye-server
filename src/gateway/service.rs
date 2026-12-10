@@ -1,8 +1,9 @@
-use std::{collections::VecDeque, net::SocketAddr, time::Duration};
+use nodeye_monitoring::gateway::traffic::{AgentInbound, AgentResponseStream};
+use nodeye_monitoring::session::{self, acknowledge, send, watch_telemetry};
+use std::{net::SocketAddr, time::Duration};
 
 use axum::extract::ConnectInfo;
 use chrono::Utc;
-use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tonic::{Request, Response, Status, Streaming};
 use uuid::{Uuid, fmt::Hyphenated};
@@ -18,15 +19,9 @@ use crate::{
     },
 };
 
-use super::{
-    Link,
-    telemetry::{self, when},
-    traffic::{AgentInbound, AgentResponseStream},
-};
+use super::telemetry;
 
 const MAX_FRAME: usize = 512 * 1024;
-const AGENT_FRAMES_PER_SECOND: usize = 300;
-
 #[derive(Clone)]
 pub(crate) struct AgentService(App);
 
@@ -83,70 +78,15 @@ async fn accept_session(
 
     let mut inbound = AgentInbound::new(request.into_inner());
     let hello = match inbound.receive(5).await? {
-        Some(AgentPayload::Hello(hello))
-            if hello.agent_id == agent.to_string() && hello.poll_interval_ms == 1_000 =>
-        {
-            hello
-        }
-        _ => return Err(Status::invalid_argument("valid agent hello required")),
+        Some(AgentPayload::Hello(hello)) => Some(hello),
+        _ => None,
     };
-    let boot =
-        Uuid::parse_str(&hello.boot_id).map_err(|_| Status::invalid_argument("invalid boot ID"))?;
-    let (sender, receiver) = mpsc::channel(32);
+    let (boot, hello) = session::boot_id(agent, hello)?;
+    let (sender, receiver) = mpsc::channel(session::COMMAND_CAPACITY);
     let (cancelled, cancel) = watch::channel(false);
     let traffic = inbound.traffic.clone();
-    {
-        let mut agents = app.gateway.agents.lock().expect("agent registry");
-        if agents.contains_key(&agent) {
-            return Err(Status::already_exists(
-                "this enrollment already has an active connection",
-            ));
-        }
-        agents.insert(
-            agent,
-            Link {
-                commands: sender.clone(),
-                cancelled,
-                traffic: traffic.clone(),
-                controls: hello
-                    .capabilities
-                    .contains(&(wire::Capability::ContainerLifecycle as i32)),
-                recreate: hello
-                    .capabilities
-                    .contains(&(wire::Capability::ContainerRecreate as i32)),
-                remove_containers: hello
-                    .capabilities
-                    .contains(&(wire::Capability::ContainerRemove as i32)),
-                history: hello
-                    .capabilities
-                    .contains(&(wire::Capability::MetricHistory as i32)),
-                history_request: None,
-                prune: hello
-                    .capabilities
-                    .contains(&(wire::Capability::DockerPrune as i32)),
-                image_checks: hello
-                    .capabilities
-                    .contains(&(wire::Capability::ImageUpdateCheck as i32)),
-                uptime: hello
-                    .capabilities
-                    .contains(&(wire::Capability::Uptime as i32)),
-                uptime_push_url: hello
-                    .uptime_push_url
-                    .filter(|url| crate::uptime_settings::valid_push_url(url)),
-                host_processes: hello
-                    .capabilities
-                    .contains(&(wire::Capability::HostProcesses as i32)),
-                process_name_sort: hello
-                    .capabilities
-                    .contains(&(wire::Capability::HostProcessNameSort as i32)),
-                process_reads: Default::default(),
-                process_request: None,
-                active_prune: None,
-                samples: VecDeque::with_capacity(60),
-                inventory: None,
-            },
-        );
-    }
+    app.gateway
+        .register(agent, &hello, sender.clone(), cancelled, traffic.clone())?;
     let recovers_prune = hello
         .capabilities
         .contains(&(wire::Capability::DockerPruneJournal as i32));
@@ -184,7 +124,9 @@ async fn accept_session(
             }
         }
     });
-    Ok(Response::new(AgentResponseStream::new(receiver, traffic)))
+    Ok(Response::new(AgentResponseStream::new(
+        receiver, traffic, None,
+    )))
 }
 
 fn parse_token(token: &str) -> Option<(Uuid, &str)> {
@@ -202,17 +144,6 @@ fn unauthenticated() -> Status {
 fn database(error: sqlx::Error) -> Status {
     let _ = Problem::from(error);
     Status::unavailable("database unavailable")
-}
-
-fn send(
-    sender: &mpsc::Sender<Result<ServerFrame, Status>>,
-    payload: ServerPayload,
-) -> Result<(), Status> {
-    sender
-        .try_send(Ok(ServerFrame {
-            payload: Some(payload),
-        }))
-        .map_err(|_| Status::resource_exhausted("agent receive queue is full"))
 }
 
 async fn drive(
@@ -245,7 +176,7 @@ async fn drive(
     let mut log_zone = app.log_zone.subscribe();
     watch_telemetry(sender, log_zone.borrow_and_update().name())?;
     acknowledge(sender, boot, through)?;
-    let pending: Vec<Hyphenated> = sqlx::query_scalar("SELECT id FROM container_operation WHERE agent_id=?1 AND state='pending' ORDER BY created_at DESC LIMIT 15")
+    let pending: Vec<Hyphenated> = sqlx::query_scalar("SELECT id FROM container_operation WHERE agent_id=?1 AND state IN ('pending','unknown') ORDER BY created_at DESC LIMIT 15")
         .bind(agent.hyphenated()).fetch_all(&app.db).await.map_err(database)?;
     for id in pending {
         send(
@@ -256,8 +187,7 @@ async fn drive(
             }),
         )?;
     }
-    let mut last_metric = tokio::time::Instant::now();
-    let mut budget = AGENT_FRAMES_PER_SECOND;
+    let mut budget = session::FrameBudget::default();
     let supports_uptime = app.gateway.uptime_agents().contains(&agent);
     let mut sync_uptime = tokio::time::interval(Duration::from_secs(1));
     sync_uptime.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -303,61 +233,50 @@ async fn drive(
             }
             result = inbound.receive(4) => result?,
         };
-        if last_metric.elapsed() >= Duration::from_secs(1) {
-            budget = AGENT_FRAMES_PER_SECOND;
-            last_metric = tokio::time::Instant::now();
-        }
         // A requested history response can send all 120 samples and its terminator at once.
         let history_sender = match &payload {
             Some(AgentPayload::MetricHistory(chunk)) => app.gateway.history_sender(agent, chunk),
             _ => None,
         };
-        if history_sender.is_none() {
-            if budget == 0 {
-                return Err(Status::resource_exhausted("frame rate exceeded"));
-            }
-            budget -= 1;
-        }
+        budget.receive(history_sender.is_some())?;
         match payload {
             Some(AgentPayload::Metrics(batch)) => {
-                let sequence = i64::try_from(batch.sequence).unwrap_or(-1);
-                if batch.boot_id != boot.to_string()
-                    || sequence <= 0
-                    || sequence > through.saturating_add(1)
-                {
-                    return Err(Status::invalid_argument("noncontiguous metric sequence"));
-                }
-                if sequence > through {
-                    if let Some(sample) =
-                        telemetry::accept_metrics(&app.db, agent, boot, sequence, batch)
-                            .await
-                            .map_err(database)?
-                    {
-                        app.gateway.record(agent, sample);
+                let sequence = session::sequence(boot, &batch.boot_id, batch.sequence)
+                    .ok_or_else(session::metric_sequence_error)?;
+                match session::advance(through, sequence..=sequence) {
+                    session::CursorAdvance::Invalid => return Err(session::metric_sequence_error()),
+                    session::CursorAdvance::Replayed => {}
+                    session::CursorAdvance::Advance(_) => {
+                        if let Some(sample) =
+                            telemetry::accept_metrics(&app.db, agent, boot, sequence, batch)
+                                .await
+                                .map_err(database)?
+                        {
+                            app.gateway.record(agent, sample);
+                        }
+                        through = sequence;
                     }
-                    through = sequence;
                 }
                 acknowledge(sender, boot, through)?;
             }
             Some(AgentPayload::TelemetryGap(gap)) => {
-                let last = i64::try_from(gap.last_unavailable_sequence).unwrap_or(-1);
-                if gap.boot_id != boot.to_string()
-                    || gap.first_unavailable_sequence == 0
-                    || gap.first_unavailable_sequence > through as u64 + 1
-                    || gap.first_unavailable_sequence > gap.last_unavailable_sequence
-                    || last < 0
-                {
-                    return Err(Status::invalid_argument("invalid telemetry gap"));
-                }
-                if last > through {
-                    telemetry::record_gap(&app.db, agent, boot, through + 1, last)
-                        .await
-                        .map_err(database)?;
-                    log::warn!(
-                        "Agent {agent} reported a telemetry gap (boot {boot}, sequences {} to {last})",
-                        through + 1
-                    );
-                    through = last;
+                let first = session::sequence(boot, &gap.boot_id, gap.first_unavailable_sequence)
+                    .ok_or_else(session::gap_sequence_error)?;
+                let last = session::sequence(boot, &gap.boot_id, gap.last_unavailable_sequence)
+                    .ok_or_else(session::gap_sequence_error)?;
+                match session::advance(through, first..=last) {
+                    session::CursorAdvance::Invalid => return Err(session::gap_sequence_error()),
+                    session::CursorAdvance::Replayed => {}
+                    session::CursorAdvance::Advance(range) => {
+                        telemetry::record_gap(&app.db, agent, boot, *range.start(), last)
+                            .await
+                            .map_err(database)?;
+                        log::warn!(
+                            "Agent {agent} reported a telemetry gap (boot {boot}, sequences {} to {last})",
+                            range.start()
+                        );
+                        through = last;
+                    }
                 }
                 acknowledge(sender, boot, through)?;
             }
@@ -388,23 +307,7 @@ async fn drive(
                     app.gateway.finish_history(agent, id);
                 }
             }
-            Some(AgentPayload::Log(value)) => {
-                if let (Ok(id), Some(event)) = (Uuid::parse_str(&value.stream_id), value.event) {
-                    match event {
-                        wire::container_log_event::Event::Chunk(chunk) => {
-                            if let Some(output) = chunk.output {
-                                let bytes = &output.data[..output.data.len().min(8192)];
-                                app.gateway.log(agent, id, json!({
-                                    "type":"log.chunk","stream":id,"time":when(chunk.observed_at),
-                                    "channel":output.channel,"text":String::from_utf8_lossy(bytes)
-                                }), false);
-                            }
-                        }
-                        wire::container_log_event::Event::End(end) => app.gateway.log(agent, id,
-                            json!({"type":"log.end","stream":id,"error":end.error.map(|error|error.message)}), true),
-                    }
-                }
-            }
+            Some(AgentPayload::Log(value)) => app.gateway.accept_log(agent, value),
             Some(AgentPayload::ImageCheck(result)) => app.gateway.finish_image_check(agent, result),
             Some(AgentPayload::UptimeResult(result)) if supports_uptime && result.sequence > 0 => {
                 if result.sequence > uptime_ack {
@@ -426,31 +329,4 @@ async fn drive(
             None => return Ok(()),
         }
     }
-}
-
-fn watch_telemetry(
-    sender: &mpsc::Sender<Result<ServerFrame, Status>>,
-    zone: &str,
-) -> Result<(), Status> {
-    send(
-        sender,
-        ServerPayload::WatchTelemetry(wire::WatchTelemetry {
-            interval_ms: 1_000,
-            time_zone: zone.to_owned(),
-        }),
-    )
-}
-
-fn acknowledge(
-    sender: &mpsc::Sender<Result<ServerFrame, Status>>,
-    boot: Uuid,
-    through: i64,
-) -> Result<(), Status> {
-    send(
-        sender,
-        ServerPayload::TelemetryAck(wire::TelemetryAck {
-            boot_id: boot.to_string(),
-            through_sequence: through as u64,
-        }),
-    )
 }

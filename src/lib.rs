@@ -8,7 +8,7 @@ mod database;
 mod docker;
 mod enrollment;
 mod gateway;
-pub use gateway::{AgentResponseStream, GrpcTrafficTotals};
+pub use nodeye_monitoring::gateway::{AgentResponseStream, GrpcTrafficTotals};
 mod image_updates;
 mod logging;
 mod monitor;
@@ -18,12 +18,10 @@ mod settings;
 mod time_zone;
 mod uptime_heartbeat;
 mod uptime_history;
-mod uptime_settings;
+use nodeye_monitoring::uptime_settings;
 mod web;
 
-pub mod protocol {
-    tonic::include_proto!("nodeye.agent.v1");
-}
+pub use nodeye_monitoring::protocol;
 
 use std::{
     env, error::Error, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc, time::Duration,

@@ -1,382 +1,39 @@
-use std::collections::HashMap;
-
 use chrono::{DateTime, Utc};
-use serde_json::{Value, json};
+use futures_util::TryStreamExt;
+use nodeye_monitoring::uptime_heartbeat::Candidates;
+pub(crate) use nodeye_monitoring::uptime_heartbeat::{
+    DETAIL_HEARTBEAT_SLOTS, HeartbeatCheck, LIST_HEARTBEAT_SLOTS, apply_heartbeats,
+    selected_heartbeat_slots,
+};
 use sqlx::SqlitePool;
 use uuid::Uuid;
-
-pub(crate) const LIST_HEARTBEAT_SLOTS: usize = 24;
-pub(crate) const DETAIL_HEARTBEAT_SLOTS: usize = 60;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HeartbeatStatus {
-    Up,
-    Down,
-    Pending,
-}
-
-impl HeartbeatStatus {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Up => "up",
-            Self::Down => "down",
-            Self::Pending => "pending",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct HeartbeatCheck {
-    pub bucket: i64,
-    pub observed_at: DateTime<Utc>,
-    pub success: bool,
-    pub pending: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct HeartbeatSlot {
-    pub status: Option<HeartbeatStatus>,
-    pub observed_at: Option<DateTime<Utc>>,
-}
-
-pub(crate) fn build_slots(
-    anchor: Option<DateTime<Utc>>,
-    interval_seconds: i64,
-    slot_count: usize,
-    now: DateTime<Utc>,
-    checks: &[HeartbeatCheck],
-) -> Vec<HeartbeatSlot> {
-    let mut slots = vec![
-        HeartbeatSlot {
-            status: None,
-            observed_at: None
-        };
-        slot_count
-    ];
-    let Some(anchor) = anchor else {
-        return slots;
-    };
-    if interval_seconds <= 0 || slot_count == 0 {
-        return slots;
-    }
-    let elapsed = (now - anchor).num_seconds().max(0);
-    let tail = usize::try_from(elapsed / interval_seconds)
-        .unwrap_or(usize::MAX)
-        .min(slot_count);
-    for check in checks {
-        let Ok(bucket) = usize::try_from(check.bucket) else {
-            continue;
-        };
-        let Some(index) = bucket.checked_add(tail) else {
-            continue;
-        };
-        if index >= slot_count {
-            continue;
-        }
-        let slot = &mut slots[index];
-        if slot.status.is_some() {
-            continue;
-        }
-        let status = if check.pending {
-            HeartbeatStatus::Pending
-        } else if check.success {
-            HeartbeatStatus::Up
-        } else {
-            HeartbeatStatus::Down
-        };
-        *slot = HeartbeatSlot {
-            status: Some(status),
-            observed_at: Some(check.observed_at),
-        };
-    }
-    slots
-}
-
-fn probe_anchor(probe: &Value) -> Option<DateTime<Utc>> {
-    probe["last_checked_at"]
-        .as_str()
-        .and_then(|anchor| anchor.parse().ok())
-}
-
-fn probe_builder_now(
-    probe: &Value,
-    anchor: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) -> DateTime<Utc> {
-    if probe["enabled"].as_bool().unwrap_or(true) {
-        now
-    } else {
-        anchor.unwrap_or(now)
-    }
-}
-
-pub(crate) fn apply_heartbeats(
-    probes: &mut [Value],
-    checks: &HashMap<String, Vec<HeartbeatCheck>>,
-    now: DateTime<Utc>,
-) {
-    for probe in probes {
-        let Some(id) = probe["id"].as_str().map(str::to_owned) else {
-            continue;
-        };
-        let anchor = probe_anchor(probe);
-        let slots = build_slots(
-            anchor,
-            probe["interval_seconds"].as_i64().unwrap_or(0),
-            LIST_HEARTBEAT_SLOTS,
-            probe_builder_now(probe, anchor, now),
-            checks.get(&id).map(Vec::as_slice).unwrap_or(&[]),
-        );
-        probe["heartbeats"] = Value::Array(
-            slots
-                .into_iter()
-                .map(|slot| match slot.status {
-                    Some(status) => json!(status.as_str()),
-                    None => Value::Null,
-                })
-                .collect(),
-        );
-    }
-}
-
-pub(crate) fn selected_heartbeat_slots(
-    probe: &Value,
-    checks: &[HeartbeatCheck],
-    now: DateTime<Utc>,
-    slot_count: usize,
-) -> Vec<Value> {
-    let anchor = probe_anchor(probe);
-    build_slots(
-        anchor,
-        probe["interval_seconds"].as_i64().unwrap_or(0),
-        slot_count,
-        probe_builder_now(probe, anchor, now),
-        checks,
-    )
-    .into_iter()
-    .map(|slot| {
-        json!({
-            "status": slot.status.map(HeartbeatStatus::as_str),
-            "observed_at": slot.observed_at,
-        })
-    })
-    .collect()
-}
-
-#[derive(Debug, sqlx::FromRow)]
-pub(crate) struct CandidateRow {
-    pub probe_id: String,
-    pub observed_at: DateTime<Utc>,
-    pub success: bool,
-    pub pending: bool,
-    pub bucket: i64,
-}
-
-impl From<CandidateRow> for HeartbeatCheck {
-    fn from(row: CandidateRow) -> Self {
-        Self {
-            bucket: row.bucket,
-            observed_at: row.observed_at,
-            success: row.success,
-            pending: row.pending,
-        }
-    }
-}
 
 pub(crate) async fn candidates(
     db: &SqlitePool,
     probe: Option<Uuid>,
     slots: i64,
-) -> Result<Vec<CandidateRow>, sqlx::Error> {
-    sqlx::query_as(
-        "WITH ranked AS (
-  SELECT r.probe_id, r.observed_at, r.success, r.pending,
-    CAST(ROUND((julianday(p.last_checked_at) - julianday(r.observed_at)) * 86400.0 / p.interval_seconds) AS INTEGER) AS bucket,
-    ROW_NUMBER() OVER (
-      PARTITION BY r.probe_id,
-        CAST(ROUND((julianday(p.last_checked_at) - julianday(r.observed_at)) * 86400.0 / p.interval_seconds) AS INTEGER)
-      ORDER BY r.observed_at DESC
-    ) AS rank
-  FROM uptime_probe p
-  CROSS JOIN metrics.probe_result r
-  WHERE r.probe_id = p.id
-    AND p.last_checked_at IS NOT NULL
-    AND (?2 IS NULL OR p.id = ?2)
-    AND r.observed_at >= strftime('%Y-%m-%dT%H:%M:%f000Z', p.last_checked_at, '-' || ((?1 + 2) * p.interval_seconds) || ' seconds')
-    AND r.observed_at <= p.last_checked_at
-)
-SELECT probe_id, observed_at, success, pending, bucket
-FROM ranked
-WHERE rank = 1 AND bucket >= 0 AND bucket <= ?1
-ORDER BY probe_id, observed_at DESC",
+) -> Result<Vec<(String, HeartbeatCheck)>, sqlx::Error> {
+    type Row = (String, DateTime<Utc>, i32, DateTime<Utc>, bool, bool);
+    let mut rows = sqlx::query_as::<_, Row>(
+        "SELECT r.probe_id,p.last_checked_at,p.interval_seconds,r.observed_at,r.success,r.pending
+         FROM uptime_probe p CROSS JOIN metrics.probe_result r
+         WHERE r.probe_id=p.id AND p.last_checked_at IS NOT NULL AND (?2 IS NULL OR p.id=?2)
+           AND r.observed_at >= strftime('%Y-%m-%dT%H:%M:%f000Z',p.last_checked_at,'-' || ((?1 + 1) * p.interval_seconds) || ' seconds')
+           AND r.observed_at <= p.last_checked_at
+         ORDER BY r.probe_id,r.observed_at DESC",
     )
-    .bind(slots)
-    .bind(probe.map(|id| id.hyphenated()))
-    .fetch_all(db)
-    .await
+    .bind(slots).bind(probe.map(|id| id.hyphenated()))
+    .fetch(db);
+    let mut checks = Candidates::new(slots);
+    while let Some((id, anchor, interval, observed, success, pending)) = rows.try_next().await? {
+        checks.push(id, anchor, interval, observed, success, pending);
+    }
+    Ok(checks.finish())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
-    use serde_json::{Value, json};
-    use std::collections::HashMap;
-
-    fn at(seconds: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000 + seconds, 0).unwrap()
-    }
-
-    fn check(
-        bucket: i64,
-        observed_at: DateTime<Utc>,
-        success: bool,
-        pending: bool,
-    ) -> HeartbeatCheck {
-        HeartbeatCheck {
-            bucket,
-            observed_at,
-            success,
-            pending,
-        }
-    }
-
-    fn empty() -> HeartbeatSlot {
-        HeartbeatSlot {
-            status: None,
-            observed_at: None,
-        }
-    }
-
-    fn slot(status: HeartbeatStatus, observed_at: DateTime<Utc>) -> HeartbeatSlot {
-        HeartbeatSlot {
-            status: Some(status),
-            observed_at: Some(observed_at),
-        }
-    }
-
-    #[test]
-    fn no_anchor_returns_all_no_data() {
-        assert_eq!(build_slots(None, 60, 3, at(0), &[]), vec![empty(); 3]);
-    }
-
-    #[test]
-    fn fresh_check_occupies_newest_slot() {
-        let checks = [check(0, at(0), true, false)];
-        assert_eq!(
-            build_slots(Some(at(0)), 60, 3, at(10), &checks),
-            vec![slot(HeartbeatStatus::Up, at(0)), empty(), empty()]
-        );
-    }
-
-    #[test]
-    fn one_elapsed_interval_is_one_no_data() {
-        let checks = [check(0, at(0), true, false)];
-        assert_eq!(
-            build_slots(Some(at(0)), 60, 3, at(60), &checks),
-            vec![empty(), slot(HeartbeatStatus::Up, at(0)), empty()]
-        );
-    }
-
-    #[test]
-    fn elapsed_intervals_become_tail_no_data() {
-        let checks = [check(0, at(0), true, false)];
-        assert_eq!(
-            build_slots(Some(at(0)), 60, 4, at(120), &checks),
-            vec![empty(), empty(), slot(HeartbeatStatus::Up, at(0)), empty()]
-        );
-    }
-
-    #[test]
-    fn now_before_anchor_does_not_add_tail() {
-        let checks = [check(0, at(0), true, false)];
-        assert_eq!(
-            build_slots(Some(at(0)), 60, 2, at(-30), &checks),
-            vec![slot(HeartbeatStatus::Up, at(0)), empty()]
-        );
-    }
-
-    #[test]
-    fn interior_gap_stays_no_data() {
-        let checks = [
-            check(0, at(0), true, false),
-            check(2, at(-120), false, false),
-        ];
-        assert_eq!(
-            build_slots(Some(at(0)), 60, 4, at(0), &checks),
-            vec![
-                slot(HeartbeatStatus::Up, at(0)),
-                empty(),
-                slot(HeartbeatStatus::Down, at(-120)),
-                empty()
-            ]
-        );
-    }
-
-    #[test]
-    fn gap_is_preserved_after_resume() {
-        let checks = [
-            check(0, at(0), true, false),
-            check(3, at(-180), true, false),
-        ];
-        assert_eq!(
-            build_slots(Some(at(0)), 60, 5, at(0), &checks),
-            vec![
-                slot(HeartbeatStatus::Up, at(0)),
-                empty(),
-                empty(),
-                slot(HeartbeatStatus::Up, at(-180)),
-                empty()
-            ]
-        );
-    }
-
-    #[test]
-    fn latest_check_wins_inside_a_bucket() {
-        let checks = [check(0, at(0), false, false), check(0, at(-5), true, false)];
-        assert_eq!(
-            build_slots(Some(at(0)), 60, 1, at(0), &checks),
-            vec![slot(HeartbeatStatus::Down, at(0))]
-        );
-    }
-
-    #[test]
-    fn pending_check_occupies_slot() {
-        let checks = [check(0, at(0), false, true)];
-        assert_eq!(
-            build_slots(Some(at(0)), 60, 1, at(0), &checks),
-            vec![slot(HeartbeatStatus::Pending, at(0))]
-        );
-    }
-
-    #[test]
-    fn tail_equal_to_slot_count_is_all_no_data() {
-        assert_eq!(
-            build_slots(Some(at(0)), 60, 3, at(180), &[]),
-            vec![empty(); 3]
-        );
-    }
-
-    #[test]
-    fn frozen_window_does_not_age() {
-        let checks = [check(0, at(0), true, false)];
-        assert_eq!(
-            build_slots(Some(at(0)), 60, 2, at(0), &checks),
-            vec![slot(HeartbeatStatus::Up, at(0)), empty()]
-        );
-    }
-
-    #[test]
-    fn out_of_window_buckets_are_ignored() {
-        let checks = [
-            check(-1, at(60), true, false),
-            check(3, at(-180), true, false),
-        ];
-        assert_eq!(
-            build_slots(Some(at(0)), 60, 3, at(0), &checks),
-            vec![empty(); 3]
-        );
-    }
 
     #[tokio::test]
     async fn candidate_query_keeps_latest_check_per_bucket() {
@@ -400,7 +57,7 @@ mod tests {
         .await
         .unwrap();
         let probe = Uuid::new_v4();
-        let anchor = at(0);
+        let anchor = DateTime::from_timestamp(1_764_000_000, 0).unwrap();
         sqlx::query(
             "INSERT INTO uptime_probe (id,name,target,interval_seconds,last_checked_at)
              VALUES (?1,'Check','http://localhost',60,?2)",
@@ -410,32 +67,33 @@ mod tests {
         .execute(&db)
         .await
         .unwrap();
-        for (offset, success) in [(0, true), (-5, false), (-120, true)] {
+        for (offset, success) in [(0, true), (-5, false), (-30, false), (-120, true)] {
             sqlx::query(
                 "INSERT INTO metrics.probe_result (probe_id,observed_at,success,pending)
                  VALUES (?1,?2,?3,false)",
             )
             .bind(probe.hyphenated())
-            .bind(at(offset))
+            .bind(anchor + chrono::TimeDelta::seconds(offset))
             .bind(success)
             .execute(&db)
             .await
             .unwrap();
         }
         let rows = candidates(&db, None, 24).await.unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].bucket, 0);
-        assert!(rows[0].success);
-        assert_eq!(rows[1].bucket, 2);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].1.bucket, 0);
+        assert!(rows[0].1.success);
+        assert_eq!(rows[1].1.bucket, 1);
+        assert_eq!(rows[2].1.bucket, 2);
         assert_eq!(
             candidates(&db, Some(probe), 24)
                 .await
                 .unwrap()
                 .iter()
-                .map(|row| (row.bucket, row.observed_at, row.success))
+                .map(|row| (row.1.bucket, row.1.observed_at, row.1.success))
                 .collect::<Vec<_>>(),
             rows.iter()
-                .map(|row| (row.bucket, row.observed_at, row.success))
+                .map(|row| (row.1.bucket, row.1.observed_at, row.1.success))
                 .collect::<Vec<_>>()
         );
         assert!(
@@ -444,55 +102,5 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-    }
-
-    #[test]
-    fn apply_heartbeats_marks_missed_tail() {
-        let anchor = at(0);
-        let mut probes = vec![json!({
-            "id": "probe",
-            "interval_seconds": 60,
-            "enabled": true,
-            "last_checked_at": anchor,
-        })];
-        let mut checks = HashMap::new();
-        checks.insert("probe".into(), vec![check(0, anchor, true, false)]);
-        apply_heartbeats(&mut probes, &checks, at(120));
-        let heartbeats = probes[0]["heartbeats"].as_array().unwrap();
-        assert_eq!(heartbeats.len(), 24);
-        assert_eq!(heartbeats[0], Value::Null);
-        assert_eq!(heartbeats[1], Value::Null);
-        assert_eq!(heartbeats[2], "up");
-        assert_eq!(heartbeats[3], Value::Null);
-    }
-
-    #[test]
-    fn apply_heartbeats_freezes_disabled_probes() {
-        let anchor = at(0);
-        let mut probes = vec![json!({
-            "id": "probe",
-            "interval_seconds": 60,
-            "enabled": false,
-            "last_checked_at": anchor,
-        })];
-        let mut checks = HashMap::new();
-        checks.insert("probe".into(), vec![check(0, anchor, true, false)]);
-        apply_heartbeats(&mut probes, &checks, at(120));
-        let heartbeats = probes[0]["heartbeats"].as_array().unwrap();
-        assert_eq!(heartbeats[0], "up");
-    }
-
-    #[test]
-    fn selected_heartbeat_slots_include_observed_at() {
-        let anchor = at(0);
-        let probe = json!({
-            "interval_seconds": 60,
-            "enabled": true,
-            "last_checked_at": anchor,
-        });
-        let slots = selected_heartbeat_slots(&probe, &[check(0, anchor, true, false)], at(0), 2);
-        assert_eq!(slots[0]["status"], "up");
-        assert_eq!(slots[0]["observed_at"], json!(anchor));
-        assert_eq!(slots[1]["status"], Value::Null);
     }
 }

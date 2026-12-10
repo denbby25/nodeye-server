@@ -1,4 +1,4 @@
-use std::{fmt::Write, net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 
 use axum::{
     Json, Router,
@@ -126,10 +126,13 @@ async fn set_device(
 struct Alert {
     id: i64,
     source: String,
+    message: Option<String>,
+    details: Option<sqlx::types::Json<serde_json::Value>>,
 }
 
 #[derive(Serialize)]
 struct Report<'a> {
+    version: u8,
     id: Uuid,
     timestamp: i64,
     signature: String,
@@ -189,23 +192,34 @@ async fn relay_batch(
     id: Uuid,
     key: &Ed25519KeyPair,
 ) -> Result<usize, Option<StatusCode>> {
-    let alerts: Vec<Alert> = sqlx::query_as(
-        "SELECT event_id AS id, source FROM notification_outbox ORDER BY event_id LIMIT 100",
+    let mut alerts: Vec<Alert> = sqlx::query_as(
+        "SELECT q.event_id AS id, q.source, a.details,
+                CASE WHEN length(CAST(a.message AS BLOB)) BETWEEN 1 AND 1024 THEN a.message END AS message
+         FROM notification_outbox q JOIN alert_event a ON a.id = q.event_id
+         ORDER BY q.event_id LIMIT 25",
     )
     .fetch_all(db)
     .await
     .map_err(|_| None)?;
+    // Legacy alert rows can contain control characters. An old message must not block the outbox.
+    for alert in &mut alerts {
+        alert
+            .message
+            .take_if(|message| message.chars().any(char::is_control));
+        if let Some(details) = &mut alert.details {
+            details.0.sort_all_objects();
+        }
+    }
     let Some(last) = alerts.last() else {
         return Ok(0);
     };
     let timestamp = Utc::now().timestamp();
-    let mut message = format!("nodeye-instance-alerts-v1\n{id}\n{timestamp}");
-    for alert in &alerts {
-        let _ = write!(message, "\n{}:{}", alert.id, alert.source);
-    }
+    let batch = serde_json::to_string(&alerts).map_err(|_| None)?;
+    let message = format!("nodeye-instance-alerts-v2\n{id}\n{timestamp}\n{batch}");
     let status = client
         .post(endpoint.clone())
         .json(&Report {
+            version: 2,
             id,
             timestamp,
             signature: signature(key, &message),
@@ -267,10 +281,18 @@ mod tests {
                     move |State((key, accepted)): State<(Arc<Ed25519KeyPair>, Arc<AtomicBool>)>,
                           Json(body): Json<Value>| async move {
                         assert_eq!(body["id"], instance.to_string());
-                        assert_eq!(body["alerts"], json!([{"id": 1, "source": "SERVER"}]));
+                        let alerts = [Alert {
+                            id: 1,
+                            source: "SERVER".to_string(),
+                            message: Some("Private host name".to_string()),
+                            details: None,
+                        }];
+                        assert_eq!(body["version"], 2);
+                        assert_eq!(body["alerts"], json!(alerts));
                         let timestamp = body["timestamp"].as_i64().unwrap();
+                        let batch = serde_json::to_string(&alerts).unwrap();
                         let message =
-                            format!("nodeye-instance-alerts-v1\n{instance}\n{timestamp}\n1:SERVER");
+                            format!("nodeye-instance-alerts-v2\n{instance}\n{timestamp}\n{batch}");
                         assert_eq!(body["signature"], signature(&key, &message));
                         if accepted.swap(true, Ordering::Relaxed) {
                             StatusCode::NO_CONTENT

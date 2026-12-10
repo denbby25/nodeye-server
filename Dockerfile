@@ -11,8 +11,7 @@ RUN npm ci --no-audit --no-fund \
 
 FROM rust:1.100-bookworm AS server
 WORKDIR /build
-COPY Cargo.toml Cargo.lock build.rs ./
-COPY proto ./proto
+COPY Cargo.toml Cargo.lock ./
 COPY migrations ./migrations
 COPY metrics-migrations ./metrics-migrations
 COPY src ./src

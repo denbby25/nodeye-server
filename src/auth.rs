@@ -213,9 +213,7 @@ pub fn valid_secret(secret: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-pub fn valid_name(name: &str) -> bool {
-    !name.trim().is_empty() && name.chars().count() <= 80 && !name.chars().any(char::is_control)
-}
+pub use nodeye_monitoring::enrollment::valid_name;
 
 fn valid_password(password: &str) -> bool {
     password.len() <= 256
@@ -650,6 +648,12 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoR
         [(header::SET_COOKIE, cookie(&app, "", 0))],
         StatusCode::NO_CONTENT,
     ))
+}
+
+impl From<nodeye_monitoring::gateway::Problem> for Problem {
+    fn from(error: nodeye_monitoring::gateway::Problem) -> Self {
+        Self(error.0, error.1, error.2)
+    }
 }
 
 #[cfg(test)]

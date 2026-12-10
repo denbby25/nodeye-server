@@ -22,8 +22,8 @@ Run the Rust checks from the checkout root.
 
 ```sh
 cargo fmt --all --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 ```
 
 Run the console checks from `web/`.
@@ -46,5 +46,17 @@ The layout suite needs a running local server with a configured operator, Chromi
 | `src/gateway/` | Agent sessions, telemetry, and command responses |
 | `src/cloud.rs`, `src/cloud/` | Optional hosted API integration |
 | `migrations/`, `metrics-migrations/` | Versioned SQLite schemas |
-| `proto/` | Agent gRPC contract |
+| `nodeye-monitoring` | Monitoring rules, WebSocket commands, and the agent gRPC contract |
 | `web/` | Vite console bundled into the container image |
+
+## Shared monitoring library
+
+CI refreshes [nodeye-monitoring](https://github.com/denbby25/nodeye-monitoring) from its `main` branch before building. Both platform images in a release use the same resolved lockfile. To test library source edits locally, check out `nodeye-monitoring` alongside `nodeye-server`, `nodeye-api`, and `nodeye-agent`. Add this to `.cargo/config.toml` in their common parent, then run the usual Rust checks from either backend.
+
+```toml
+paths = ["nodeye-monitoring"]
+```
+
+On a fresh machine, run `cargo fetch --locked` in the backend checkout to populate Cargo's dependency cache.
+
+Run `cargo update --package nodeye-monitoring` to refresh the lockfile used for local builds.
