@@ -1,19 +1,24 @@
 use chrono::Utc;
-use nodeye_monitoring::charts::{Fields, History, HistoryProgress, Window};
+use nodeye_monitoring::charts::{Fields, History, HistoryProgress, Query, Window};
 pub(crate) use nodeye_monitoring::charts::{Range, frame};
 use serde_json::{Value, to_value};
-use uuid::Uuid;
 
 use crate::{App, auth::Problem};
 
 pub async fn history(
     app: &App,
-    agent: Uuid,
-    range: Range,
-    probe: Option<Uuid>,
+    query: Query,
     fields: Fields,
     progress: Option<HistoryProgress>,
 ) -> Result<Value, Problem> {
+    let window = query.window(Utc::now(), fields).ok_or(Problem::INVALID)?;
+    let Query {
+        agent,
+        range,
+        probe,
+        chart,
+        ..
+    } = query;
     let exists =
         sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM agent WHERE id=?1 AND ready)")
             .bind(agent.hyphenated())
@@ -27,13 +32,12 @@ pub async fn history(
         .inventory(agent)
         .and_then(|inventory| inventory.data["docker_host"]["cpus"].as_u64())
         .and_then(|cpus| u32::try_from(cpus).ok());
-    let window = range.window(Utc::now());
     let Window { start, end, step } = &window;
     let frames = if matches!(range, Range::Live) {
         window.live_frames(app.gateway.samples(agent), logical_cpus, fields)
     } else {
         app.gateway
-            .history(agent, &window, logical_cpus, fields, progress)
+            .history(agent, &window, logical_cpus, fields, progress, chart)
             .await?
     };
     let latency: Vec<Value> = if let Some(probe) = probe.filter(|_| !matches!(range, Range::Live)) {
