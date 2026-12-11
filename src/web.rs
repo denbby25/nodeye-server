@@ -173,6 +173,7 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
     };
     let mut processes = tokio::task::JoinSet::new();
     let mut history = tokio::task::JoinSet::new();
+    let mut parallel_history = false;
     let (history_chunks, mut chunks) = mpsc::channel::<Value>(4);
     let mut prunes = tokio::task::JoinSet::new();
     let mut ticks = tokio::time::interval(Duration::from_secs(1));
@@ -257,9 +258,15 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
                             match authorize().await {
                                 Ok(Some(name)) => {
                                     if let Operation::Monitoring(Command::ChartHistory(query)) = request.command {
-                                        if history.is_empty() {
+                                        let fields = connection.chart_fields();
+                                        let limit = if fields == Fields::Host && query.chart.is_some() {
+                                            app.gateway.history_concurrency(query.agent)
+                                        } else {
+                                            1
+                                        };
+                                        if history.is_empty() || (parallel_history && history.len() < limit) {
+                                            parallel_history = limit > 1;
                                             let app = app.clone();
-                                            let fields = connection.chart_fields();
                                             let progress = query.progress.then(|| HistoryProgress::new(id, history_chunks.clone()));
                                             history.spawn(async move {
                                                 let result = charts::history(&app, query, fields, progress).await;

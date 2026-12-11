@@ -1,4 +1,7 @@
-use nodeye_monitoring::{charts::Fields, views};
+use nodeye_monitoring::{
+    charts::{Fields, HISTORY_CONCURRENCY_FIELD, HISTORY_END_FIELD},
+    views,
+};
 use std::collections::HashMap;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -42,7 +45,17 @@ pub(super) async fn snapshot(app: &App, view: &View, mobile: bool) -> Result<Val
             list,
         } => match (agent, list) {
             (Some(agent), None) => {
-                server_detail(app, *agent, interface.as_deref(), *probe, *charts, mobile).await
+                let mut data =
+                    server_detail(app, *agent, interface.as_deref(), *probe, *charts, mobile)
+                        .await?;
+                if mobile && *charts {
+                    let concurrency = app.gateway.history_concurrency(*agent);
+                    data[HISTORY_CONCURRENCY_FIELD] = json!(concurrency);
+                    if concurrency > 1 {
+                        data[HISTORY_END_FIELD] = json!(Utc::now().timestamp_millis());
+                    }
+                }
+                Ok(data)
             }
             (None, Some(list)) => server_page(app, list).await,
             (None, None) => Ok(json!({"servers":server_rows(app, true, None).await?})),
