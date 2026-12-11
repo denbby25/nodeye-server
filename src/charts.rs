@@ -1,5 +1,5 @@
 use chrono::Utc;
-use nodeye_monitoring::charts::{Fields, History, Window};
+use nodeye_monitoring::charts::{Fields, History, HistoryProgress, Window};
 pub(crate) use nodeye_monitoring::charts::{Range, frame};
 use serde_json::{Value, to_value};
 use uuid::Uuid;
@@ -12,6 +12,7 @@ pub async fn history(
     range: Range,
     probe: Option<Uuid>,
     fields: Fields,
+    progress: Option<HistoryProgress>,
 ) -> Result<Value, Problem> {
     let exists =
         sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM agent WHERE id=?1 AND ready)")
@@ -32,7 +33,7 @@ pub async fn history(
         window.live_frames(app.gateway.samples(agent), logical_cpus, fields)
     } else {
         app.gateway
-            .history(agent, &window, logical_cpus, fields)
+            .history(agent, &window, logical_cpus, fields, progress)
             .await?
     };
     let latency: Vec<Value> = if let Some(probe) = probe.filter(|_| !matches!(range, Range::Live)) {

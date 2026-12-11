@@ -1,7 +1,7 @@
 mod views;
 mod widget_snapshot;
 
-use nodeye_monitoring::charts::Fields;
+use nodeye_monitoring::charts::{Fields, HISTORY_PROGRESS_CAPABILITY, HistoryProgress};
 use nodeye_monitoring::commands::{self, Command, Operation};
 use nodeye_monitoring::subscriptions::{LiveView, SocketSubscriptions};
 pub(crate) use views::LiveSnapshots;
@@ -171,13 +171,14 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
     };
     let mut processes = tokio::task::JoinSet::new();
     let mut history = tokio::task::JoinSet::new();
+    let (history_chunks, mut chunks) = mpsc::channel::<Value>(4);
     let mut prunes = tokio::task::JoinSet::new();
     let mut ticks = tokio::time::interval(Duration::from_secs(1));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut budget = 24;
     let mut heartbeat = 0;
     let mut last_received = tokio::time::Instant::now();
-    loop {
+    'connection: loop {
         let event = tokio::select! {
             _ = ticks.tick() => {
                 heartbeat += 1;
@@ -213,7 +214,14 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
             Some(Ok((id, result))) = processes.join_next(), if !processes.is_empty() => {
                 Some(reply(id, result))
             }
+            Some(chunk) = chunks.recv() => Some(chunk),
             Some(Ok((id, result))) = history.join_next(), if !history.is_empty() => {
+                // Deliver queued chunks before the reply closes the request on the client.
+                while let Ok(chunk) = chunks.try_recv() {
+                    if write(&mut socket, Message::Text(chunk.to_string().into())).await.is_err() {
+                        break 'connection;
+                    }
+                }
                 Some(reply(id, result))
             }
             Some(Ok((id, result))) = prunes.join_next(), if !prunes.is_empty() => {
@@ -246,12 +254,13 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
                             };
                             match authorize().await {
                                 Ok(Some(name)) => {
-                                    if let Operation::Monitoring(Command::ChartHistory { agent, range, probe }) = request.command {
+                                    if let Operation::Monitoring(Command::ChartHistory { agent, range, probe, progress }) = request.command {
                                         if history.is_empty() {
                                             let app = app.clone();
                                             let fields = connection.chart_fields();
+                                            let progress = progress.then(|| HistoryProgress::new(id, history_chunks.clone()));
                                             history.spawn(async move {
-                                                let result = charts::history(&app, agent, range, probe, fields).await;
+                                                let result = charts::history(&app, agent, range, probe, fields, progress).await;
                                                 command.log(result.as_ref().err());
                                                 (id, result)
                                             });
@@ -404,6 +413,9 @@ async fn execute(
                 alerts::mark_seen(&app.db, data["latest_alert_id"].as_i64()).await?;
                 data["unread_alerts"] = json!(0);
             }
+            if mobile {
+                data[HISTORY_PROGRESS_CAPABILITY] = json!(true);
+            }
             connection.view = Some((request.id, app.live_snapshots.subscribe(view, mobile)));
             Ok(data)
         }
@@ -439,7 +451,8 @@ async fn execute(
             agent,
             range,
             probe,
-        } => charts::history(app, agent, range, probe, connection.chart_fields()).await,
+            ..
+        } => charts::history(app, agent, range, probe, connection.chart_fields(), None).await,
         Command::ActivityHistory { agent, query } => {
             crate::gateway::processes::activity(app, agent, query).await
         }
