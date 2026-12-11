@@ -2,9 +2,22 @@ use nodeye_monitoring::docker::reference_key;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{App, auth::Problem, image_updates::RESULT_TTL_SECONDS};
+use crate::{App, auth::Problem, gateway::Gateway, image_updates::RESULT_TTL_SECONDS, logging};
 
 pub(crate) use nodeye_monitoring::docker::Inventory;
+
+pub(crate) fn container_label(gateway: &Gateway, agent: Uuid, id: &str) -> String {
+    if !nodeye_monitoring::docker::exact_docker_id(id) {
+        return "with invalid ID".to_owned();
+    }
+    let inventory = gateway.known_inventory(agent);
+    let name = inventory
+        .as_ref()
+        .and_then(|inventory| inventory.data["containers"].as_array())
+        .and_then(|containers| containers.iter().find(|item| item["id"] == id))
+        .and_then(|item| item["name"].as_str());
+    logging::resource(id, name)
+}
 
 pub async fn inventory(
     app: &App,

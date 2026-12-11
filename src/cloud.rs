@@ -15,12 +15,16 @@ use tokio::time::sleep;
 use url::Url;
 use uuid::{Uuid, fmt::Hyphenated};
 
-use crate::App;
+use crate::{
+    App,
+    logging::{self, Failure},
+};
 
 const CLOUD_ORIGIN: &str = "https://api.nodeye.app";
 
-pub fn origin(override_url: Option<&str>) -> Result<Url, Box<dyn Error>> {
-    let url = Url::parse(override_url.unwrap_or(CLOUD_ORIGIN))?;
+pub fn origin(override_url: Option<&str>) -> Result<Url, Box<dyn Error + Send + Sync>> {
+    let url = Url::parse(override_url.unwrap_or(CLOUD_ORIGIN))
+        .map_err(|error| Failure::new("Parse NODEYE_CLOUD_API_URL", error))?;
     let bare_origin = url.path() == "/"
         && url.username().is_empty()
         && url.password().is_none()
@@ -46,26 +50,31 @@ pub(crate) async fn report(app: App, client: Client, origin: Url) {
         match load_identity(db, origin.as_str()).await {
             Ok(Some(identity)) => break identity,
             Ok(None) => sleep(Duration::from_secs(5)).await,
-            Err(_) => {
-                log::warn!("Could not load the local cloud identity");
+            Err(error) => {
+                log::warn!(
+                    "Could not load the local cloud identity: {}",
+                    logging::cause(&error)
+                );
                 sleep(Duration::from_secs(60)).await;
             }
         }
     };
-    let Ok(key) = Ed25519KeyPair::from_seed_unchecked(&identity.seed) else {
-        log::error!("Could not initialize the installation's cloud signing key");
-        return;
+    let key = match Ed25519KeyPair::from_seed_unchecked(&identity.seed) {
+        Ok(key) => key,
+        Err(error) => {
+            log::error!("Could not initialize the installation's cloud signing key: {error}");
+            return;
+        }
     };
     let id = identity.instance_id.into_uuid();
-    let mut failed = false;
+    let mut failure = None;
     let mut retry_seconds = 15;
     loop {
         let delay = match send_check_in(&app, &client, &origin, id, &key).await {
             Ok(response) if response.status().is_success() => {
-                if failed {
+                if failure.take().is_some() {
                     log::info!("Cloud check-ins resumed for instance {id}");
                 }
-                failed = false;
                 retry_seconds = 15;
                 60
             }
@@ -74,18 +83,18 @@ pub(crate) async fn report(app: App, client: Client, origin: Url) {
                 return;
             }
             response => {
-                if !failed {
-                    match &response {
-                        Ok(response) => log::warn!(
-                            "Cloud check-in failed for instance {id} ({})",
-                            response.status()
-                        ),
-                        Err(_) => {
-                            log::warn!("Cloud reporting could not complete for instance {id}")
-                        }
-                    }
+                let diagnostic = match &response {
+                    Ok(response) => format!(
+                        "{} returned HTTP {}",
+                        response.url().path(),
+                        response.status()
+                    ),
+                    Err(error) => logging::cause(error).to_string(),
+                };
+                if failure.as_ref() != Some(&diagnostic) {
+                    log::warn!("Cloud check-in failed for instance {id}: {diagnostic}");
+                    failure = Some(diagnostic);
                 }
-                failed = true;
                 let retry_after = response
                     .ok()
                     .and_then(|response| {
@@ -113,7 +122,7 @@ async fn send_check_in(
     origin: &Url,
     id: Uuid,
     key: &Ed25519KeyPair,
-) -> Result<Response, Box<dyn Error + Send + Sync>> {
+) -> Result<Response, Failure> {
     let (display_name, sqlx::types::Json(agents)): (String, sqlx::types::Json<Vec<Uuid>>) =
         sqlx::query_as(
             "SELECT name, (SELECT json_group_array(id) FROM agent WHERE ready AND enabled
@@ -122,7 +131,8 @@ async fn send_check_in(
         )
         .bind(id.hyphenated())
         .fetch_one(&app.db)
-        .await?;
+        .await
+        .map_err(|error| Failure::new("Read the local installation for cloud check-in", error))?;
     let (online_agent_count, traffic) = app.gateway.online_agent_traffic(&agents);
     let received = i64::try_from(traffic.received_bytes).unwrap_or(i64::MAX);
     let sent = i64::try_from(traffic.sent_bytes).unwrap_or(i64::MAX);
@@ -139,9 +149,13 @@ async fn send_check_in(
         grpc_sent_bytes: Some(sent),
         signature: signature(key, &message),
     };
-    let endpoint = origin.join("/api/instances/check-in")?;
+    let endpoint = origin
+        .join("/api/instances/check-in")
+        .map_err(|error| Failure::new("Build the cloud check-in URL", error))?;
     let request = |payload: &CheckIn<'_>| client.post(endpoint.clone()).json(payload).send();
-    let mut response = request(&payload).await?;
+    let mut response = request(&payload)
+        .await
+        .map_err(|error| Failure::new("Send cloud check-in", error.without_url()))?;
     if response.status() == StatusCode::BAD_REQUEST {
         // Older APIs reject the extra field before authenticating the check-in.
         let legacy = format!("nodeye-instance-check-in-v2\n{id}\n{timestamp}\n{display_name}");
@@ -149,7 +163,12 @@ async fn send_check_in(
         payload.grpc_received_bytes = None;
         payload.grpc_sent_bytes = None;
         payload.signature = signature(key, &legacy);
-        response = request(&payload).await?;
+        response = request(&payload).await.map_err(|error| {
+            Failure::new(
+                "Send legacy cloud check-in after HTTP 400",
+                error.without_url(),
+            )
+        })?;
     }
     if response.status() == StatusCode::NOT_FOUND {
         return register(client, origin, id, key, &display_name).await;
@@ -163,36 +182,67 @@ async fn register(
     id: Uuid,
     key: &Ed25519KeyPair,
     display_name: &str,
-) -> Result<Response, Box<dyn Error + Send + Sync>> {
+) -> Result<Response, Failure> {
     let identity = PublicIdentity {
         id,
         public_key: URL_SAFE_NO_PAD.encode(key.public_key().as_ref()),
     };
     let mut response = client
-        .post(origin.join("/api/instances/registration-challenge")?)
+        .post(
+            origin
+                .join("/api/instances/registration-challenge")
+                .map_err(|error| {
+                    Failure::new("Build the cloud registration challenge URL", error)
+                })?,
+        )
         .json(&identity)
         .send()
-        .await?;
+        .await
+        .map_err(|error| {
+            Failure::new(
+                "Request a cloud registration challenge",
+                error.without_url(),
+            )
+        })?;
     if response.status() != StatusCode::OK {
         return Ok(response);
     }
     let mut body = Vec::with_capacity(43);
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        Failure::new("Read the cloud registration challenge", error.without_url())
+    })? {
         if body.len() + chunk.len() > 43 {
-            return Err("Invalid registration challenge".into());
+            return Err(Failure::new(
+                "Invalid registration challenge",
+                "Response exceeded 43 bytes",
+            ));
         }
         body.extend_from_slice(&chunk);
     }
-    let challenge = String::from_utf8(body)?;
+    let challenge = String::from_utf8(body).map_err(|error| {
+        Failure::new(
+            "Decode the cloud registration challenge",
+            error.utf8_error(),
+        )
+    })?;
     if !crate::auth::valid_secret(&challenge) {
-        return Err("Invalid registration challenge".into());
+        return Err(Failure::new(
+            "Invalid registration challenge",
+            "Expected a 43-character base64url value",
+        ));
     }
     let (challenge, work) = tokio::task::spawn_blocking(move || {
         let work = solve_challenge(&challenge);
         (challenge, work)
     })
-    .await?;
-    let work = work.ok_or("Registration challenge exceeded the work budget")?;
+    .await
+    .map_err(|error| Failure::new("Run the cloud registration challenge task", error))?;
+    let work = work.ok_or_else(|| {
+        Failure::new(
+            "Solve the cloud registration challenge",
+            "Exceeded the work budget",
+        )
+    })?;
     let timestamp = Utc::now().timestamp();
     let message = format!(
         "nodeye-instance-register-v2\n{id}\n{timestamp}\n{challenge}\n{work}\n{display_name}"
@@ -206,10 +256,20 @@ async fn register(
         signature: signature(key, &message),
     };
     let response = client
-        .post(origin.join("/api/instances/register")?)
+        .post(
+            origin
+                .join("/api/instances/register")
+                .map_err(|error| Failure::new("Build the cloud registration URL", error))?,
+        )
         .json(&registration)
         .send()
-        .await?;
+        .await
+        .map_err(|error| {
+            Failure::new(
+                "Register this installation with the hosted API",
+                error.without_url(),
+            )
+        })?;
     if response.status() == StatusCode::NO_CONTENT {
         log::info!("Registered self-hosted instance {id} with the hosted API");
     }

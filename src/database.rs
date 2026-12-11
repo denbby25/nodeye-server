@@ -14,6 +14,8 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 
+use crate::logging::Failure;
+
 pub fn configured_paths() -> Result<(PathBuf, PathBuf), String> {
     let path = configured_path("NODEYE_SERVER_DATABASE_PATH")?
         .unwrap_or_else(|| "nodeye-server.sqlite3".into());
@@ -34,26 +36,47 @@ pub async fn open(
     paths: (PathBuf, PathBuf),
 ) -> Result<(SqlitePool, [File; 2]), Box<dyn Error + Send + Sync>> {
     let ((path, state_lock), (metrics, metrics_lock)) = tokio::task::spawn_blocking(move || {
-        let state = prepare(&paths.0)?;
-        let metrics = prepare(&paths.1)?;
-        let state_file = fs::metadata(&state.0)?;
-        let metrics_file = fs::metadata(&metrics.0)?;
+        let prepare_database = |path: &Path, name| {
+            prepare(path).map_err(|error| {
+                Failure::new(
+                    format!(
+                        "Prepare and lock the {name} SQLite database at {}",
+                        path.display()
+                    ),
+                    error,
+                )
+            })
+        };
+        let state = prepare_database(&paths.0, "system")?;
+        let metrics = prepare_database(&paths.1, "metrics")?;
+        let state_file = fs::metadata(&state.0)
+            .map_err(|error| Failure::new("Read system database metadata", error))?;
+        let metrics_file = fs::metadata(&metrics.0)
+            .map_err(|error| Failure::new("Read metrics database metadata", error))?;
         if (state_file.dev(), state_file.ino()) == (metrics_file.dev(), metrics_file.ino()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(Failure::new(
+                "Validate database paths",
                 "system and metrics databases must be different files",
             ));
         }
         Ok((state, metrics))
     })
-    .await??;
+    .await
+    .map_err(|error| Failure::new("Prepare SQLite database files", error))??;
     let metrics_pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options(&metrics))
-        .await?;
+        .await
+        .map_err(|error| {
+            Failure::new(
+                format!("Open the metrics SQLite database at {}", metrics.display()),
+                error,
+            )
+        })?;
     sqlx::migrate!("./metrics-migrations")
         .run(&metrics_pool)
-        .await?;
+        .await
+        .map_err(|error| Failure::new("Run metrics SQLite migrations", error))?;
     metrics_pool.close().await;
 
     // Attach the metrics file on every connection for scoped joins and cleanup.
@@ -71,14 +94,34 @@ pub async fn open(
                 sqlx::query("ATTACH DATABASE ?1 AS metrics")
                     .bind(metrics.as_ref())
                     .execute(&mut *conn)
-                    .await?;
+                    .await
+                    .inspect_err(|error| {
+                        log::error!(
+                            "Could not attach the metrics SQLite database: {}",
+                            crate::logging::cause(error)
+                        );
+                    })?;
                 Ok(())
             })
         })
         .connect_with(options(&path))
-        .await?;
-    sqlx::migrate!().run(&pool).await?;
-    crate::audit::backfill_search(&pool).await?;
+        .await
+        .map_err(|error| {
+            Failure::new(
+                format!(
+                    "Open the system SQLite database at {} and attach the metrics database",
+                    path.display()
+                ),
+                error,
+            )
+        })?;
+    sqlx::migrate!()
+        .run(&pool)
+        .await
+        .map_err(|error| Failure::new("Run system SQLite migrations", error))?;
+    crate::audit::backfill_search(&pool)
+        .await
+        .map_err(|error| Failure::new("Initialize the audit search index", error))?;
     Ok((pool, [state_lock, metrics_lock]))
 }
 

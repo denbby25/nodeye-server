@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::{
     audit::{self, Actor, Module},
     auth::Problem,
-    time_zone,
+    logging, time_zone,
 };
 
 pub(crate) use nodeye_monitoring::uptime_history::Range;
@@ -80,7 +80,26 @@ pub async fn clear(
     }
     tx.commit().await?;
     if count > 0 {
-        log::info!("Cleared {count} uptime events");
+        if let Some(probe) = probe {
+            let name = sqlx::query_scalar::<_, String>("SELECT name FROM uptime_probe WHERE id=?1")
+                .bind(probe.hyphenated())
+                .fetch_optional(db)
+                .await
+                .unwrap_or_else(|error| {
+                    log::warn!(
+                        "Could not read the name of uptime monitor {probe}: {}",
+                        logging::cause(&error)
+                    );
+                    None
+                });
+            log::info!(
+                "Operator {:?} cleared {count} events for uptime monitor {}",
+                actor.name,
+                logging::resource(probe, name.as_deref())
+            );
+        } else {
+            log::info!("Operator {:?} cleared {count} uptime events", actor.name);
+        }
     }
     Ok(Value::Null)
 }

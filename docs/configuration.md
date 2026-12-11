@@ -13,7 +13,7 @@ The server reads its configuration from the process environment at startup. Dock
 | `NODEYE_SERVER_DATABASE_PATH` | `nodeye-server.sqlite3` from source, `/var/lib/nodeye/server.sqlite3` in Docker | System SQLite database. |
 | `NODEYE_SERVER_METRICS_DATABASE_PATH` | System path with its extension replaced by `metrics.sqlite3` | SQLite database for uptime history and telemetry gaps. |
 | `NODEYE_SERVER_UI_DIR` | `web/dist` from source, `/usr/local/share/nodeye/console` in Docker | Path to the built web console. |
-| `NODEYE_LOG_LEVEL` | `info` | Log level. Use `debug` to include request and connection diagnostics. |
+| `NODEYE_LOG_LEVEL` | `info` | Log level. Warnings and errors include the operation and the available underlying cause. Use `debug` for routine request and connection events. |
 | `NODEYE_CLOUDFLARE_CIDRS` | Bundled Cloudflare IPv4 and IPv6 ranges | Comma-separated or whitespace-separated CIDRs trusted to supply `CF-Connecting-IP`. |
 | `NODEYE_CLOUD_API_URL` | `https://api.nodeye.app` | Hosted API origin for installation registration, check-ins, and the push alert relay. The `development-cloud` Cargo feature permits local development origins. |
 
@@ -38,6 +38,10 @@ The server uses the socket peer address for rate limits and audit attribution. A
 ## Storage
 
 The system database holds the operator account, sessions, settings, audit history, agent enrollments, uptime definitions, and alerts. The metrics database holds uptime samples and telemetry gaps. The server creates both files and their parent directories. Use distinct files and run one server process per database.
+
+## Support logs
+
+The server writes diagnostics to stderr. For Docker Compose, collect the relevant time window with `docker compose logs --since 15m nodeye-server`. Include the lines around the failure so support can see the operation, resource name and ID, and underlying cause together. The timestamps use the installation time zone once the server loads it.
 
 ## Console build settings
 

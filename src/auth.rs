@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -27,48 +27,84 @@ use uuid::Uuid;
 use crate::{
     App,
     audit::{self, Actor, Module},
-    client_ip, settings,
+    client_ip,
+    logging::{self, Failure},
+    settings,
+    web::LoggedJson,
 };
 
-#[derive(Debug)]
-pub struct Problem(pub StatusCode, pub &'static str, pub &'static str);
+#[derive(Clone, Debug)]
+pub struct Problem(
+    pub StatusCode,
+    pub &'static str,
+    pub &'static str,
+    Option<Arc<Failure>>,
+);
 
 impl Problem {
-    pub const INVALID: Self = Self(
+    pub const INVALID: Self = Self::new(
         StatusCode::BAD_REQUEST,
         "invalid_request",
         "Check the request fields.",
     );
-    pub const UNAUTHORIZED: Self = Self(
+    pub const UNAUTHORIZED: Self = Self::new(
         StatusCode::UNAUTHORIZED,
         "unauthorized",
         "Sign in to continue.",
     );
-    pub const FORBIDDEN: Self = Self(
+    pub const FORBIDDEN: Self = Self::new(
         StatusCode::FORBIDDEN,
         "forbidden",
         "This request is not allowed.",
     );
-    pub const MISSING: Self = Self(
+    pub const MISSING: Self = Self::new(
         StatusCode::NOT_FOUND,
         "not_found",
         "This resource no longer exists.",
     );
-    pub const LIMITED: Self = Self(
+    pub const LIMITED: Self = Self::new(
         StatusCode::TOO_MANY_REQUESTS,
         "rate_limited",
         "Too many requests. Try again shortly.",
     );
-    pub const UNAVAILABLE: Self = Self(
+    pub const UNAVAILABLE: Self = Self::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "unavailable",
         "The service is temporarily unavailable.",
     );
-    pub const OFFLINE: Self = Self(
+    pub const OFFLINE: Self = Self::new(
         StatusCode::CONFLICT,
         "agent_offline",
         "The agent is offline or busy.",
     );
+
+    pub(crate) const fn new(status: StatusCode, code: &'static str, message: &'static str) -> Self {
+        Self(status, code, message, None)
+    }
+
+    pub(crate) fn with_cause(
+        mut self,
+        action: impl Into<String>,
+        error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
+        self.3 = Some(Arc::new(Failure::new(action, error)));
+        self
+    }
+
+    pub(crate) fn diagnostic(&self) -> std::borrow::Cow<'static, str> {
+        match self.3.as_deref() {
+            Some(error) => logging::cause(error).to_string().into(),
+            None => self.2.into(),
+        }
+    }
+
+    pub(crate) fn log_level(&self) -> log::Level {
+        if self.0.is_server_error() {
+            log::Level::Error
+        } else {
+            log::Level::Warn
+        }
+    }
 }
 
 impl IntoResponse for Problem {
@@ -80,20 +116,14 @@ impl IntoResponse for Problem {
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
         }
+        response.extensions_mut().insert(self);
         response
     }
 }
 
 impl From<sqlx::Error> for Problem {
     fn from(error: sqlx::Error) -> Self {
-        log::error!(
-            "Database operation failed: {}",
-            error
-                .as_database_error()
-                .and_then(|error| error.code())
-                .unwrap_or_default()
-        );
-        Self::UNAVAILABLE
+        Self::UNAVAILABLE.with_cause("SQLite operation failed", error)
     }
 }
 
@@ -224,7 +254,7 @@ fn valid_password(password: &str) -> bool {
 
 fn validate_name(name: &str) -> Result<(), Problem> {
     if !valid_name(name) {
-        return Err(Problem(
+        return Err(Problem::new(
             StatusCode::BAD_REQUEST,
             "invalid_name",
             "Enter your name using 1 to 80 characters.",
@@ -235,14 +265,14 @@ fn validate_name(name: &str) -> Result<(), Problem> {
 
 fn validate_new_password(password: &str, repeat_password: &str) -> Result<(), Problem> {
     if !valid_password(password) {
-        return Err(Problem(
+        return Err(Problem::new(
             StatusCode::BAD_REQUEST,
             "invalid_password",
             "Use at least eight characters, including an uppercase letter and a number, and at most 256 bytes.",
         ));
     }
     if password != repeat_password {
-        return Err(Problem(
+        return Err(Problem::new(
             StatusCode::BAD_REQUEST,
             "password_mismatch",
             "Passwords do not match.",
@@ -255,15 +285,19 @@ fn hash_password(password: &str) -> Result<String, Problem> {
     Argon2::default()
         .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
         .map(|hash| hash.to_string())
-        .map_err(|_| Problem::UNAVAILABLE)
+        .map_err(|error| Problem::UNAVAILABLE.with_cause("Could not hash operator password", error))
 }
 
-fn verify_password(password: &str, hash: &str) -> bool {
-    PasswordHash::new(hash).is_ok_and(|hash| {
-        Argon2::default()
-            .verify_password(password.as_bytes(), &hash)
-            .is_ok()
-    })
+fn verify_password(password: &str, hash: &str) -> Result<bool, Problem> {
+    let unavailable = |error| {
+        Problem::UNAVAILABLE.with_cause("Could not verify the stored operator password hash", error)
+    };
+    let hash = PasswordHash::new(hash).map_err(unavailable)?;
+    match Argon2::default().verify_password(password.as_bytes(), &hash) {
+        Ok(()) => Ok(true),
+        Err(argon2::password_hash::Error::Password) => Ok(false),
+        Err(error) => Err(unavailable(error)),
+    }
 }
 
 fn cookie_name(app: &App) -> &'static str {
@@ -337,14 +371,14 @@ async fn setup(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(input): Json<Setup>,
+    LoggedJson(input): LoggedJson<Setup>,
 ) -> Result<Response, Problem> {
     let ip = client_ip::resolve(peer.ip(), &headers, &app.config.cloudflare_ranges);
     if !app.auth_limits.allow(ip) {
         return Err(Problem::LIMITED);
     }
     if configured(&app.db).await? {
-        return Err(Problem(
+        return Err(Problem::new(
             StatusCode::CONFLICT,
             "already_configured",
             "Setup has already been completed.",
@@ -362,14 +396,14 @@ async fn setup(
         hash_password(&input.password)
     })
     .await
-    .map_err(|_| Problem::UNAVAILABLE)??;
+    .map_err(|error| Problem::UNAVAILABLE.with_cause("Password setup task failed", error))??;
     let name = input.name.trim();
     let id = Uuid::new_v4();
     let mut tx = app.db.begin().await?;
     let response = sqlx::query("INSERT INTO local_instance (id, name, password_hash) VALUES (?1,?2,?3) ON CONFLICT (singleton) DO NOTHING")
         .bind(id.hyphenated()).bind(name).bind(hash).execute(&mut *tx).await?;
     if response.rows_affected() != 1 {
-        return Err(Problem(
+        return Err(Problem::new(
             StatusCode::CONFLICT,
             "already_configured",
             "Setup has already been completed.",
@@ -385,7 +419,7 @@ async fn setup(
     .await?;
     let session = issue(&app, &mut tx, name.to_owned(), &headers).await?;
     tx.commit().await?;
-    log::info!("Completed initial installation setup");
+    log::info!("Operator {name:?} completed initial installation setup");
     Ok(session)
 }
 
@@ -393,14 +427,14 @@ async fn login(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(input): Json<Login>,
+    LoggedJson(input): LoggedJson<Login>,
 ) -> Result<Response, Problem> {
     let ip = client_ip::resolve(peer.ip(), &headers, &app.config.cloudflare_ranges);
     if !app.auth_limits.allow(ip) {
         return Err(Problem::LIMITED);
     }
     let invalid = || {
-        Problem(
+        Problem::new(
             StatusCode::UNAUTHORIZED,
             "invalid_credentials",
             "The password is incorrect.",
@@ -420,10 +454,10 @@ async fn login(
         .map_err(|_| Problem::LIMITED)?;
     let hash = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        verify_password(&input.password, &hash).then_some(hash)
+        verify_password(&input.password, &hash).map(|verified| verified.then_some(hash))
     })
     .await
-    .map_err(|_| Problem::UNAVAILABLE)?
+    .map_err(|error| Problem::UNAVAILABLE.with_cause("Sign-in password task failed", error))??
     .ok_or_else(invalid)?;
     // Serialize issuance with password changes so a stale hash cannot grant a session.
     let mut tx = app.db.begin_with("BEGIN IMMEDIATE").await?;
@@ -447,9 +481,9 @@ async fn login(
         "installation",
     )
     .await?;
-    let session = issue(&app, &mut tx, name, &headers).await?;
+    let session = issue(&app, &mut tx, name.clone(), &headers).await?;
     tx.commit().await?;
-    log::info!("Signed in operator");
+    log::info!("Operator {name:?} signed in");
     Ok(session)
 }
 
@@ -457,7 +491,7 @@ async fn update_name(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(input): Json<DisplayName>,
+    LoggedJson(input): LoggedJson<DisplayName>,
 ) -> Result<Json<Operator>, Problem> {
     let ip = client_ip::resolve(peer.ip(), &headers, &app.config.cloudflare_ranges);
     let session = credential(&app, &headers).ok_or(Problem::UNAUTHORIZED)?;
@@ -508,14 +542,14 @@ async fn update_time_zone(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(input): Json<AccountTimeZone>,
+    LoggedJson(input): LoggedJson<AccountTimeZone>,
 ) -> Result<Json<AccountTimeZone>, Problem> {
     let session = credential(&app, &headers).ok_or(Problem::UNAUTHORIZED)?;
     let profile = operator(&app.db, &session)
         .await?
         .ok_or(Problem::UNAUTHORIZED)?;
     let zone = input.time_zone.parse().map_err(|_| {
-        Problem(
+        Problem::new(
             StatusCode::BAD_REQUEST,
             "invalid_time_zone",
             "Choose a valid IANA time zone.",
@@ -530,7 +564,7 @@ async fn update_password(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(input): Json<ChangePassword>,
+    LoggedJson(input): LoggedJson<ChangePassword>,
 ) -> Result<StatusCode, Problem> {
     let ip = client_ip::resolve(peer.ip(), &headers, &app.config.cloudflare_ranges);
     let session = credential(&app, &headers).ok_or(Problem::UNAUTHORIZED)?;
@@ -541,7 +575,7 @@ async fn update_password(
         return Err(Problem::LIMITED);
     }
     validate_new_password(&input.password, &input.repeat_password)?;
-    let incorrect = Problem(
+    let incorrect = Problem::new(
         StatusCode::BAD_REQUEST,
         "invalid_current_password",
         "The current password is incorrect.",
@@ -559,11 +593,11 @@ async fn update_password(
         .map_err(|_| Problem::LIMITED)?;
     let (old_hash, new_hash) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        if !verify_password(&input.current_password, &old_hash) {
+        if !verify_password(&input.current_password, &old_hash)? {
             return Err(incorrect);
         }
         if input.current_password == input.password {
-            return Err(Problem(
+            return Err(Problem::new(
                 StatusCode::BAD_REQUEST,
                 "password_unchanged",
                 "Choose a password different from your current password.",
@@ -572,7 +606,7 @@ async fn update_password(
         Ok((old_hash, hash_password(&input.password)?))
     })
     .await
-    .map_err(|_| Problem::UNAVAILABLE)??;
+    .map_err(|error| Problem::UNAVAILABLE.with_cause("Password change task failed", error))??;
 
     let mut tx = app.db.begin_with("BEGIN IMMEDIATE").await?;
     let profile = operator(&mut *tx, &session)
@@ -585,7 +619,7 @@ async fn update_password(
     .bind(old_hash)
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or(Problem(
+    .ok_or(Problem::new(
         StatusCode::CONFLICT,
         "password_changed",
         "The password changed while you were editing it. Try again with the current password.",
@@ -603,7 +637,10 @@ async fn update_password(
     )
     .await?;
     tx.commit().await?;
-    log::info!("Changed operator password and revoked other sessions");
+    log::info!(
+        "Operator {:?} changed their password and revoked other sessions",
+        profile.name
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -652,13 +689,53 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoR
 
 impl From<nodeye_monitoring::gateway::Problem> for Problem {
     fn from(error: nodeye_monitoring::gateway::Problem) -> Self {
-        Self(error.0, error.1, error.2)
+        Self::new(error.0, error.1, error.2)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn database_failure_keeps_its_cause_in_the_response_extension() {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let error = sqlx::query("SELECT * FROM missing_table")
+            .execute(&db)
+            .await
+            .unwrap_err();
+        let response = Problem::from(error).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            response
+                .extensions()
+                .get::<Problem>()
+                .unwrap()
+                .diagnostic()
+                .contains("no such table: missing_table")
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            json!({"code": "unavailable", "message": "The service is temporarily unavailable."})
+        );
+    }
+
+    #[test]
+    fn distinguishes_password_mismatch_from_a_corrupt_stored_hash() {
+        let hash = hash_password("Test1234").unwrap();
+        assert!(verify_password("Test1234", &hash).unwrap());
+        assert!(!verify_password("Wrong1234", &hash).unwrap());
+        let problem = verify_password("Test1234", "invalid_hash").unwrap_err();
+        assert!(
+            problem
+                .diagnostic()
+                .contains("Could not verify the stored operator password hash")
+        );
+        assert!(!problem.diagnostic().contains("invalid_hash"));
+    }
 
     #[test]
     fn password_requires_length_uppercase_and_digit() {

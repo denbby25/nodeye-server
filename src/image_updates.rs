@@ -2,19 +2,23 @@ use nodeye_monitoring::docker::{checkable_reference, schedule_slot, scheduled_co
 use nodeye_monitoring::gateway::LiveInventory;
 pub(crate) use nodeye_monitoring::image_checks::RESULT_TTL_SECONDS;
 use nodeye_monitoring::image_checks::{self, CHECK_INTERVAL, Candidate, Checks, MAX_CHECKS};
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use chrono::Utc;
 use chrono_tz::Tz;
 use sqlx::{SqlitePool, types::Json};
 use tokio::{
-    task::JoinSet,
+    task::{Id, JoinError, JoinSet},
     time::{self, Instant, MissedTickBehavior},
 };
 use uuid::{Uuid, fmt::Hyphenated};
 
 use crate::{
-    App, monitor, operations,
+    App, docker, enrollment, logging, monitor, operations,
     settings::{self, AutoUpdates},
 };
 
@@ -22,7 +26,7 @@ pub async fn run(app: App) {
     let checks = Arc::new(Checks::default());
     let mut scans = JoinSet::new();
     let mut updates = JoinSet::new();
-    let mut updating = HashSet::new();
+    let mut updating = HashMap::new();
     let mut scan_ticks =
         time::interval_at(Instant::now() + Duration::from_secs(10), CHECK_INTERVAL);
     let mut schedule_ticks = time::interval(Duration::from_secs(5));
@@ -37,7 +41,7 @@ pub async fn run(app: App) {
                     let checks = checks.clone();
                     scans.spawn(async move {
                         if let Err(error) = scan(&app, &checks).await {
-                            log::error!("Image update scan failed: {error}");
+                            log::error!("Image update scan failed: {}", logging::cause(&error));
                         }
                     });
                 }
@@ -45,15 +49,26 @@ pub async fn run(app: App) {
             _ = schedule_ticks.tick() => {
                 let result = schedule(&app, &checks, &mut updates, &mut updating).await;
                 match &result {
-                    Err(error) if !schedule_failed => log::error!("Automatic Docker update scheduler failed: {error}"),
+                    Err(error) if !schedule_failed => log::error!("Automatic Docker update scheduler failed: {}", logging::cause(error)),
                     Ok(()) if schedule_failed => log::info!("Automatic Docker update scheduler resumed"),
                     _ => {}
                 }
                 schedule_failed = result.is_err();
             }
-            _ = scans.join_next(), if !scans.is_empty() => {},
-            Some(Ok(agent)) = updates.join_next(), if !updates.is_empty() => {
-                updating.remove(&agent);
+            result = scans.join_next(), if !scans.is_empty() => log_scan_task(result),
+            Some(result) = updates.join_next(), if !updates.is_empty() => {
+                match result {
+                    Ok(agent) => { updating.remove(&agent); }
+                    Err(error) => {
+                        updating.retain(|agent, task| {
+                            if *task != error.id() {
+                                return true;
+                            }
+                            log::error!("Scheduled Docker update task for agent {agent} failed: {error}");
+                            false
+                        });
+                    }
+                }
             }
         }
     }
@@ -73,22 +88,32 @@ async fn scan(app: &App, checks: &Arc<Checks>) -> Result<(), sqlx::Error> {
             continue;
         }
         if tasks.len() == MAX_CHECKS {
-            let _ = tasks.join_next().await;
+            log_scan_task(tasks.join_next().await);
         }
         let app = app.clone();
         let checks = checks.clone();
         tasks.spawn(async move {
             if let Err(error) = check(&app, &checks, &candidate).await {
+                let server = enrollment::label(&app.db, candidate.agent).await;
+                let container =
+                    docker::container_label(&app.gateway, candidate.agent, &candidate.docker_id);
                 log::error!(
-                    "Could not store image check for agent {} and container {}: {error}",
-                    candidate.agent,
-                    candidate.docker_id
+                    "Could not store image check for container {container} on server {server}: {}",
+                    logging::cause(&error)
                 );
             }
         });
     }
-    while tasks.join_next().await.is_some() {}
+    while let Some(result) = tasks.join_next().await {
+        log_scan_task(Some(result));
+    }
     Ok(())
+}
+
+fn log_scan_task(result: Option<Result<(), JoinError>>) {
+    if let Some(Err(error)) = result {
+        log::error!("Docker image scan task failed: {error}");
+    }
 }
 
 async fn scan_candidates(
@@ -113,10 +138,11 @@ async fn check(app: &App, checks: &Checks, candidate: &Candidate) -> Result<bool
         return Ok(false);
     }
     let Some(checked) = checks.available(&app.gateway, candidate).await else {
-        log::debug!(
-            "No image check result for agent {agent} and container {}",
-            candidate.docker_id
-        );
+        if log::log_enabled!(log::Level::Debug) {
+            let server = enrollment::label(&app.db, agent).await;
+            let container = docker::container_label(&app.gateway, agent, &candidate.docker_id);
+            log::debug!("No image check result for container {container} on server {server}");
+        }
         return Ok(false);
     };
     // The reply must still correspond to a current container on this enrollment.
@@ -165,15 +191,15 @@ async fn schedule(
     app: &App,
     checks: &Arc<Checks>,
     jobs: &mut JoinSet<Hyphenated>,
-    updating: &mut HashSet<Hyphenated>,
+    updating: &mut HashMap<Hyphenated, Id>,
 ) -> Result<(), sqlx::Error> {
     let zone = settings::time_zone(&app.db)
         .await?
         .parse::<Tz>()
         .unwrap_or(Tz::UTC);
     let (date, minute) = schedule_slot(Utc::now(), zone);
-    let due: Vec<(Hyphenated, Json<AutoUpdates>)> = sqlx::query_as(
-        "SELECT id,auto_updates FROM agent
+    let due: Vec<(Hyphenated, String, Json<AutoUpdates>)> = sqlx::query_as(
+        "SELECT id,name,auto_updates FROM agent
          WHERE ready AND enabled AND last_auto_update_date IS NOT ?1
            AND last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z','now','-4 seconds')
            AND auto_updates->>'enabled'=true AND auto_updates->>'scheduled_at'=?2
@@ -183,8 +209,8 @@ async fn schedule(
     .bind(&minute)
     .fetch_all(&app.db)
     .await?;
-    for (agent, Json(config)) in due {
-        if updating.contains(&agent)
+    for (agent, name, Json(config)) in due {
+        if updating.contains_key(&agent)
             || !app.gateway.can_check_images(agent.into_uuid())
             || !app.gateway.recreate(agent.into_uuid())
         {
@@ -205,14 +231,18 @@ async fn schedule(
         }
         let app = app.clone();
         let checks = checks.clone();
-        updating.insert(agent);
-        jobs.spawn(async move {
-            log::info!("Running scheduled Docker image updates for agent {agent}");
+        let task = jobs.spawn(async move {
+            let server = logging::resource(agent, Some(&name));
+            log::info!("Running scheduled Docker image updates for server {server}");
             if let Err(error) = update_server(&app, &checks, agent, config).await {
-                log::error!("Scheduled Docker image updates failed for agent {agent}: {error}");
+                log::error!(
+                    "Scheduled Docker image updates failed for server {server}: {}",
+                    logging::cause(&error)
+                );
             }
             agent
         });
+        updating.insert(agent, task.id());
     }
     Ok(())
 }
@@ -244,9 +274,11 @@ async fn update_server(
                 .await
             {
                 Ok(_) => wait_for_operation(app, id).await?,
-                Err(error) => log::debug!(
-                    "Scheduled Docker operation {id} on agent {agent} could not start ({})",
-                    error.1
+                Err(error) => log::log!(
+                    error.log_level(),
+                    "Scheduled Docker operation {id} on agent {agent} could not start ({}): {}",
+                    error.1,
+                    error.diagnostic()
                 ),
             }
         }

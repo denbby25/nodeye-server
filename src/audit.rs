@@ -161,7 +161,7 @@ pub async fn list(db: &SqlitePool, filters: Filters) -> Result<Value, Problem> {
             .zip(to.as_ref())
             .is_some_and(|(from, to)| from.instant >= to.instant)
     {
-        return Err(Problem(
+        return Err(Problem::new(
             axum::http::StatusCode::BAD_REQUEST,
             "invalid_audit_range",
             "Date and time to must be at or after date and time from.",
@@ -275,7 +275,7 @@ fn date_bound(value: &str, zone: Tz, upper: bool) -> Result<DateBound, Problem> 
             }
         }
         LocalResult::None => {
-            return Err(Problem(
+            return Err(Problem::new(
                 axum::http::StatusCode::BAD_REQUEST,
                 "invalid_audit_time",
                 "The selected time does not exist in the settings time zone. Choose another time.",

@@ -200,7 +200,11 @@ pub async fn save(
     };
     audit::record(&mut tx, actor, Module::Uptime, action, &id.to_string()).await?;
     tx.commit().await?;
-    log::info!("{action} {id}");
+    log::info!(
+        "{action} {} by operator {:?}",
+        crate::logging::resource(id, Some(name)),
+        actor.name
+    );
     Ok(json!({"id":id}))
 }
 
@@ -219,14 +223,14 @@ pub async fn set_enabled(
     } else {
         "Paused uptime check"
     };
-    let mut changed = 0;
+    let mut changed = Vec::new();
     for id in ids {
-        let current: Option<(bool, Option<String>)> =
-            sqlx::query_as("SELECT enabled,agent_id FROM uptime_probe WHERE id=?1")
+        let current: Option<(bool, Option<String>, String)> =
+            sqlx::query_as("SELECT enabled,agent_id,name FROM uptime_probe WHERE id=?1")
                 .bind(id.hyphenated())
                 .fetch_optional(&mut *tx)
                 .await?;
-        let (current, agent) = current.ok_or(Problem::MISSING)?;
+        let (current, agent, name) = current.ok_or(Problem::MISSING)?;
         if current == enabled {
             continue;
         }
@@ -237,11 +241,15 @@ pub async fn set_enabled(
             latency_ms=NULL,last_checked_at=NULL,last_message=NULL,certificate_days=NULL WHERE id=?1")
             .bind(id.hyphenated()).bind(enabled).execute(&mut *tx).await?;
         audit::record(&mut tx, actor, Module::Uptime, action, &id.to_string()).await?;
-        changed += 1;
+        changed.push((*id, name));
     }
     tx.commit().await?;
-    if changed > 0 {
-        log::info!("{action} ({changed} monitors)");
+    for (id, name) in changed {
+        log::info!(
+            "{action} {} by operator {:?}",
+            crate::logging::resource(id, Some(&name)),
+            actor.name
+        );
     }
     Ok(Value::Null)
 }
@@ -252,15 +260,11 @@ pub(crate) async fn remove(
     probe: Uuid,
 ) -> Result<Value, Problem> {
     let mut tx = db.begin().await?;
-    if sqlx::query("DELETE FROM uptime_probe WHERE id=?1")
+    let name: String = sqlx::query_scalar("DELETE FROM uptime_probe WHERE id=?1 RETURNING name")
         .bind(probe.hyphenated())
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?
-        .rows_affected()
-        == 0
-    {
-        return Err(Problem::MISSING);
-    }
+        .ok_or(Problem::MISSING)?;
     sqlx::query("DELETE FROM metrics.probe_result WHERE probe_id=?1")
         .bind(probe.hyphenated())
         .execute(&mut *tx)
@@ -282,12 +286,16 @@ pub(crate) async fn remove(
     )
     .await?;
     tx.commit().await?;
-    log::info!("Removed uptime check {probe}");
+    log::info!(
+        "Operator {:?} removed uptime check {}",
+        actor.name,
+        crate::logging::resource(probe, Some(&name))
+    );
     Ok(Value::Null)
 }
 
 fn invalid(message: &'static str) -> Problem {
-    Problem(
+    Problem::new(
         axum::http::StatusCode::BAD_REQUEST,
         "invalid_monitor",
         message,
@@ -295,7 +303,7 @@ fn invalid(message: &'static str) -> Problem {
 }
 
 pub fn docker_targets(app: &App, agent: Uuid) -> Result<Vec<Value>, Problem> {
-    let inventory = app.gateway.known_inventory(agent).ok_or(Problem(
+    let inventory = app.gateway.known_inventory(agent).ok_or(Problem::new(
         axum::http::StatusCode::CONFLICT,
         "docker_unavailable",
         "Docker inventory is unavailable. Check the agent connection and Docker access.",
@@ -436,7 +444,10 @@ pub async fn accept(
     let recorded = record_alerts(&mut tx, id, agent, now, &previous.monitor_kind, events).await?;
     tx.commit().await?;
     if recorded {
-        log::info!("Recorded an alert for uptime monitor {id}");
+        log::info!(
+            "Recorded an alert for uptime monitor {}",
+            crate::logging::resource(id, Some(&previous.name))
+        );
     }
     Ok(())
 }

@@ -83,6 +83,7 @@ export type Container = {
   agent: string
   name: string
   image: string
+  nodeye_agent?: boolean
   image_update?: boolean
   state: string
   health: string

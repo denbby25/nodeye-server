@@ -9,6 +9,7 @@ use crate::{
     App,
     audit::{self, Actor, Module},
     auth::Problem,
+    enrollment, logging,
     protocol::DockerPruneResult,
 };
 
@@ -42,9 +43,15 @@ pub(crate) async fn run(
     if registered.rows_affected() == 0 {
         return previous(&app.db, agent, id, &bytes).await;
     }
+    let server = enrollment::label(&app.db, agent).await;
     let receiver = match app.gateway.start_prune(agent, id, request) {
         Ok(receiver) => receiver,
         Err(problem) => {
+            log::warn!(
+                "Could not dispatch Docker prune {id} by {:?} on server {server}: {}",
+                actor.name,
+                problem.2
+            );
             // No frame was queued, so a later request can safely try this ID.
             sqlx::query("DELETE FROM docker_prune WHERE id=? AND result IS NULL")
                 .bind(id.hyphenated())
@@ -53,8 +60,21 @@ pub(crate) async fn run(
             return Err(problem.into());
         }
     };
-    log::info!("Dispatched Docker prune {id} to agent {agent}");
-    let result = app.gateway.wait_for_prune(agent, id, receiver).await?;
+    log::info!(
+        "Operator {:?} dispatched Docker prune {id} on server {server}",
+        actor.name
+    );
+    let result = app
+        .gateway
+        .wait_for_prune(agent, id, receiver)
+        .await
+        .map_err(|problem| {
+            let message = problem.2;
+            Problem::from(problem).with_cause(
+                format!("Wait for Docker prune {id} on server {server}"),
+                message,
+            )
+        })?;
     Ok(prune_response(result))
 }
 
@@ -71,7 +91,7 @@ async fn previous(
             .await?;
     if let Some((prior_agent, prior_request, result)) = prior {
         if prior_agent != agent.to_string() || prior_request != request {
-            return Err(Problem(
+            return Err(Problem::new(
                 StatusCode::CONFLICT,
                 "request_conflict",
                 "This request ID was used for another operation.",
@@ -99,25 +119,25 @@ pub(crate) async fn record_result(
     result: &DockerPruneResult,
 ) -> Result<(), sqlx::Error> {
     let Ok(id) = Uuid::parse_str(&result.request_id) else {
+        log::warn!("Agent {agent} sent a Docker prune result with an invalid request ID");
         return Ok(());
     };
     let mut tx = db.begin().await?;
-    let operation: Option<(String, Option<String>)> = sqlx::query_as(
+    let operation: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
         "UPDATE docker_prune SET result=?3 WHERE id=?1 AND agent_id=?2 AND result IS NULL
-         RETURNING actor,actor_ip",
+         RETURNING actor,actor_ip,(SELECT name FROM agent WHERE id=?2)",
     )
     .bind(id.hyphenated())
     .bind(agent.hyphenated())
     .bind(result.encode_to_vec())
     .fetch_optional(&mut *tx)
     .await?;
-    let recorded = operation.is_some();
-    if let Some((name, ip)) = operation
+    if let Some((name, ip, _)) = &operation
         && prune_removed_resources(result)
     {
         let actor = Actor {
-            name: &name,
-            ip_address: ip.and_then(|ip| ip.parse().ok()),
+            name,
+            ip_address: ip.as_deref().and_then(|ip| ip.parse().ok()),
         };
         audit::record(
             &mut tx,
@@ -129,16 +149,28 @@ pub(crate) async fn record_result(
         .await?;
     }
     tx.commit().await?;
-    if recorded {
+    if let Some((actor, _, server_name)) = operation {
+        let server = logging::resource(agent, server_name.as_deref());
         let completed = result.steps.iter().filter(|step| step.completed).count();
         let total = result.steps.len();
         if result.rejection.is_empty() && completed == total && completed > 0 {
             log::info!(
-                "Stored Docker prune {id} result for agent {agent} ({completed} steps completed)"
+                "Docker prune {id} by {actor:?} on server {server} completed ({completed} steps)"
+            );
+        } else if !result.rejection.is_empty() {
+            let reason = crate::logging::docker_diagnostic(&result.rejection);
+            log::warn!("Server {server} rejected Docker prune {id} by {actor:?}: {reason}");
+        } else if let Some(step) = result.steps.iter().find(|step| !step.completed) {
+            let resource = match step.resource.as_str() {
+                "containers" | "networks" | "images" | "build_cache" | "volumes" => &step.resource,
+                _ => "unknown resource",
+            };
+            log::warn!(
+                "Server {server} did not complete the {resource} step of Docker prune {id} by {actor:?} ({completed}/{total} steps completed)"
             );
         } else {
             log::warn!(
-                "Stored incomplete Docker prune {id} result for agent {agent} ({completed}/{total} steps completed)"
+                "Server {server} returned an empty result for Docker prune {id} by {actor:?}"
             );
         }
     }

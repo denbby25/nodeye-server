@@ -339,6 +339,12 @@ export function ServerContainers({
                         {Object.entries(actions).map(
                           ([key, { label, icon: Icon }]) => {
                             const action = key as ContainerAction
+                            if (
+                              container.nodeye_agent &&
+                              (action === 'stop' || action === 'remove')
+                            ) {
+                              return null
+                            }
                             const needsRemoveUpdate =
                               action === 'remove' && !snapshot?.remove
                             const unavailable =

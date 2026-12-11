@@ -24,15 +24,22 @@ mod web;
 pub use nodeye_monitoring::protocol;
 
 use std::{
-    env, error::Error, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc, time::Duration,
+    env, error::Error, io, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc,
+    time::Duration,
 };
 
 use axum::{Json, Router, http::HeaderValue, routing::get};
-use axum_server::tls_rustls::RustlsConfig;
+use axum_server::{
+    accept::Accept,
+    tls_rustls::{RustlsAcceptor, RustlsConfig},
+};
 use chrono_tz::Tz;
+use futures_util::{TryFutureExt, future::InspectErr};
+use logging::Failure;
 use serde_json::json;
 use sqlx::SqlitePool;
 use tokio::{
+    net::TcpStream,
     signal,
     sync::{Mutex, Semaphore, watch},
 };
@@ -67,11 +74,27 @@ struct Config {
     ui: PathBuf,
 }
 
+#[derive(Clone)]
+struct LoggedTls(RustlsAcceptor);
+
+impl<S> Accept<TcpStream, S> for LoggedTls {
+    type Stream = <RustlsAcceptor as Accept<TcpStream, S>>::Stream;
+    type Service = S;
+    type Future = InspectErr<<RustlsAcceptor as Accept<TcpStream, S>>::Future, fn(&io::Error)>;
+
+    fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
+        self.0.accept(stream, service).inspect_err(|error| {
+            log::warn!("TLS handshake failed: {}", logging::cause(error));
+        })
+    }
+}
+
 impl Config {
-    fn load() -> Result<Self, Box<dyn Error>> {
+    fn load() -> Result<Self, Box<dyn Error + Send + Sync>> {
         let addr = env::var("NODEYE_SERVER_ADDR")
             .unwrap_or_else(|_| "127.0.0.1:4100".into())
-            .parse::<SocketAddr>()?;
+            .parse::<SocketAddr>()
+            .map_err(|error| Failure::new("Parse NODEYE_SERVER_ADDR as a socket address", error))?;
         let cloud_override = env::var("NODEYE_CLOUD_API_URL").ok();
         let cloud_origin = cloud::origin(cloud_override.as_deref())?;
         let allow_http = match env::var("NODEYE_SERVER_INSECURE_LOCAL").as_deref() {
@@ -118,19 +141,17 @@ pub async fn run_self_hosted() -> ExitCode {
     match run(log_zone).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            log::error!("Server stopped: {error}");
+            log::error!("Server stopped: {}", logging::cause(error.as_ref()));
             ExitCode::FAILURE
         }
     }
 }
 
-async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
+async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error + Send + Sync>> {
     let database_paths = database::configured_paths()?;
     match env::args_os().nth(1) {
         Some(command) if command == "--init-db" => {
-            let (db, _locks) = database::open(database_paths)
-                .await
-                .map_err(|error| -> Box<dyn Error> { error })?;
+            let (db, _locks) = database::open(database_paths).await?;
             load_log_zone(&db, &log_zone).await?;
             db.close().await;
             log::info!("Database initialized");
@@ -143,13 +164,13 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
         .install_default()
         .map_err(|_| "could not install TLS provider")?;
     let config = Arc::new(Config::load()?);
-    let (db, _installation_locks) = database::open(database_paths)
-        .await
-        .map_err(|error| -> Box<dyn Error> { error })?;
+    let (db, _installation_locks) = database::open(database_paths).await?;
     load_log_zone(&db, &log_zone).await?;
     log::info!("SQLite ready and migrations checked");
     let interrupted = sqlx::query("UPDATE container_operation SET state = 'unknown', message = 'Server restarted before receiving a result' WHERE state = 'pending'")
-        .execute(&db).await?.rows_affected();
+        .execute(&db).await
+        .map_err(|error| Failure::new("Recover pending Docker operations at startup", error))?
+        .rows_affected();
     if interrupted > 0 {
         log::warn!("Marked {interrupted} pending Docker operations as unknown after restart");
     }
@@ -158,7 +179,10 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+        .build()
+        .map_err(|error| {
+            Failure::new("Initialize the hosted API HTTP client", error.without_url())
+        })?;
     let app = App {
         db,
         config: config.clone(),
@@ -175,7 +199,14 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
     let workers = tokio::spawn(monitor::run(app.clone()));
     let audit_retention = tokio::spawn(audit::run_retention(app.db.clone()));
     let image_jobs = tokio::spawn(image_updates::run(app.clone()));
-    let index = ServeFile::new(config.ui.join("index.html"));
+    let index_path = config.ui.join("index.html");
+    if let Err(error) = tokio::fs::metadata(&index_path).await {
+        log::warn!(
+            "Could not read the console entry point metadata at {}: {error}",
+            index_path.display()
+        );
+    }
+    let index = ServeFile::new(index_path);
     let mut console = Router::new();
     for path in [
         "/",
@@ -228,20 +259,44 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
     let handle = axum_server::Handle::new();
     let shutdown = handle.clone();
     tokio::spawn(async move {
-        let mut terminate =
-            signal::unix::signal(signal::unix::SignalKind::terminate()).expect("register SIGTERM");
+        let mut terminate = match signal::unix::signal(signal::unix::SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(error) => {
+                log::error!("Could not register SIGTERM handling: {error}");
+                shutdown.graceful_shutdown(Some(Duration::from_secs(5)));
+                return;
+            }
+        };
         tokio::select! {
-            _ = signal::ctrl_c() => {},
+            result = signal::ctrl_c() => {
+                if let Err(error) = result {
+                    log::error!("Could not listen for Ctrl-C: {error}");
+                }
+            },
             _ = terminate.recv() => {},
         }
         shutdown.graceful_shutdown(Some(Duration::from_secs(5)));
     });
-    let listener = std::net::TcpListener::bind(config.addr)?;
-    listener.set_nonblocking(true)?;
+    let listener = std::net::TcpListener::bind(config.addr)
+        .map_err(|error| Failure::new(format!("Bind listener on {}", config.addr), error))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| Failure::new("Configure the server listener as nonblocking", error))?;
     let router = router.into_make_service_with_connect_info::<SocketAddr>();
     let addr = listener.local_addr()?;
     let tls = match &config.tls {
-        Some((cert, key)) => Some(RustlsConfig::from_pem_file(cert, key).await?),
+        Some((cert, key)) => Some(RustlsConfig::from_pem_file(cert, key).await.map_err(
+            |error| {
+                Failure::new(
+                    format!(
+                        "Load TLS certificate {} and key {}",
+                        cert.display(),
+                        key.display()
+                    ),
+                    error,
+                )
+            },
+        )?),
         None => None,
     };
     let alert_relay = tokio::spawn(cloud::notifications::relay(
@@ -256,37 +311,51 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error>> {
     ));
     if let Some(tls) = tls {
         log::info!("Listening on {addr} with TLS");
-        axum_server::from_tcp_rustls(listener, tls)?
+        axum_server::from_tcp(listener)?
+            .acceptor(LoggedTls(RustlsAcceptor::new(tls)))
             .handle(handle)
             .serve(router)
-            .await?;
+            .await
+            .map_err(|error| Failure::new(format!("Serve TLS connections on {addr}"), error))?;
     } else {
         log::info!("Listening on {addr}");
         axum_server::from_tcp(listener)?
             .handle(handle)
             .serve(router)
-            .await?;
+            .await
+            .map_err(|error| Failure::new(format!("Serve HTTP connections on {addr}"), error))?;
     }
-    workers.abort();
-    cloud_health.abort();
-    alert_relay.abort();
-    image_jobs.abort();
-    audit_retention.abort();
-    let _ = workers.await;
-    let _ = cloud_health.await;
-    let _ = alert_relay.await;
-    let _ = image_jobs.await;
-    let _ = audit_retention.await;
+    let workers = [
+        ("monitoring", workers),
+        ("cloud check-in", cloud_health),
+        ("cloud alert relay", alert_relay),
+        ("Docker image updates", image_jobs),
+        ("audit retention", audit_retention),
+    ];
+    for (_, worker) in &workers {
+        worker.abort();
+    }
+    for (name, worker) in workers {
+        if let Err(error) = worker.await
+            && !error.is_cancelled()
+        {
+            log::error!("The {name} worker failed: {error}");
+        }
+    }
     log::info!("Server shut down");
     Ok(())
 }
 
-async fn load_log_zone(db: &SqlitePool, log_zone: &watch::Sender<Tz>) -> Result<(), sqlx::Error> {
-    match settings::time_zone(db).await?.parse() {
+async fn load_log_zone(db: &SqlitePool, log_zone: &watch::Sender<Tz>) -> Result<(), Failure> {
+    match settings::time_zone(db)
+        .await
+        .map_err(|error| Failure::new("Read the saved log time zone", error))?
+        .parse()
+    {
         Ok(zone) => {
             log_zone.send_replace(zone);
         }
-        Err(_) => log::warn!("Saved time zone is invalid; using UTC for logs"),
+        Err(error) => log::warn!("Saved time zone is invalid, using UTC for logs: {error}"),
     }
     Ok(())
 }

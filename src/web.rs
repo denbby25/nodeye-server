@@ -16,17 +16,18 @@ use std::{
 };
 
 use axum::{
-    Router,
+    Json, Router,
     extract::{
-        ConnectInfo, MatchedPath, OriginalUri, State, WebSocketUpgrade,
+        ConnectInfo, FromRequest, MatchedPath, OriginalUri, State, WebSocketUpgrade,
+        rejection::JsonRejection,
         ws::{CloseFrame, Message, WebSocket},
     },
     http::{HeaderMap, Method},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
     routing::get,
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -35,7 +36,7 @@ use crate::{
     App, alerts,
     audit::{self, Actor},
     auth::{self, Problem},
-    charts, client_ip, docker, enrollment, monitor,
+    charts, client_ip, docker, enrollment, logging, monitor,
     operations::{self, Action, OperationActor},
     prune, settings,
 };
@@ -44,11 +45,64 @@ pub fn routes() -> Router<App> {
     Router::new().route("/api/v1/live", get(upgrade))
 }
 
+#[derive(Clone)]
+struct HttpFailure(String);
+
+pub(crate) struct LoggedJson<T>(pub T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for LoggedJson<T> {
+    type Rejection = Response;
+
+    async fn from_request(request: axum::extract::Request, state: &S) -> Result<Self, Response> {
+        Json::<T>::from_request(request, state)
+            .await
+            .map(|Json(value)| Self(value))
+            .map_err(|error| {
+                // JSON errors can quote field names and values from login or device requests.
+                let diagnostic = match &error {
+                    JsonRejection::JsonDataError(_) => {
+                        "JSON fields do not match the request schema".to_owned()
+                    }
+                    JsonRejection::JsonSyntaxError(_) => "Malformed JSON request body".to_owned(),
+                    _ => logging::cause(&error).to_string(),
+                };
+                let mut response = error.into_response();
+                response.extensions_mut().insert(HttpFailure(diagnostic));
+                response
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn json_rejection_diagnostics_do_not_echo_untrusted_fields() {
+        let request = axum::http::Request::builder()
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                r#"{"private-field":"private-value"}"#,
+            ))
+            .unwrap();
+        let response = LoggedJson::<Request>::from_request(request, &())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            response.extensions().get::<HttpFailure>().unwrap().0,
+            "JSON fields do not match the request schema"
+        );
+    }
+}
+
 pub(crate) async fn log_http(request: axum::extract::Request, next: Next) -> Response {
     let path = request.uri().path();
-    if path != "/health" && !path.starts_with("/api/") {
-        return next.run(request).await;
-    }
+    let is_api = path == "/health" || path.starts_with("/api/");
     let started = Instant::now();
     let method = match *request.method() {
         Method::GET => "GET",
@@ -63,6 +117,9 @@ pub(crate) async fn log_http(request: axum::extract::Request, next: Next) -> Res
     let route = route.as_ref().map_or("<unmatched>", MatchedPath::as_str);
     let response = next.run(request).await;
     let status = response.status();
+    if !is_api && !status.is_server_error() {
+        return response;
+    }
     let level = if status.is_server_error() {
         log::Level::Error
     } else if status.is_client_error() {
@@ -74,12 +131,29 @@ pub(crate) async fn log_http(request: axum::extract::Request, next: Next) -> Res
     } else {
         log::Level::Info
     };
-    log::log!(
-        level,
-        "HTTP {method} {route} -> {} in {} ms",
-        status.as_u16(),
-        started.elapsed().as_millis()
-    );
+    let elapsed = started.elapsed().as_millis();
+    if let Some(problem) = response.extensions().get::<Problem>() {
+        log::log!(
+            level,
+            "HTTP {method} {route} -> {} ({}) in {elapsed} ms: {}",
+            status.as_u16(),
+            problem.1,
+            problem.diagnostic()
+        );
+    } else if let Some(failure) = response.extensions().get::<HttpFailure>() {
+        log::log!(
+            level,
+            "HTTP {method} {route} -> {} in {elapsed} ms: {}",
+            status.as_u16(),
+            failure.0
+        );
+    } else {
+        log::log!(
+            level,
+            "HTTP {method} {route} -> {} in {elapsed} ms",
+            status.as_u16()
+        );
+    }
     response
 }
 
@@ -109,6 +183,9 @@ async fn upgrade(
         .max_message_size(commands::MAX_COMMAND_BYTES)
         .max_frame_size(commands::MAX_COMMAND_BYTES)
         .max_write_buffer_size(12 * 1024 * 1024)
+        .on_failed_upgrade(|error| {
+            log::warn!("WebSocket upgrade failed: {}", logging::cause(&error))
+        })
         .on_upgrade(move |socket| async move {
             let _permit = permit;
             serve(socket, app, ip, hash, mobile).await;
@@ -137,6 +214,7 @@ impl LocalCommand {
 
 struct CommandLog {
     id: Uuid,
+    socket_id: Uuid,
     name: &'static str,
     started: Instant,
 }
@@ -181,6 +259,7 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
     let mut budget = 24;
     let mut heartbeat = 0;
     let mut last_received = tokio::time::Instant::now();
+    let mut snapshot_failure: Option<(Uuid, &'static str, String)> = None;
     'connection: loop {
         let event = tokio::select! {
             _ = ticks.tick() => {
@@ -189,46 +268,62 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
                 match authorize().await {
                     Ok(Some(_)) => {}
                     Ok(None) => {
-                        let _ = write(&mut socket, Message::Close(Some(CloseFrame { code:4401, reason:"Session expired".into() }))).await;
+                        write(&mut socket, socket_id, "close frame", Message::Close(Some(CloseFrame { code:4401, reason:"Session expired".into() }))).await;
                         break;
                     }
-                    Err(_) => break,
+                    Err(error) => {
+                        log::error!("WebSocket {socket_id} session check failed: {}", error.diagnostic());
+                        break;
+                    }
                 }
-                if heartbeat % 20 == 0
-                    && (last_received.elapsed() > Duration::from_secs(45)
-                        || write(&mut socket, Message::Ping(Vec::new().into())).await.is_err())
-                {
-                    break;
+                if heartbeat % 20 == 0 {
+                    if last_received.elapsed() > Duration::from_secs(45) {
+                        log::warn!("WebSocket {socket_id} closed after more than 45 seconds without a frame");
+                        break;
+                    }
+                    if !write(&mut socket, socket_id, "ping", Message::Ping(Vec::new().into())).await {
+                        break;
+                    }
                 }
                 if let Some((id, view)) = &connection.view {
                     match view.refresh(snapshot(&app, &view.view, view.mobile)).await {
                         Ok(data) => {
+                            if snapshot_failure.take().is_some_and(|(failed, ..)| failed == *id) {
+                                log::info!("WebSocket {socket_id} snapshot delivery resumed for subscription {id}");
+                            }
                             let message = format!(r#"{{"type":"snapshot","subscription":"{id}","data":{data}}}"#);
-                            if write(&mut socket, Message::Text(message.into())).await.is_err() {
-                                log::debug!("WebSocket {socket_id} write failed or timed out");
+                            if !write(&mut socket, socket_id, "snapshot", Message::Text(message.into())).await {
                                 break;
                             }
                             None
                         }
-                        Err(error) => Some(json!({"type":"snapshot.error","subscription":id,"code":error.1,"message":error.2})),
+                        Err(error) => {
+                            let diagnostic = error.diagnostic().to_string();
+                            let failure = (*id, error.1, diagnostic);
+                            if snapshot_failure.as_ref() != Some(&failure) {
+                                log::log!(error.log_level(), "WebSocket {socket_id} snapshot failed for subscription {id} ({}): {}", error.1, failure.2);
+                                snapshot_failure = Some(failure);
+                            }
+                            Some(json!({"type":"snapshot.error","subscription":id,"code":error.1,"message":error.2}))
+                        }
                     }
                 } else { None }
             }
-            Some(Ok((id, result))) = processes.join_next(), if !processes.is_empty() => {
-                Some(reply(id, result))
+            Some(result) = processes.join_next(), if !processes.is_empty() => {
+                task_reply(socket_id, "process query", result)
             }
             Some(chunk) = chunks.recv() => Some(chunk),
-            Some(Ok((id, result))) = history.join_next(), if !history.is_empty() => {
+            Some(result) = history.join_next(), if !history.is_empty() => {
                 // Deliver queued chunks before the reply closes the request on the client.
                 while let Ok(chunk) = chunks.try_recv() {
-                    if write(&mut socket, Message::Text(chunk.to_string().into())).await.is_err() {
+                    if !write(&mut socket, socket_id, "history chunk", Message::Text(chunk.to_string().into())).await {
                         break 'connection;
                     }
                 }
-                Some(reply(id, result))
+                task_reply(socket_id, "chart history", result)
             }
-            Some(Ok((id, result))) = prunes.join_next(), if !prunes.is_empty() => {
-                Some(reply(id, result))
+            Some(result) = prunes.join_next(), if !prunes.is_empty() => {
+                task_reply(socket_id, "Docker prune", result)
             }
             Some(event) = events.recv() => {
                 connection.subscriptions.receive(&event);
@@ -242,13 +337,12 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
                 }
                 budget -= 1;
                 match message {
-                    Some(Ok(Message::Text(text))) => Some(match serde_json::from_str::<Request>(&text).ok().filter(|request| {
-                        !matches!(request.command, Operation::Monitoring(Command::Subscribe { view: View::Plans }))
-                    }) {
+                    Some(Ok(Message::Text(text))) => Some(match decode_command(socket_id, &text) {
                         Some(request) => {
                             let id = request.id;
                             let command = CommandLog {
                                 id,
+                                socket_id,
                                 name: match &request.command {
                                     Operation::Monitoring(command) => command.name(),
                                     Operation::Local(command) => command.name(),
@@ -316,19 +410,16 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
                                 operator => {
                                     let problem = operator.err().unwrap_or(Problem::UNAUTHORIZED);
                                     command.log(Some(&problem));
-                                    let _ = write(&mut socket, Message::Close(Some(CloseFrame { code:4401, reason:"Session expired".into() }))).await;
+                                    write(&mut socket, socket_id, "close frame", Message::Close(Some(CloseFrame { code:4401, reason:"Session expired".into() }))).await;
                                     break;
                                 }
                             }
                         }
-                        None => {
-                            log::debug!("WebSocket {socket_id} received an invalid command");
-                            commands::invalid_request()
-                        }
+                        None => commands::invalid_request(),
                     }),
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => None,
-                    Some(Err(_)) => {
-                        log::debug!("WebSocket {socket_id} read failed");
+                    Some(Err(error)) => {
+                        log::warn!("WebSocket {socket_id} read failed: {}", logging::cause(&error));
                         break;
                     }
                     _ => break,
@@ -336,11 +427,14 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
             },
         };
         if let Some(event) = event
-            && write(&mut socket, Message::Text(event.to_string().into()))
-                .await
-                .is_err()
+            && !write(
+                &mut socket,
+                socket_id,
+                "event",
+                Message::Text(event.to_string().into()),
+            )
+            .await
         {
-            log::debug!("WebSocket {socket_id} write failed or timed out");
             break;
         }
     }
@@ -351,18 +445,19 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
 
 impl CommandLog {
     fn log(&self, problem: Option<&Problem>) {
-        let Self { id, name, started } = self;
+        let Self {
+            id,
+            socket_id,
+            name,
+            started,
+        } = self;
         let elapsed = started.elapsed().as_millis();
         if let Some(problem) = problem {
-            let level = if problem.0.is_server_error() {
-                log::Level::Error
-            } else {
-                log::Level::Warn
-            };
             log::log!(
-                level,
-                "WebSocket {name} {id} failed ({}) in {elapsed} ms",
-                problem.1
+                problem.log_level(),
+                "WebSocket {socket_id} command {name} ({id}) failed ({}) in {elapsed} ms: {}",
+                problem.1,
+                problem.diagnostic()
             );
         } else if *name == "operation_status" {
             log::debug!("WebSocket {name} {id} completed in {elapsed} ms");
@@ -381,11 +476,60 @@ fn reply(id: Uuid, result: Result<Value, Problem>) -> Value {
     commands::reply(id, result.map_err(|error| (error.1, error.2)))
 }
 
-async fn write(socket: &mut WebSocket, message: Message) -> Result<(), ()> {
-    tokio::time::timeout(Duration::from_secs(3), socket.send(message))
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())
+fn task_reply(
+    socket_id: Uuid,
+    task: &str,
+    result: Result<(Uuid, Result<Value, Problem>), tokio::task::JoinError>,
+) -> Option<Value> {
+    match result {
+        Ok((id, result)) => Some(reply(id, result)),
+        Err(error) => {
+            log::error!("WebSocket {socket_id} {task} task failed: {error}");
+            None
+        }
+    }
+}
+
+fn decode_command(socket_id: Uuid, text: &str) -> Option<Request> {
+    match serde_json::from_str::<Request>(text) {
+        Ok(request)
+            if matches!(
+                request.command,
+                Operation::Monitoring(Command::Subscribe { view: View::Plans })
+            ) =>
+        {
+            log::warn!("WebSocket {socket_id} rejected the hosted plans subscription");
+            None
+        }
+        Ok(request) => Some(request),
+        Err(error) => {
+            // A Serde message can quote fields or values from the request.
+            log::warn!(
+                "WebSocket {socket_id} rejected an invalid command ({:?} at line {}, column {})",
+                error.classify(),
+                error.line(),
+                error.column()
+            );
+            None
+        }
+    }
+}
+
+async fn write(socket: &mut WebSocket, socket_id: Uuid, frame: &str, message: Message) -> bool {
+    match tokio::time::timeout(Duration::from_secs(3), socket.send(message)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            log::warn!(
+                "WebSocket {socket_id} could not send {frame}: {}",
+                logging::cause(&error)
+            );
+            false
+        }
+        Err(error) => {
+            log::warn!("WebSocket {socket_id} could not send {frame} within 3 seconds: {error}");
+            false
+        }
+    }
 }
 
 async fn execute(
@@ -534,15 +678,22 @@ async fn execute(
             container,
             stream,
         } => {
-            connection
+            let mut target = None;
+            let value = connection
                 .subscriptions
-                .open_log(
-                    agent,
-                    &container,
-                    stream,
-                    operations::target(app, &app.db, agent, &container),
-                )
-                .await
+                .open_log(agent, &container, stream, async {
+                    target = Some(operations::target(app, &app.db, agent, &container).await?);
+                    Ok::<_, Problem>(())
+                })
+                .await?;
+            if let Some((server, container)) = target {
+                log::info!(
+                    "Operator {:?} opened Docker logs for container {container} on server {server} (stream {})",
+                    actor.name,
+                    value["stream"]
+                );
+            }
+            Ok(value)
         }
         Command::CloseLogs { stream } => {
             connection.subscriptions.close_log(stream);

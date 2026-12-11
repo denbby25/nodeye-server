@@ -12,6 +12,7 @@ use crate::{
     App,
     audit::{self, Actor, Module},
     auth::Problem,
+    enrollment,
 };
 
 #[derive(Deserialize, Serialize, sqlx::FromRow)]
@@ -86,7 +87,11 @@ pub async fn save_docker_favorite(
     }
     tx.commit().await?;
     if changed.rows_affected() > 0 {
-        log::info!("Updated Docker favorite (agent {agent}, favorite: {favorite})");
+        let server = enrollment::label(db, agent).await;
+        log::info!(
+            "Operator {:?} updated Docker favorite for server {server} (favorite: {favorite})",
+            actor.name
+        );
     }
     Ok(json!({"favorite":favorite}))
 }
@@ -218,8 +223,10 @@ pub async fn save_auto_updates(
     }
     tx.commit().await?;
     if changed.rows_affected() > 0 {
+        let server = enrollment::label(&app.db, agent).await;
         log::info!(
-            "Updated automatic Docker updates for server {agent} (enabled: {})",
+            "Operator {:?} updated automatic Docker updates for server {server} (enabled: {})",
+            actor.name,
             value.enabled
         );
     }
