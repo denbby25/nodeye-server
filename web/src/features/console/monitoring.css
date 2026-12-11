@@ -1,0 +1,47 @@
+@import '../../styles/index.css';
+@import '../../styles/fitness.css';
+@import '../monitoring/monitoring.css';
+
+@source './';
+@source '../monitoring';
+@source '../../components';
+
+.audit-records [data-slot='table-cell'] {
+  vertical-align: top;
+}
+
+.audit-records [data-slot='table-head']:first-child {
+  width: 26%;
+}
+
+.audit-records
+  :is([data-slot='table-head'], [data-slot='table-cell']):first-child {
+  padding-inline-end: 0.5rem;
+}
+
+.audit-records
+  :is([data-slot='table-head'], [data-slot='table-cell']):nth-child(2) {
+  padding-inline-start: 0.5rem;
+}
+
+.audit-records [data-slot='table-head']:nth-child(3) {
+  width: 23%;
+}
+
+.audit-records [data-slot='table-head']:nth-child(4) {
+  width: 17%;
+}
+
+@container records (width >= 50rem) {
+  .audit-records [data-slot='table-head']:first-child {
+    width: 11.5rem;
+  }
+
+  .audit-records [data-slot='table-head']:nth-child(3) {
+    width: 11.5rem;
+  }
+
+  .audit-records [data-slot='table-head']:nth-child(4) {
+    width: 12rem;
+  }
+}

@@ -49,6 +49,12 @@ The layout suite needs a running local server with a configured operator, Chromi
 | `nodeye-monitoring` | Monitoring rules, WebSocket commands, and the agent gRPC contract |
 | `web/` | Vite console bundled into the container image |
 
+## Shared React monitoring workspace
+
+Edit common screens and styles in `web/src/features/monitoring`. The self-hosted console supplies its account, audit, session, and connection code from `web/src/features/console`. The Cloud member console supplies its own integration from `nodeye-ui/src/features/member`.
+
+With `nodeye-ui` and `backend/nodeye-server` in the same workspace, `pnpm dev` and `pnpm build` link the local monitoring source into the Cloud app. For a local Cloud Docker build, run `sh scripts/sync-monitoring.sh --stage-local` from `nodeye-ui` before `docker build .`. Cloud CI stages the latest source from `nodeye-server/main` once per build and records the commit SHA in the image label. Land shared changes on `nodeye-server/main` before running a Cloud pipeline that depends on them.
+
 ## Shared monitoring library
 
 CI refreshes [nodeye-monitoring](https://github.com/denbby25/nodeye-monitoring) from its `main` branch before building. Both platform images in a release use the same resolved lockfile. To test library source edits locally, check out `nodeye-monitoring` alongside `nodeye-server`, `nodeye-api`, and `nodeye-agent`. Add this to `.cargo/config.toml` in their common parent, then run the usual Rust checks from either backend.

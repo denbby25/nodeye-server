@@ -12,6 +12,7 @@ export const monitoring = {
   dockerDescription:
     env.VITE_MONITORING_DOCKER_DESCRIPTION ||
     'Monitor Docker resource usage and manage containers, images, volumes, and networks.',
+  defaultChartRange: 'live' as const,
   basePath: '',
   hosted: false,
 }

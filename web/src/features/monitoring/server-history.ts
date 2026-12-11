@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { monitoring } from '@/config/monitoring'
 import { ApiError, type LiveClient } from './api'
 import type { Memory, Metrics } from './model'
 
@@ -16,7 +17,7 @@ export type ChartRange = keyof typeof chartRanges
 export function chartRange(value?: string): ChartRange {
   return value && Object.hasOwn(chartRanges, value)
     ? (value as ChartRange)
-    : 'live'
+    : monitoring.defaultChartRange
 }
 
 export type ContainerUsage = [

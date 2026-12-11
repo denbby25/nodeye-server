@@ -1,19 +1,7 @@
-import { lazy, Suspense, useRef, useState, type FormEvent } from 'react'
-import { monitoring, monitoringPath } from '@/config/monitoring'
-import {
-  Bell,
-  Ellipsis,
-  Pencil,
-  Plus,
-  LifeBuoy,
-  Save,
-  Settings2,
-  Trash2,
-  Unplug,
-  X,
-} from 'lucide-react'
+import { useRef, useState, type FormEvent } from 'react'
+import { monitoringPath } from '@/config/monitoring'
+import { Bell, Ellipsis, Pencil, Plus, Save, Trash2, X } from 'lucide-react'
 import { notify } from '@/lib/notifications'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import {
   Dialog,
   DialogContent,
@@ -30,34 +18,27 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { ActionButton, IconButton } from '@/components/action-button'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { EnrollmentCommands, type Enrollment } from './agent-installation'
 import { AlertsPage } from './alerts-page'
-import { ApiError, type LiveClient } from './api'
+import { type LiveClient } from './api'
 import {
-  Facts,
-  Status,
   Title,
   formDialogContent,
   formDialogFooter,
   formDialogHeader,
   type RecordTableSubscription,
 } from './components'
-import { CopyBlock } from './copy-block'
 import { DockerPage } from './docker-page'
 import { type Page, type Selection, type Server, type Snapshot } from './model'
 import { Overview } from './overview'
 import { ServerDetailPage } from './server-detail'
 import { ServerRecords } from './server-records'
-import { GeneralSettingsForm } from './update-settings'
 import { UptimePage } from './uptime-page'
 import { useCommand } from './use-command'
 import type { ContainerActions } from './use-container-actions'
-
-const AuditLog = lazy(() => import('./audit-log'))
 
 type PageProps = {
   snapshot?: Snapshot
@@ -85,18 +66,6 @@ export function ConsolePages(props: PageProps & { page: Page }) {
       return <UptimePage {...props} />
     case 'alerts':
       return <AlertsPage {...props} />
-    case 'audit-logs':
-      return (
-        <Suspense
-          fallback={
-            <Skeleton className='h-64' aria-label='Loading audit log' />
-          }
-        >
-          <AuditLog key={props.snapshot?.time_zone} live={props.live} />
-        </Suspense>
-      )
-    case 'settings':
-      return <SettingsPage {...props} />
   }
 }
 
@@ -494,160 +463,5 @@ function ServerDetailActions({
         }
       />
     </>
-  )
-}
-
-const settingsSections = [
-  { id: 'general', label: 'General', icon: Settings2 },
-  { id: 'connections', label: 'Connections', icon: Unplug },
-  { id: 'support', label: 'Support', icon: LifeBuoy },
-] as const
-
-function SettingsPage({ snapshot, selection, live, navigate }: PageProps) {
-  const selected =
-    settingsSections.find((section) => section.id === selection.section) ||
-    settingsSections[0]
-  const installation = snapshot?.installation
-  return (
-    <>
-      <Title
-        title='Settings'
-        description={
-          monitoring.hosted
-            ? 'Manage your monitoring preferences.'
-            : 'Manage this installation and its monitoring preferences.'
-        }
-      />
-      <div className='grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(12rem,16rem)_minmax(0,1fr)]'>
-        <div className='grid gap-1' aria-label='Settings sections'>
-          {settingsSections.map(({ id, label, icon }) => (
-            <ActionButton
-              key={id}
-              icon={icon}
-              className='h-auto min-h-9 min-w-0 justify-start text-start whitespace-normal'
-              variant={id === selected.id ? 'secondary' : 'ghost'}
-              aria-current={id === selected.id ? 'page' : undefined}
-              onClick={() => navigate('settings', { section: id })}
-            >
-              {label}
-            </ActionButton>
-          ))}
-        </div>
-        <Card>
-          <CardHeader>
-            <CardTitle>{selected.label}</CardTitle>
-          </CardHeader>
-          <CardContent className='grid min-w-0 gap-4'>
-            {selected.id === 'general' &&
-              (snapshot?.general ? (
-                <GeneralSettingsForm
-                  key={JSON.stringify(snapshot.general)}
-                  settings={snapshot.general}
-                  live={live}
-                />
-              ) : (
-                <Skeleton
-                  className='h-32'
-                  aria-label='Loading general settings'
-                />
-              ))}
-            {selected.id === 'connections' && (
-              <>
-                <Facts
-                  items={[
-                    ['Connection', monitoring.hosted ? 'Cloud' : 'Self-hosted'],
-                    ...(monitoring.hosted
-                      ? []
-                      : [
-                          ['Operator', installation?.name] as [
-                            string,
-                            string | undefined,
-                          ],
-                        ]),
-                    [
-                      'Connection status',
-                      <Status>{live ? 'Connected' : 'Reconnecting'}</Status>,
-                    ],
-                  ]}
-                />
-                {monitoring.hosted && snapshot?.origin ? (
-                  <Facts items={[['Server URL', snapshot.origin]]} />
-                ) : snapshot?.origin ? (
-                  <ServerUrlForm url={snapshot.origin} live={live} />
-                ) : (
-                  <Skeleton className='h-20' aria-label='Loading server URL' />
-                )}
-              </>
-            )}
-            {selected.id === 'support' && installation && (
-              <CopyBlock title='Installation ID' text={installation.id} />
-            )}
-          </CardContent>
-        </Card>
-      </div>
-    </>
-  )
-}
-
-function ServerUrlForm({ url, live }: { url: string; live?: LiveClient }) {
-  const [draft, setDraft] = useState<{ base: string; value: string }>()
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
-  const value = draft?.base === url ? draft.value : url
-
-  async function save(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const next = value.trim()
-    if (!live || busy || next === url) return
-    setError('')
-    setBusy(true)
-    try {
-      await notify.promise(live.request({ op: 'save_server_url', url: next }), {
-        loading: 'Saving server URL…',
-        success: 'Server URL saved.',
-      })
-    } catch (error) {
-      if (error instanceof ApiError && error.code === 'invalid_server_url')
-        setError(error.message)
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <form className='grid min-w-0 gap-2' noValidate onSubmit={save}>
-      <Label htmlFor='server-url'>Server URL</Label>
-      <Input
-        id='server-url'
-        type='url'
-        value={value}
-        readOnly={busy}
-        aria-describedby={
-          error ? 'server-url-error server-url-help' : 'server-url-help'
-        }
-        aria-invalid={!!error}
-        onChange={(event) => {
-          setDraft({ base: url, value: event.target.value })
-          setError('')
-        }}
-      />
-      {error && (
-        <p id='server-url-error' className='text-sm text-destructive'>
-          {error}
-        </p>
-      )}
-      <p id='server-url-help' className='text-sm text-muted-foreground'>
-        Used in Docker commands when enrolling agents.
-      </p>
-      <ActionButton
-        type='submit'
-        icon={Save}
-        loading={busy}
-        disabled={!live || value.trim() === url}
-        className='justify-self-start'
-      >
-        Save server URL
-      </ActionButton>
-    </form>
   )
 }

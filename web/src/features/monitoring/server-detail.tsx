@@ -1,5 +1,5 @@
 import { useEffect, useRef, type MouseEvent, type ReactNode } from 'react'
-import { monitoringPath } from '@/config/monitoring'
+import { monitoring, monitoringPath } from '@/config/monitoring'
 import {
   ArrowLeft,
   ArrowDown,
@@ -243,7 +243,10 @@ export function ServerDetailPage({
                   onRangeChange={(value) =>
                     navigate('servers', {
                       ...selection,
-                      range: value === 'live' ? undefined : value,
+                      range:
+                        value === 'live' && !monitoring.hosted
+                          ? undefined
+                          : value,
                     })
                   }
                 />
@@ -273,7 +276,10 @@ export function ServerDetailPage({
                 onRangeChange={(value) =>
                   navigate('servers', {
                     ...selection,
-                    range: value === 'live' ? undefined : value,
+                    range:
+                      value === 'live' && !monitoring.hosted
+                        ? undefined
+                        : value,
                   })
                 }
               />

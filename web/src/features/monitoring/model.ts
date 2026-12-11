@@ -149,6 +149,7 @@ export type AlertSettings = {
   enabled: boolean
   uptime?: boolean
   server_offline: boolean
+  server_timeout_seconds?: number
   cpu: AlertThreshold
   memory: AlertThreshold
   storage: AlertThreshold
@@ -170,10 +171,12 @@ export type ProbeResult = {
   success: boolean
   latency_ms: number | null
 }
-export type GeneralSettings = {
+export type AccountPreferences = {
   time_zone: string
-  audit_retention_days: number
   alert_retention_days: number
+}
+export type GeneralSettings = AccountPreferences & {
+  audit_retention_days: number
 }
 
 export type AutoUpdates = {
@@ -192,6 +195,8 @@ export type Snapshot = {
   observed_at?: string
   time_zone?: string
   general?: GeneralSettings
+  plan_name?: string
+  preferences?: AccountPreferences
   auto_updates?: AutoUpdates
   docker_agent?: string | null
   favorite_docker_agent?: string | null
@@ -325,4 +330,8 @@ export function containerStatus(item: Container) {
 
 export function memoryPercentage(memory?: Memory | null) {
   return memory?.capacity ? (memory.used * 100) / memory.capacity : null
+}
+
+export function validRetentionDays(days: string) {
+  return /^\d+$/.test(days) && Number(days) >= 1 && Number(days) <= 36500
 }

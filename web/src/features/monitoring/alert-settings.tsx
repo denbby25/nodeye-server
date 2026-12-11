@@ -1,7 +1,15 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from 'react'
+import { monitoring } from '@/config/monitoring'
 import {
   Bell,
   Container,
+  Gauge,
   RefreshCw,
   Save,
   Server,
@@ -41,6 +49,8 @@ const usageRules = [
   { key: 'storage', label: 'High storage usage' },
   { key: 'swap', label: 'High swap usage' },
 ] as const
+const maxServerTimeout = 4_294_967_295
+const serverTimeoutId = 'alert-server-timeout'
 
 export function AlertSettingsDrawer({ live }: { live?: LiveClient }) {
   const [open, setOpen] = useState(false)
@@ -92,7 +102,9 @@ export function AlertSettingsDrawer({ live }: { live?: LiveClient }) {
       >
         <SheetHeader className={formSheetHeader}>
           <SheetTitle className='text-lg'>Alert settings</SheetTitle>
-          <SheetDescription>
+          <SheetDescription
+            className={monitoring.hosted ? 'sr-only' : undefined}
+          >
             Choose when uptime monitors, servers, and containers raise alerts.
           </SheetDescription>
         </SheetHeader>
@@ -159,6 +171,9 @@ function SettingsForm({
   close: () => void
 }) {
   const [settings, setSettings] = useState(initial)
+  const [serverTimeout, setServerTimeout] = useState(
+    String(initial.server_timeout_seconds ?? 30)
+  )
   const [thresholds, setThresholds] = useState({
     cpu: String(initial.cpu.threshold),
     memory: String(initial.memory.threshold),
@@ -166,7 +181,11 @@ function SettingsForm({
     swap: String(initial.swap.threshold),
   })
   const [validate, setValidate] = useState(false)
-  const [confirmation, setConfirmation] = useState<AlertSettings>()
+  const [confirmation, setConfirmation] = useState<{
+    settings: AlertSettings
+    title: string
+    description: string
+  }>()
   const saveButton = useRef<HTMLButtonElement>(null)
   const disabled = busy
 
@@ -174,8 +193,14 @@ function SettingsForm({
     event.preventDefault()
     setValidate(true)
     if (!live || busy) return
+    if (monitoring.hosted && !validNumber(serverTimeout, maxServerTimeout)) {
+      event.currentTarget
+        .querySelector<HTMLInputElement>(`#${serverTimeoutId}`)
+        ?.focus()
+      return
+    }
     const invalid = usageRules.find(
-      ({ key }) => !validThreshold(thresholds[key])
+      ({ key }) => !validNumber(thresholds[key], 100)
     )
     if (invalid) {
       event.currentTarget
@@ -184,11 +209,44 @@ function SettingsForm({
       return
     }
     const value = { ...settings }
+    if (monitoring.hosted) value.server_timeout_seconds = Number(serverTimeout)
     for (const { key } of usageRules) {
       value[key] = { ...value[key], threshold: Number(thresholds[key]) }
     }
-    if ((value.uptime ?? true) !== (initial.uptime ?? true)) {
-      setConfirmation(value)
+    const uptimeChanged = (value.uptime ?? true) !== (initial.uptime ?? true)
+    const serverChanged =
+      monitoring.hosted && value.server_offline !== initial.server_offline
+    if (uptimeChanged && serverChanged) {
+      setConfirmation({
+        settings: value,
+        title: 'Save alert changes?',
+        description:
+          'Apply your new uptime and server connection alert preferences.',
+      })
+      return
+    }
+    if (uptimeChanged) {
+      setConfirmation({
+        settings: value,
+        title: value.uptime
+          ? 'Enable uptime alerts?'
+          : 'Disable uptime alerts?',
+        description: value.uptime
+          ? 'Alerts will show outages, recoveries, and configured TLS expiry warnings.'
+          : 'Uptime monitors will stop adding new alerts.',
+      })
+      return
+    }
+    if (serverChanged) {
+      setConfirmation({
+        settings: value,
+        title: value.server_offline
+          ? 'Enable server connection alerts?'
+          : 'Disable server connection alerts?',
+        description: value.server_offline
+          ? 'Server outages and recoveries can raise alerts.'
+          : 'Server outages and recoveries will stop raising alerts.',
+      })
       return
     }
     void save(value)
@@ -212,6 +270,30 @@ function SettingsForm({
       onBusy(false)
     }
   }
+
+  const usageFields = usageRules.map((rule) => {
+    const thresholdId = `alert-${rule.key}-threshold`
+    return (
+      <UsageRule
+        key={rule.key}
+        rule={rule}
+        enabled={settings[rule.key].enabled ?? true}
+        threshold={thresholds[rule.key]}
+        thresholdId={thresholdId}
+        error={validate && !validNumber(thresholds[rule.key], 100)}
+        disabled={disabled}
+        onToggle={(enabled) =>
+          setSettings((value) => ({
+            ...value,
+            [rule.key]: { ...value[rule.key], enabled },
+          }))
+        }
+        onThresholdChange={(threshold) =>
+          setThresholds((values) => ({ ...values, [rule.key]: threshold }))
+        }
+      />
+    )
+  })
 
   return (
     <form
@@ -256,46 +338,64 @@ function SettingsForm({
               aria-hidden='true'
               className='size-4 text-muted-foreground'
             />
-            Server
+            {monitoring.hosted ? 'Server alerts' : 'Server'}
           </legend>
           <div className='grid min-w-0 gap-2'>
             <ToggleRow
               id='alert-offline'
-              label='Server goes offline'
+              label={
+                monitoring.hosted
+                  ? 'Server offline and recovery alerts'
+                  : 'Server goes offline'
+              }
               checked={settings.server_offline ?? true}
               disabled={disabled}
               onChange={(server_offline) =>
                 setSettings((value) => ({ ...value, server_offline }))
               }
             />
-            {usageRules.map((rule) => {
-              const thresholdId = `alert-${rule.key}-threshold`
-              return (
-                <UsageRule
-                  key={rule.key}
-                  rule={rule}
-                  enabled={settings[rule.key].enabled ?? true}
-                  threshold={thresholds[rule.key]}
-                  thresholdId={thresholdId}
-                  error={validate && !validThreshold(thresholds[rule.key])}
-                  disabled={disabled}
-                  onToggle={(enabled) =>
-                    setSettings((value) => ({
-                      ...value,
-                      [rule.key]: { ...value[rule.key], enabled },
-                    }))
-                  }
-                  onThresholdChange={(threshold) =>
-                    setThresholds((value) => ({
-                      ...value,
-                      [rule.key]: threshold,
-                    }))
-                  }
-                />
-              )
-            })}
+            {monitoring.hosted ? (
+              <AlertNumberField
+                id={serverTimeoutId}
+                label={
+                  <>
+                    Server timeout<span className='sr-only'> in seconds</span>
+                  </>
+                }
+                unit='s'
+                max={maxServerTimeout}
+                value={serverTimeout}
+                error={
+                  validate && !validNumber(serverTimeout, maxServerTimeout)
+                    ? 'Enter a whole number of seconds from 1 to 4294967295.'
+                    : undefined
+                }
+                disabled={disabled}
+                onChange={setServerTimeout}
+              />
+            ) : (
+              usageFields
+            )}
           </div>
         </fieldset>
+        {monitoring.hosted && (
+          <>
+            <Separator />
+            <fieldset
+              disabled={disabled}
+              className='min-w-0 disabled:opacity-65'
+            >
+              <legend className='mb-2 flex items-center gap-2 text-sm font-semibold'>
+                <Gauge
+                  aria-hidden='true'
+                  className='size-4 text-muted-foreground'
+                />
+                Resource alerts
+              </legend>
+              <div className='grid min-w-0 gap-2'>{usageFields}</div>
+            </fieldset>
+          </>
+        )}
         <Separator />
         <fieldset disabled={disabled} className='min-w-0 disabled:opacity-65'>
           <legend className='mb-2 flex items-center gap-2 text-sm font-semibold'>
@@ -355,20 +455,12 @@ function SettingsForm({
             event.preventDefault()
             saveButton.current?.focus()
           }}
-          title={
-            confirmation.uptime
-              ? 'Enable uptime alerts?'
-              : 'Disable uptime alerts?'
-          }
-          description={
-            confirmation.uptime
-              ? 'Alerts will show outages, recoveries, and configured TLS expiry warnings.'
-              : 'Uptime monitors will stop adding new alerts.'
-          }
+          title={confirmation.title}
+          description={confirmation.description}
           confirmText='Save settings'
           icon={Bell}
           busy={busy}
-          onConfirm={() => void save(confirmation)}
+          onConfirm={() => void save(confirmation.settings)}
         />
       )}
     </form>
@@ -410,36 +502,70 @@ function UsageRule({
           onCheckedChange={onToggle}
         />
       </div>
-      <div className='flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground'>
-        <Label htmlFor={thresholdId} className='font-normal'>
-          Threshold{' '}
-          <span className='sr-only'>for {rule.label.toLowerCase()}</span>
-        </Label>
-        <div className='flex items-center gap-2'>
-          <Input
-            id={thresholdId}
-            type='number'
-            min={1}
-            max={100}
-            step={1}
-            value={threshold}
-            disabled={disabled}
-            aria-invalid={error || undefined}
-            aria-describedby={error ? `${thresholdId}-error` : undefined}
-            className='h-8 w-20 text-base tabular-nums md:text-sm'
-            onChange={(event) => onThresholdChange(event.target.value)}
-          />
-          <span aria-hidden='true'>%</span>
-        </div>
-        {error && (
-          <p
-            id={`${thresholdId}-error`}
-            className='basis-full text-destructive'
-          >
-            Enter a whole percentage from 1 to 100.
-          </p>
-        )}
+      <AlertNumberField
+        id={thresholdId}
+        label={
+          <>
+            Threshold
+            <span className='sr-only'> for {rule.label.toLowerCase()}</span>
+          </>
+        }
+        max={100}
+        unit='%'
+        value={threshold}
+        error={error ? 'Enter a whole percentage from 1 to 100.' : undefined}
+        disabled={disabled}
+        onChange={onThresholdChange}
+      />
+    </div>
+  )
+}
+
+function AlertNumberField({
+  id,
+  label,
+  unit,
+  max,
+  value,
+  error,
+  disabled,
+  onChange,
+}: {
+  id: string
+  label: ReactNode
+  unit: '%' | 's'
+  max: number
+  value: string
+  error?: string
+  disabled: boolean
+  onChange: (value: string) => void
+}) {
+  return (
+    <div className='flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground'>
+      <Label htmlFor={id} className='min-w-0 font-normal wrap-anywhere'>
+        {label}
+      </Label>
+      <div className='flex min-w-0 items-center gap-2'>
+        <Input
+          id={id}
+          type='number'
+          min={1}
+          max={max}
+          step={1}
+          value={value}
+          disabled={disabled}
+          aria-invalid={Boolean(error) || undefined}
+          aria-describedby={error ? `${id}-error` : undefined}
+          className='h-8 w-20 min-w-0 text-base tabular-nums md:text-sm'
+          onChange={(event) => onChange(event.target.value)}
+        />
+        <span aria-hidden='true'>{unit}</span>
       </div>
+      {error && (
+        <p id={`${id}-error`} className='basis-full text-destructive'>
+          {error}
+        </p>
+      )}
     </div>
   )
 }
@@ -472,7 +598,7 @@ function ToggleRow({
   )
 }
 
-function validThreshold(value: string) {
+function validNumber(value: string, max: number) {
   const number = Number(value)
-  return Number.isInteger(number) && number >= 1 && number <= 100
+  return Number.isInteger(number) && number >= 1 && number <= max
 }

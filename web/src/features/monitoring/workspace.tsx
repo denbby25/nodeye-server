@@ -1,23 +1,13 @@
-import {
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useState,
-  type FormEvent,
-  type ReactNode,
-} from 'react'
+import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
 import { monitoring, monitoringPath } from '@/config/monitoring'
 import {
   Activity,
   Boxes,
   ClipboardList,
   LayoutGrid,
-  LogIn,
   LogOut,
   RefreshCw,
   Server,
-  ShieldCheck,
 } from 'lucide-react'
 import { getCookie } from '@/lib/cookies'
 import { notify } from '@/lib/notifications'
@@ -25,16 +15,9 @@ import { useLayout, LayoutProvider } from '@/context/layout-provider'
 import { useTheme } from '@/context/theme-provider'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card'
-import { Input } from '@/components/ui/input'
-import {
   Sidebar,
   SidebarContent,
+  SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
   SidebarGroupLabel,
@@ -51,21 +34,16 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { ActionButton } from '@/components/action-button'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Header } from '@/components/layout/header'
-import { PasswordInput } from '@/components/password-input'
 import { ThemeSwitch } from '@/components/theme-switch'
-import { AccountPage } from './account'
 import { AlertNotifications } from './alert-notifications'
 import {
-  ApiError,
   createRequestId,
-  LiveClient,
-  sessionRequest,
+  type LiveClient,
+  type LiveSession,
   type Operator,
-  type Session,
 } from './api'
 import { Breadcrumbs, type Crumb } from './breadcrumbs'
 import { Status } from './components'
-import { CredentialField as Field } from './credential-field'
 import { DockerActivityDrawer } from './docker-activity'
 import {
   containerLogsPath,
@@ -74,7 +52,7 @@ import {
   type Snapshot,
 } from './model'
 import { ConsolePages } from './pages'
-import { ProfileDropdown } from './profile-dropdown'
+import { ProfileDropdown, SidebarProfile } from './profile-dropdown'
 import { recordChart } from './server-history'
 import { useContainerActions } from './use-container-actions'
 import { useDockerActivity } from './use-docker-activity'
@@ -104,7 +82,7 @@ const connectionLabels = {
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i
 const ContainerLogsPage = lazy(() => import('./container-logs'))
 
-function readRoute(): { page: Page; selection: Selection } {
+function readRoute(hasSettings: boolean): { page: Page; selection: Selection } {
   const path = location.pathname.slice(monitoring.basePath.length)
   const logs = /^\/containers\/([^/]+)\/logs\/?$/.exec(path)
   if (logs) {
@@ -122,7 +100,8 @@ function readRoute(): { page: Page; selection: Selection } {
   const segment = routeSegment === 'audit-log' ? 'audit-logs' : routeSegment
   const page = detail
     ? 'servers'
-    : Object.hasOwn(pageLabels, segment)
+    : (segment !== 'settings' || hasSettings) &&
+        Object.hasOwn(pageLabels, segment)
       ? (segment as Page)
       : 'overview'
   const params = new URLSearchParams(location.search)
@@ -138,7 +117,7 @@ function readRoute(): { page: Page; selection: Selection } {
   return { page, selection }
 }
 
-function Logo() {
+export function Logo() {
   const { resolvedTheme } = useTheme()
   return (
     <img
@@ -153,269 +132,20 @@ function Logo() {
   )
 }
 
-function openDashboard() {
-  if (location.pathname === '/') {
-    history.replaceState(null, '', '/overview')
-  }
-}
-
-export function MonitoringApp() {
-  const [state, setState] = useState<Session>()
-  const [error, setError] = useState('')
-  const [attempt, setAttempt] = useState(0)
-  const signedOut = useCallback(
-    () =>
-      setState({ setup_required: false, session: null, request_proof: null }),
-    []
-  )
-
-  useEffect(() => {
-    let active = true
-    sessionRequest<Session>('session').then(
-      (result) => {
-        if (!active) return
-        if (result.session) openDashboard()
-        setState(result)
-      },
-      (reason: Error) => {
-        if (active) {
-          setError(reason.message)
-          notify.error(reason)
-        }
-      }
-    )
-    return () => {
-      active = false
-    }
-  }, [attempt])
-
-  if (!state) {
-    return (
-      <main className='container mx-auto flex min-h-svh items-center justify-center p-4'>
-        {error ? (
-          <Card className='w-full max-w-sm'>
-            <CardHeader>
-              <CardTitle>Unable to reach {monitoring.name}</CardTitle>
-              <CardDescription>{error}</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <ActionButton
-                icon={RefreshCw}
-                onClick={() => {
-                  setError('')
-                  setAttempt(attempt + 1)
-                }}
-              >
-                Retry
-              </ActionButton>
-            </CardContent>
-          </Card>
-        ) : (
-          <Skeleton
-            className='h-40 w-full max-w-sm'
-            aria-label='Loading session'
-          />
-        )}
-      </main>
-    )
-  }
-  if (state.session) {
-    return (
-      <Workspace
-        operator={state.session}
-        signedOut={signedOut}
-        onNameChange={(name) =>
-          setState((current) =>
-            current?.session
-              ? { ...current, session: { ...current.session, name } }
-              : current
-          )
-        }
-      />
-    )
-  }
-  return (
-    <Credentials
-      key={String(state.setup_required)}
-      setup={state.setup_required}
-      signedIn={(session) => {
-        openDashboard()
-        setState({ setup_required: false, session, request_proof: null })
-      }}
-    />
-  )
-}
-
-function Credentials({
-  setup,
-  signedIn,
-}: {
-  setup: boolean
-  signedIn: (session: Operator) => void
-}) {
-  const [busy, setBusy] = useState(false)
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (busy) return
-    const fields = new FormData(event.currentTarget)
-    const password = String(fields.get('password') || '')
-    const name = String(fields.get('name') || '').trim()
-    const repeat_password = String(fields.get('repeat_password') || '')
-    const invalid: Record<string, string> = {}
-    if (setup && !name) invalid.name = 'Enter your name.'
-    if (
-      setup &&
-      ([...password].length < 8 ||
-        !/\p{Lu}/u.test(password) ||
-        !/[0-9]/.test(password))
-    ) {
-      invalid.password =
-        'Use at least eight characters, including an uppercase letter and a number.'
-    } else if (!password) invalid.password = 'Enter your password.'
-    if (setup && password !== repeat_password)
-      invalid.repeat_password = 'Passwords do not match.'
-    setErrors(invalid)
-    if (Object.keys(invalid).length) return
-    setBusy(true)
-    try {
-      const operator = await notify.promise(
-        sessionRequest<Operator>(
-          setup ? 'setup' : 'session',
-          'POST',
-          setup ? { name, password, repeat_password } : { password }
-        ),
-        {
-          loading: setup ? 'Creating your account…' : 'Signing in…',
-          success: setup ? 'Setup complete.' : 'Signed in.',
-        }
-      )
-      signedIn(operator)
-    } catch (error) {
-      if (error instanceof ApiError) {
-        const field =
-          error.code === 'invalid_name'
-            ? 'name'
-            : error.code === 'password_mismatch'
-              ? 'repeat_password'
-              : ['forbidden', 'untrusted_origin'].includes(error.code)
-                ? 'form'
-                : 'password'
-        setErrors({ [field]: error.message })
-      }
-    } finally {
-      setBusy(false)
-    }
-  }
-  return (
-    <main className='container grid min-h-svh max-w-none items-center justify-center px-4'>
-      <div className='mx-auto flex w-full flex-col justify-center space-y-2 py-8 sm:p-8'>
-        <div className='mb-4 flex items-center justify-center gap-2'>
-          <Logo />
-          <h1 className='text-xl font-medium'>{monitoring.name}</h1>
-        </div>
-        <Card className='w-full max-w-sm gap-4'>
-          <CardHeader>
-            <CardTitle className='text-lg tracking-tight'>
-              {setup ? 'Set up your server' : 'Sign in'}
-            </CardTitle>
-            <CardDescription>
-              {setup
-                ? 'Create the operator account for this installation.'
-                : 'Enter your server password.'}
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <form className='grid gap-4' onSubmit={submit} noValidate>
-              {setup && (
-                <Field label='Your name' name='name' error={errors.name}>
-                  <Input
-                    id='name'
-                    name='name'
-                    autoComplete='name'
-                    maxLength={80}
-                    aria-invalid={!!errors.name}
-                    aria-describedby={errors.name ? 'name-error' : undefined}
-                    required
-                  />
-                </Field>
-              )}
-              <Field label='Password' name='password' error={errors.password}>
-                <PasswordInput
-                  id='password'
-                  name='password'
-                  autoComplete={setup ? 'new-password' : 'current-password'}
-                  maxLength={256}
-                  aria-invalid={!!errors.password}
-                  aria-describedby={
-                    errors.password
-                      ? 'password-error'
-                      : setup
-                        ? 'password-rules'
-                        : undefined
-                  }
-                  required
-                />
-                {setup && !errors.password && (
-                  <p
-                    id='password-rules'
-                    className='text-sm text-muted-foreground'
-                  >
-                    Use at least eight characters, including an uppercase letter
-                    and a number.
-                  </p>
-                )}
-              </Field>
-              {setup && (
-                <Field
-                  label='Repeat password'
-                  name='repeat_password'
-                  error={errors.repeat_password}
-                >
-                  <PasswordInput
-                    id='repeat_password'
-                    name='repeat_password'
-                    autoComplete='new-password'
-                    maxLength={256}
-                    aria-invalid={!!errors.repeat_password}
-                    aria-describedby={
-                      errors.repeat_password
-                        ? 'repeat_password-error'
-                        : undefined
-                    }
-                    required
-                  />
-                </Field>
-              )}
-              {errors.form && (
-                <Alert variant='destructive'>
-                  <AlertDescription>{errors.form}</AlertDescription>
-                </Alert>
-              )}
-              <ActionButton
-                className='w-full'
-                type='submit'
-                icon={setup ? ShieldCheck : LogIn}
-                loading={busy}
-              >
-                {setup ? 'Complete setup' : 'Sign in'}
-              </ActionButton>
-            </form>
-          </CardContent>
-        </Card>
-      </div>
-    </main>
-  )
-}
-
 function Navigation({
   page,
+  name,
+  plan,
   version,
   navigate,
+  onSignOut,
 }: {
   page: Page
+  name: string
+  plan?: string
   version?: string
   navigate: (page: Page) => void
+  onSignOut: () => void
 }) {
   const { collapsible, variant } = useLayout()
   const { setOpenMobile } = useSidebar()
@@ -475,33 +205,71 @@ function Navigation({
           </SidebarGroupContent>
         </SidebarGroup>
       </SidebarContent>
+      {plan !== undefined && (
+        <SidebarFooter>
+          <SidebarProfile
+            name={name}
+            plan={plan}
+            onAccount={() => openPage('account')}
+            onSignOut={onSignOut}
+          />
+        </SidebarFooter>
+      )}
       <SidebarRail />
     </Sidebar>
   )
 }
 
-const localLiveSession = () => sessionRequest<Session>('session')
-const localSignOut = () => sessionRequest<void>('session', 'DELETE')
-const localNavigation = (url: string) => history.pushState(null, '', url)
+export type WorkspacePageProps = {
+  snapshot?: Snapshot
+  selection: Selection
+  live?: LiveClient
+  navigate: (page: Page, selection?: Selection) => void
+}
 
 export function Workspace({
   operator,
   signedOut,
-  onNameChange,
   account,
-  getLiveSession = localLiveSession,
-  endSession = localSignOut,
-  pushUrl = localNavigation,
+  audit,
+  settings,
+  access,
+  onLiveClose,
+  openLive,
+  getLiveSession,
+  endSession,
+  pushUrl,
 }: {
   operator: Operator
   signedOut: () => void
-  onNameChange?: (name: string) => void
-  account?: ReactNode
-  getLiveSession?: () => Promise<Session>
-  endSession?: () => Promise<void>
-  pushUrl?: (url: string) => void
+  account: (snapshot: Snapshot | undefined, live?: LiveClient) => ReactNode
+  audit: (snapshot: Snapshot | undefined, live?: LiveClient) => ReactNode
+  settings?: (props: WorkspacePageProps) => ReactNode
+  access?: {
+    enabled: boolean
+    plan?: string
+    unavailable: (title: string) => ReactNode
+  }
+  onLiveClose?: (code: number) => void
+  openLive: (
+    proof: string | null,
+    onOpen: () => void,
+    onClose: (code: number) => void
+  ) => LiveClient
+  getLiveSession: () => Promise<LiveSession>
+  endSession: () => Promise<void>
+  pushUrl: (url: string) => void
 }) {
-  const [route, setRoute] = useState(readRoute)
+  const hasSettings = Boolean(settings)
+  const [route, setRoute] = useState(() => readRoute(hasSettings))
+  const canMonitor = access?.enabled ?? true
+  const monitoringPage = [
+    'overview',
+    'servers',
+    'docker',
+    'uptime',
+    'alerts',
+  ].includes(route.page)
   const [live, setLive] = useState<LiveClient>()
   const [connection, setConnection] = useState<
     'connecting' | 'ready' | 'offline'
@@ -598,6 +366,9 @@ export function Workspace({
       : undefined) ??
     dockerSnapshot ??
     previousUptime
+  const currentPlan = access
+    ? (access.plan ?? viewState?.data?.plan_name ?? '')
+    : undefined
   const serverName = server
     ? (
         snapshot?.servers?.find((item) => item.id === server.toLowerCase()) ??
@@ -626,12 +397,13 @@ export function Workspace({
           ]
 
   useEffect(() => {
-    const pop = () => setRoute(readRoute())
+    const pop = () => setRoute(readRoute(hasSettings))
     window.addEventListener('popstate', pop)
     return () => window.removeEventListener('popstate', pop)
-  }, [])
+  }, [hasSettings])
 
   useEffect(() => {
+    if (!canMonitor) return
     let stopped = false
     let client: LiveClient
     let timer: ReturnType<typeof setTimeout>
@@ -651,7 +423,7 @@ export function Workspace({
           signedOut()
           return
         }
-        client = new LiveClient(
+        client = openLive(
           state.request_proof,
           () => {
             if (stopped) return
@@ -662,7 +434,10 @@ export function Workspace({
           (code) => {
             if (stopped) return
             if (code === 4401) signedOut()
-            else reconnect()
+            else {
+              onLiveClose?.(code)
+              reconnect()
+            }
           }
         )
       } catch {
@@ -675,7 +450,7 @@ export function Workspace({
       clearTimeout(timer)
       client?.close()
     }
-  }, [getLiveSession, signedOut])
+  }, [canMonitor, getLiveSession, onLiveClose, openLive, signedOut])
 
   useEffect(() => {
     if (!live) return
@@ -813,28 +588,36 @@ export function Workspace({
       >
         <Navigation
           page={route.page}
+          name={operator.name}
+          plan={currentPlan}
           version={viewState?.data?.version}
           navigate={navigate}
+          onSignOut={() => setConfirm(true)}
         />
         <SidebarInset className='@container/content min-w-0'>
           <Header className='h-auto min-h-16 [&>div]:min-h-16 [&>div]:flex-wrap [&>div]:py-3'>
             <Breadcrumbs items={crumbs} navigate={navigate} />
             <div className='ms-auto flex min-w-0 flex-wrap items-center gap-2'>
-              <span role='status'>
-                <Status>{connectionLabels[connection]}</Status>
-              </span>
-              <AlertNotifications
-                live={live}
-                count={notificationStatus.unread_alerts}
-                latest={notificationStatus.latest_alert_id}
-                timeZone={notificationStatus.time_zone}
-                viewAll={() => navigate('alerts')}
-              />
+              {canMonitor && (
+                <span role='status'>
+                  <Status>{connectionLabels[connection]}</Status>
+                </span>
+              )}
+              {canMonitor && (
+                <AlertNotifications
+                  live={live}
+                  count={notificationStatus.unread_alerts}
+                  latest={notificationStatus.latest_alert_id}
+                  timeZone={notificationStatus.time_zone}
+                  viewAll={() => navigate('alerts')}
+                />
+              )}
               <ThemeSwitch />
               <ProfileDropdown
                 name={operator.name}
+                plan={currentPlan}
                 onAccount={() => navigate('account')}
-                onSettings={() => navigate('settings')}
+                onSettings={settings ? () => navigate('settings') : undefined}
                 onSignOut={() => setConfirm(true)}
               />
             </div>
@@ -858,7 +641,9 @@ export function Workspace({
                 </AlertDescription>
               </Alert>
             )}
-            {logContainer ? (
+            {!canMonitor && monitoringPage ? (
+              access?.unavailable(pageLabels[route.page])
+            ) : logContainer ? (
               <Suspense
                 fallback={
                   <Skeleton
@@ -879,14 +664,16 @@ export function Workspace({
                 />
               </Suspense>
             ) : route.page === 'account' ? (
-              (account ??
-              (onNameChange && (
-                <AccountPage
-                  name={operator.name}
-                  onNameChange={onNameChange}
-                  onSessionExpired={signedOut}
-                />
-              )))
+              account(snapshot, live)
+            ) : route.page === 'audit-logs' ? (
+              audit(snapshot, live)
+            ) : route.page === 'settings' ? (
+              settings?.({
+                snapshot,
+                selection: route.selection,
+                live,
+                navigate,
+              })
             ) : (
               <ConsolePages
                 key={route.page}
