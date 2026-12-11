@@ -1,4 +1,4 @@
-use nodeye_monitoring::views;
+use nodeye_monitoring::{charts::Fields, views};
 use std::collections::HashMap;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -28,7 +28,7 @@ struct ServerCursor(i32, i64, String, Uuid);
 
 pub(crate) use nodeye_monitoring::subscriptions::LiveSnapshots;
 
-pub(super) async fn snapshot(app: &App, view: &View) -> Result<Value, Problem> {
+pub(super) async fn snapshot(app: &App, view: &View, mobile: bool) -> Result<Value, Problem> {
     let time_zone = settings::time_zone(&app.db).await?;
     let display_zone = time_zone.parse().unwrap_or(Tz::UTC);
     let mut data = match view {
@@ -42,13 +42,13 @@ pub(super) async fn snapshot(app: &App, view: &View) -> Result<Value, Problem> {
             list,
         } => match (agent, list) {
             (Some(agent), None) => {
-                server_detail(app, *agent, interface.as_deref(), *probe, *charts).await
+                server_detail(app, *agent, interface.as_deref(), *probe, *charts, mobile).await
             }
             (None, Some(list)) => server_page(app, list).await,
             (None, None) => Ok(json!({"servers":server_rows(app, true, None).await?})),
             (Some(_), Some(_)) => Err(Problem::INVALID),
         },
-        View::Docker { agent } => docker(app, *agent).await,
+        View::Docker { agent } => docker(app, *agent, mobile).await,
         View::Containers { agent, container } => {
             containers(app, *agent, container.as_deref()).await
         }
@@ -243,6 +243,7 @@ async fn server_detail(
     interface: Option<&str>,
     probe: Option<Uuid>,
     charts: bool,
+    mobile: bool,
 ) -> Result<Value, Problem> {
     let servers = server_rows(app, true, Some(&[agent])).await?;
     let Some(server) = servers.first() else {
@@ -252,6 +253,21 @@ async fn server_detail(
         .as_u64()
         .and_then(|value| u32::try_from(value).ok());
     let latest = app.gateway.latest(agent);
+    if mobile {
+        let detail = latest.as_ref().map(|sample| {
+            json!({
+                "metrics": views::mobile_server_metrics(&sample["host"]),
+                "observed_at": sample["observed_at"],
+            })
+        });
+        return Ok(json!({
+            "servers": servers,
+            "detail": detail,
+            "chart": latest.as_ref().map(|sample| charts::frame(sample, logical_cpus, Fields::Host)),
+            "origin": json!(enrollment::server_url(&app.db, &app.config.default_server_url).await?),
+            "grpc_traffic": app.gateway.grpc_traffic(agent),
+        }));
+    }
     let detail = latest
         .as_ref()
         .map(|sample| json!({"metrics":sample["host"],"observed_at":sample["observed_at"]}));
@@ -274,7 +290,7 @@ async fn server_detail(
     let chart = if charts {
         latest
             .as_ref()
-            .map(|sample| charts::frame(sample, logical_cpus))
+            .map(|sample| charts::frame(sample, logical_cpus, Fields::Full))
     } else {
         None
     };
@@ -299,7 +315,7 @@ async fn server_detail(
         ),
         None => None,
     };
-    let mut data = docker_detail(app, agent).await?;
+    let mut data = docker_detail(app, agent, false).await?;
     data["servers"] = json!(servers);
     data["detail"] = json!(detail);
     data["history"] = json!(history);
@@ -316,7 +332,7 @@ async fn server_detail(
     Ok(data)
 }
 
-async fn docker(app: &App, requested: Option<Uuid>) -> Result<Value, Problem> {
+async fn docker(app: &App, requested: Option<Uuid>, mobile: bool) -> Result<Value, Problem> {
     let favorite = settings::docker_favorite(&app.db).await?;
     let options = server_options(app, None).await?;
     let option_id = |option: &Value| {
@@ -337,16 +353,21 @@ async fn docker(app: &App, requested: Option<Uuid>) -> Result<Value, Problem> {
                 .as_u64()
                 .and_then(|value| u32::try_from(value).ok());
             let sample = app.gateway.latest(agent);
-            data = docker_detail(app, agent).await?;
-            data["chart"] = json!(
-                sample
-                    .as_ref()
-                    .map(|sample| charts::frame(sample, logical_cpus))
-            );
-            data["detail"] = json!(sample.as_ref().map(|sample| json!({
-                "observed_at":sample["observed_at"], "metrics":null,
-            })));
-            data["servers"] = json!(servers);
+            data = docker_detail(app, agent, mobile).await?;
+            let fields = if mobile { Fields::Docker } else { Fields::Full };
+            data["chart"] = json!(sample.as_ref().map(|sample| charts::frame(
+                sample,
+                logical_cpus,
+                fields
+            )));
+            if mobile {
+                data["servers"] = json!([views::mobile_docker_server(server)]);
+            } else {
+                data["detail"] = json!(sample.as_ref().map(|sample| json!({
+                    "observed_at":sample["observed_at"], "metrics":null,
+                })));
+                data["servers"] = json!(servers);
+            }
         }
     }
     data["server_options"] = json!(options);
@@ -355,27 +376,42 @@ async fn docker(app: &App, requested: Option<Uuid>) -> Result<Value, Problem> {
     Ok(data)
 }
 
-async fn docker_detail(app: &App, agent: Uuid) -> Result<Value, Problem> {
+async fn docker_detail(app: &App, agent: Uuid, mobile: bool) -> Result<Value, Problem> {
     let inventory = app.gateway.inventory(agent);
     let mut servers = container_servers(&app.db, &[agent]).await?;
     let server = servers.pop();
-    let mut containers = views::container_rows(
+    let mut containers = views::project_container_rows(
         server
             .iter()
             .map(ContainerServer::view)
             .zip(inventory.as_deref()),
         None,
+        mobile,
     );
     let limited = containers.len() > 500;
     containers.truncate(500);
-    Ok(json!({
+    let summary = views::docker_summary(
+        server.as_ref().map(ContainerServer::view),
+        inventory.as_deref(),
+        json!(
+            server
+                .as_ref()
+                .and_then(|server| server.updates_checked_at.as_ref())
+        ),
+    );
+    let mut data = json!({
         "containers":containers,"limited":limited,"controls":app.gateway.controls(agent),
-        "recreate":app.gateway.recreate(agent),"remove":app.gateway.remove_containers(agent),
-        "prune":app.gateway.can_prune(agent),
-        "auto_updates":settings::auto_updates(&app.db, agent).await?,
-        "docker_summary":views::docker_summary(server.as_ref().map(ContainerServer::view), inventory.as_deref(), json!(server.as_ref().and_then(|server| server.updates_checked_at.as_ref()))),
-        "docker_inventory_revision":inventory.map(|value| value.resource_revision),
-    }))
+        "recreate":app.gateway.recreate(agent),"prune":app.gateway.can_prune(agent),
+    });
+    if mobile {
+        data["docker_summary"] = views::mobile_docker_summary(&summary);
+    } else {
+        data["docker_summary"] = summary;
+        data["remove"] = json!(app.gateway.remove_containers(agent));
+        data["auto_updates"] = json!(settings::auto_updates(&app.db, agent).await?);
+        data["docker_inventory_revision"] = json!(inventory.map(|value| value.resource_revision));
+    }
+    Ok(data)
 }
 
 #[derive(sqlx::FromRow)]

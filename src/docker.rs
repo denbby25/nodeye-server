@@ -6,7 +6,12 @@ use crate::{App, auth::Problem, image_updates::RESULT_TTL_SECONDS};
 
 pub(crate) use nodeye_monitoring::docker::Inventory;
 
-pub async fn inventory(app: &App, agent: Uuid, kind: Inventory) -> Result<Value, Problem> {
+pub async fn inventory(
+    app: &App,
+    agent: Uuid,
+    kind: Inventory,
+    mobile: bool,
+) -> Result<Value, Problem> {
     let key = match kind {
         Inventory::Volumes => "volumes",
         Inventory::Images => "images",
@@ -27,7 +32,7 @@ pub async fn inventory(app: &App, agent: Uuid, kind: Inventory) -> Result<Value,
     };
     let mut data = inventory.data["resources"][key].clone();
     if matches!(kind, Inventory::Images)
-        && let Some(items) = data["items"].as_array_mut()
+        && let Some(items) = data.get_mut("items").and_then(Value::as_array_mut)
     {
         let updates = image_updates(app, agent, &inventory.data["containers"]).await?;
         for item in items {
@@ -38,7 +43,11 @@ pub async fn inventory(app: &App, agent: Uuid, kind: Inventory) -> Result<Value,
             }
         }
     }
-    Ok(data)
+    Ok(if mobile {
+        nodeye_monitoring::views::mobile_docker_inventory(data, &kind)
+    } else {
+        data
+    })
 }
 
 async fn image_updates(

@@ -1,6 +1,7 @@
 mod views;
 mod widget_snapshot;
 
+use nodeye_monitoring::charts::Fields;
 use nodeye_monitoring::commands::{self, Command, Operation};
 use nodeye_monitoring::subscriptions::{LiveView, SocketSubscriptions};
 pub(crate) use views::LiveSnapshots;
@@ -15,7 +16,7 @@ use std::{
 use axum::{
     Router,
     extract::{
-        ConnectInfo, MatchedPath, State, WebSocketUpgrade,
+        ConnectInfo, MatchedPath, OriginalUri, State, WebSocketUpgrade,
         ws::{CloseFrame, Message, WebSocket},
     },
     http::{HeaderMap, Method},
@@ -84,6 +85,7 @@ async fn upgrade(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     ws: WebSocketUpgrade,
 ) -> Result<Response, Problem> {
     let ip = client_ip::resolve(peer.ip(), &headers, &app.config.cloudflare_ranges);
@@ -99,6 +101,7 @@ async fn upgrade(
         .clone()
         .try_acquire_owned()
         .map_err(|_| Problem::LIMITED)?;
+    let mobile = nodeye_monitoring::views::mobile_projection(uri.query());
     Ok(ws
         .protocols(["nodeye.v1"])
         .max_message_size(commands::MAX_COMMAND_BYTES)
@@ -106,7 +109,7 @@ async fn upgrade(
         .max_write_buffer_size(12 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            serve(socket, app, ip, hash).await;
+            serve(socket, app, ip, hash, mobile).await;
         }))
 }
 
@@ -138,10 +141,21 @@ struct CommandLog {
 
 struct Connection {
     view: Option<(Uuid, Arc<LiveView>)>,
+    mobile: bool,
     subscriptions: SocketSubscriptions,
 }
 
-async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
+impl Connection {
+    fn chart_fields(&self) -> Fields {
+        Fields::for_mobile_view(
+            self.view
+                .as_ref()
+                .and_then(|(_, view)| view.mobile.then_some(&view.view)),
+        )
+    }
+}
+
+async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobile: bool) {
     let authorize = || async {
         auth::operator(&app.db, &hash)
             .await
@@ -152,6 +166,7 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
     let (sender, mut events) = mpsc::channel(64);
     let mut connection = Connection {
         view: None,
+        mobile,
         subscriptions: SocketSubscriptions::new(app.gateway.clone(), socket_id, sender),
     };
     let mut processes = tokio::task::JoinSet::new();
@@ -182,7 +197,7 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
                     break;
                 }
                 if let Some((id, view)) = &connection.view {
-                    match view.refresh(snapshot(&app, &view.view)).await {
+                    match view.refresh(snapshot(&app, &view.view, view.mobile)).await {
                         Ok(data) => {
                             let message = format!(r#"{{"type":"snapshot","subscription":"{id}","data":{data}}}"#);
                             if write(&mut socket, Message::Text(message.into())).await.is_err() {
@@ -234,8 +249,9 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
                                     if let Operation::Monitoring(Command::ChartHistory { agent, range, probe }) = request.command {
                                         if history.is_empty() {
                                             let app = app.clone();
+                                            let fields = connection.chart_fields();
                                             history.spawn(async move {
-                                                let result = charts::history(&app, agent, range, probe).await;
+                                                let result = charts::history(&app, agent, range, probe, fields).await;
                                                 command.log(result.as_ref().err());
                                                 (id, result)
                                             });
@@ -382,12 +398,13 @@ async fn execute(
                     .as_ref()
                     .is_some_and(|(_, old)| matches!(&old.view, View::Alerts { .. }));
             connection.view = None;
-            let mut data = snapshot(app, &view).await?;
+            let mobile = connection.mobile && Fields::for_mobile_view(Some(&view)) != Fields::Full;
+            let mut data = snapshot(app, &view, mobile).await?;
             if entering_alerts {
                 alerts::mark_seen(&app.db, data["latest_alert_id"].as_i64()).await?;
                 data["unread_alerts"] = json!(0);
             }
-            connection.view = Some((request.id, app.live_snapshots.subscribe(view)));
+            connection.view = Some((request.id, app.live_snapshots.subscribe(view, mobile)));
             Ok(data)
         }
         Command::WidgetSnapshot => widget_snapshot::read(app).await,
@@ -422,7 +439,7 @@ async fn execute(
             agent,
             range,
             probe,
-        } => charts::history(app, agent, range, probe).await,
+        } => charts::history(app, agent, range, probe, connection.chart_fields()).await,
         Command::ActivityHistory { agent, query } => {
             crate::gateway::processes::activity(app, agent, query).await
         }
@@ -432,7 +449,9 @@ async fn execute(
             page,
             refresh,
         } => crate::gateway::processes::list(app, agent, sort, page, refresh).await,
-        Command::DockerInventory { agent, kind } => docker::inventory(app, agent, kind).await,
+        Command::DockerInventory { agent, kind } => {
+            docker::inventory(app, agent, kind, connection.mobile).await
+        }
         Command::PruneDocker { agent, options } => {
             prune::run(app, actor, agent, request.id, options).await
         }

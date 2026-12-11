@@ -32,6 +32,8 @@ If your dashboard is hard to reach from outside your network, Nodeye Cloud hosts
 
 The mobile app reads `widget_snapshot` over the authenticated `/api/v1/live` WebSocket. The command returns server and uptime counts, fleet resource percentages, and the sources and times of recent alerts. It leaves alert acknowledgement and audit history untouched.
 
+Mobile clients open the live WebSocket with `?projection=mobile`. Server detail and Docker subscriptions send the fields used by those screens. Chart history follows the active subscription, and Docker inventory replies include the fields used by the image, volume, and network screens.
+
 The read-only `activity_history` command on `/api/v1/live` returns host process peaks or recent Docker Engine events for an enabled server with a connected agent that supports activity history.
 
 ## Screenshots

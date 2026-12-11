@@ -1,5 +1,5 @@
 use chrono::Utc;
-use nodeye_monitoring::charts::{History, Window};
+use nodeye_monitoring::charts::{Fields, History, Window};
 pub(crate) use nodeye_monitoring::charts::{Range, frame};
 use serde_json::{Value, to_value};
 use uuid::Uuid;
@@ -11,6 +11,7 @@ pub async fn history(
     agent: Uuid,
     range: Range,
     probe: Option<Uuid>,
+    fields: Fields,
 ) -> Result<Value, Problem> {
     let exists =
         sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM agent WHERE id=?1 AND ready)")
@@ -26,12 +27,12 @@ pub async fn history(
         .and_then(|inventory| inventory.data["docker_host"]["cpus"].as_u64())
         .and_then(|cpus| u32::try_from(cpus).ok());
     let window = range.window(Utc::now());
-    let Window { start, end, step } = window;
+    let Window { start, end, step } = &window;
     let frames = if matches!(range, Range::Live) {
-        window.live_frames(app.gateway.samples(agent), logical_cpus)
+        window.live_frames(app.gateway.samples(agent), logical_cpus, fields)
     } else {
         app.gateway
-            .history(agent, start, end, step, logical_cpus)
+            .history(agent, &window, logical_cpus, fields)
             .await?
     };
     let latency: Vec<Value> = if let Some(probe) = probe.filter(|_| !matches!(range, Range::Live)) {
@@ -49,7 +50,7 @@ pub async fn history(
             WHERE EXISTS (SELECT 1 FROM uptime_probe WHERE id=?2 AND agent_id=?1)
             ORDER BY slots.start"
         ).bind(agent.hyphenated()).bind(probe.hyphenated())
-            .bind(start).bind(end).bind(i64::from(step) * 1_000).fetch_all(&app.db).await?
+            .bind(start).bind(end).bind(i64::from(*step) * 1_000).fetch_all(&app.db).await?
     } else {
         Vec::new()
     };
