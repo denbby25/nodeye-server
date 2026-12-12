@@ -349,14 +349,14 @@ function ServerCharts({
         <Chart
           {...temperature}
           times={times}
-          title='Hottest sensor'
+          title='Temperature'
           icon={Thermometer}
           data={chartPoints(temperature.frames, (frame) => ({
             hottest: frame.temperatures?.length
               ? Math.max(...frame.temperatures.map(({ celsius }) => celsius))
               : null,
           }))}
-          series={[{ key: 'hottest', name: 'Hottest sensor', color: blue }]}
+          series={[{ key: 'hottest', name: 'Temperature', color: blue }]}
           format={celsius}
           temperature
           lines

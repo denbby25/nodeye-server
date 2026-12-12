@@ -353,8 +353,8 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
                                 Ok(Some(name)) => {
                                     if let Operation::Monitoring(Command::ChartHistory(query)) = request.command {
                                         let fields = connection.chart_fields(query.chart.is_some());
-                                        let limit = if fields == Fields::Host && query.chart.is_some() {
-                                            app.gateway.history_concurrency(query.agent)
+                                        let limit = if query.chart.is_some() {
+                                            app.gateway.history_concurrency(query.agent, fields)
                                         } else {
                                             1
                                         };

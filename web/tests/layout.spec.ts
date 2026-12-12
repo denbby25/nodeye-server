@@ -959,7 +959,7 @@ test('server details fit long names, addresses, charts, and the time range on na
     'Load average',
     'Bandwidth',
     'Root disk I/O',
-    'Hottest sensor',
+    'Temperature',
   ]) {
     await hoverMetric(title)
     await expect(page.getByRole('dialog', { name: title })).toBeInViewport({

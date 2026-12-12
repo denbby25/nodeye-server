@@ -49,7 +49,7 @@ pub(super) async fn snapshot(app: &App, view: &View, mobile: bool) -> Result<Val
                     server_detail(app, *agent, interface.as_deref(), *probe, *charts, mobile)
                         .await?;
                 if *charts {
-                    let concurrency = app.gateway.history_concurrency(*agent);
+                    let concurrency = app.gateway.history_concurrency(*agent, Fields::Host);
                     data[HISTORY_CONCURRENCY_FIELD] = json!(concurrency);
                     if concurrency > 1 {
                         data[HISTORY_END_FIELD] = json!(Utc::now().timestamp_millis());
@@ -397,7 +397,17 @@ async fn docker(app: &App, requested: Option<Uuid>, mobile: bool) -> Result<Valu
     }
     data["server_options"] = json!(options);
     data["docker_agent"] = json!(agent);
-    data[HISTORY_CONCURRENCY_FIELD] = json!(1);
+    let concurrency = if mobile {
+        agent.map_or(1, |agent| {
+            app.gateway.history_concurrency(agent, Fields::Docker)
+        })
+    } else {
+        1
+    };
+    data[HISTORY_CONCURRENCY_FIELD] = json!(concurrency);
+    if concurrency > 1 {
+        data[HISTORY_END_FIELD] = json!(Utc::now().timestamp_millis());
+    }
     data["favorite_docker_agent"] = json!(favorite);
     Ok(data)
 }
