@@ -347,7 +347,19 @@ async fn server_detail(
 
 async fn docker(app: &App, requested: Option<Uuid>, mobile: bool) -> Result<Value, Problem> {
     let favorite = settings::docker_favorite(&app.db).await?;
-    let options = server_options(app, None).await?;
+    let options: Vec<Value> = if mobile {
+        sqlx::query_scalar(
+            "SELECT json_object('id',id,'name',name,'online',json(iif(
+                enabled AND last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z','now','-4 seconds')
+                AND id IN (SELECT value FROM json_each(?1)),'true','false')))
+             FROM agent WHERE ready ORDER BY name COLLATE BINARY,id",
+        )
+        .bind(Json(app.gateway.online()))
+        .fetch_all(&app.db)
+        .await?
+    } else {
+        server_options(app, None).await?
+    };
     let option_id = |option: &Value| {
         option["id"]
             .as_str()
