@@ -51,9 +51,9 @@ The layout suite needs a running local server with a configured operator, Chromi
 
 ## Shared React monitoring workspace
 
-Edit common screens and styles in `web/src/features/monitoring`. The self-hosted console supplies its account, audit, session, and connection code from `web/src/features/console`. The Cloud member console supplies its own integration from `nodeye-ui/src/features/member`.
+Edit common screens and styles in `web/src/features/monitoring`. The self-hosted console supplies its account, audit, session, and connection code from `web/src/features/console`. The Cloud member console supplies its own integration from `backend/nodeye-api/web/src/features/member`.
 
-With `nodeye-ui` and `backend/nodeye-server` in the same workspace, `pnpm dev` and `pnpm build` link the local monitoring source into the Cloud app. For a local Cloud Docker build, run `sh scripts/sync-monitoring.sh --stage-local` from `nodeye-ui` before `docker build .`. Cloud CI stages the latest source from `nodeye-server/main` once per build and records the commit SHA in the image label. Land shared changes on `nodeye-server/main` before running a Cloud pipeline that depends on them.
+From `backend/nodeye-api/web`, `pnpm dev` and `pnpm build` link the local monitoring source into the Cloud app. For a local Cloud Docker build, run `sh web/scripts/sync-monitoring.sh --stage-local` from `backend/nodeye-api` before building. Cloud CI stages the source from the matching `nodeye-server` branch once per build and records the commit SHA in the image label. Land shared changes on `nodeye-server/main` before running a production Cloud pipeline that depends on them.
 
 ## Shared monitoring library
 
