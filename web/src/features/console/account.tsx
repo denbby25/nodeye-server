@@ -11,9 +11,10 @@ import {
 import { Input } from '@/components/ui/input'
 import { ActionButton } from '@/components/action-button'
 import { PasswordInput } from '@/components/password-input'
-import { ApiError, sessionRequest, type Operator } from './api'
-import { Title } from './components'
-import { CredentialField } from './credential-field'
+import { ApiError, type Operator } from '@/features/monitoring/api'
+import { Title } from '@/features/monitoring/components'
+import { CredentialField } from '@/features/monitoring/credential-field'
+import { sessionRequest } from './session'
 
 const passwordRules =
   'Use at least eight characters, including an uppercase letter and a number.'

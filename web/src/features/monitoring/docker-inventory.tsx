@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Download, RefreshCw } from 'lucide-react'
 import { notify } from '@/lib/notifications'
 import { cn } from '@/lib/utils'
@@ -12,7 +12,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { ActionButton, IconButton } from '@/components/action-button'
-import type { LiveClient } from './api'
+import { ApiError, createRequestId, type LiveClient } from './api'
 import {
   RecordTableSkeletonRows,
   Status,
@@ -21,6 +21,7 @@ import {
 } from './components'
 import { InventoryPagination } from './inventory-pagination'
 import { bytes } from './model'
+import type { DockerActivityController } from './use-docker-activity'
 import { useInventoryPage } from './use-inventory-page'
 
 type Kind = 'volumes' | 'images' | 'networks'
@@ -61,12 +62,14 @@ export function DockerInventory({
   kind,
   agent,
   live,
+  activity,
   fresh,
   revision,
 }: {
   kind: Kind
   agent: string
   live?: LiveClient
+  activity: DockerActivityController
   fresh: boolean
   revision?: string | null
 }) {
@@ -74,6 +77,10 @@ export function DockerInventory({
   const [error, setError] = useState('')
   const [pulling, setPulling] = useState<string>()
   const [refreshKey, setRefreshKey] = useState(0)
+  const liveRef = useRef(live)
+  useEffect(() => {
+    liveRef.current = live
+  }, [live])
   useEffect(() => {
     if (!live) return
     const client = live
@@ -115,25 +122,68 @@ export function DockerInventory({
 
   async function pull(item: Inventory['items'][number]) {
     if (!live || pulling || !fresh || !item.update_available) return
+    const requestId = createRequestId()
     setPulling(resourceKey(item))
+    activity.begin({
+      id: requestId,
+      agent,
+      resource: 'image',
+      action: 'pull',
+      name: item.name || 'untagged image',
+    })
     try {
       await notify.promise(
         (async () => {
-          const { id } = await live.request<{ id: string }>({
-            op: 'pull_image',
-            agent,
-            image: item.id,
-            tag: item.name,
-          })
           const deadline = Date.now() + 310_000
+          const wait = () => new Promise((resolve) => setTimeout(resolve, 1000))
+          let id: string | undefined
+          while (!id && Date.now() < deadline) {
+            const client = liveRef.current
+            if (!client) {
+              await wait()
+              continue
+            }
+            try {
+              id = (
+                await client.request<{ id: string }>(
+                  {
+                    op: 'pull_image',
+                    agent,
+                    image: item.id,
+                    tag: item.name,
+                  },
+                  requestId
+                )
+              ).id
+            } catch (error) {
+              if (error instanceof ApiError) throw error
+              await wait()
+            }
+          }
+          if (!id) throw new Error('The image pull could not be confirmed.')
+          activity.accept(id)
           while (Date.now() < deadline) {
-            const [status] = await live.request<
-              { state: string; message?: string }[]
-            >({
-              op: 'operation_status',
-              ids: [id],
-            })
+            const client = liveRef.current
+            if (!client) {
+              await wait()
+              continue
+            }
+            let statuses: { state: string; message?: string }[]
+            try {
+              statuses = await client.request<
+                { state: string; message?: string }[]
+              >({
+                op: 'operation_status',
+                ids: [id],
+              })
+            } catch (error) {
+              if (error instanceof ApiError) throw error
+              await wait()
+              continue
+            }
+            const [status] = statuses
             if (status?.state === 'succeeded') {
+              activity.finish(id)
               setRefreshKey((value) => value + 1)
               return
             }
@@ -142,14 +192,17 @@ export function DockerInventory({
                 status.message || 'The image pull could not be confirmed.'
               )
             }
-            await new Promise((resolve) => setTimeout(resolve, 1000))
+            await wait()
           }
           throw new Error('The image pull could not be confirmed.')
         })(),
         { loading: 'Pulling Docker image…', success: 'Docker image pulled.' }
       )
-    } catch {
-      // The notification reports the failure.
+    } catch (error) {
+      activity.finish(
+        requestId,
+        error instanceof Error ? error.message : undefined
+      )
     } finally {
       setPulling(undefined)
     }

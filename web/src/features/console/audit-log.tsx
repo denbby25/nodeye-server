@@ -5,9 +5,9 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ActionButton } from '@/components/action-button'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { ApiError, type LiveClient } from './api'
+import { ApiError, type LiveClient } from '@/features/monitoring/api'
+import { ResourceTable, Title } from '@/features/monitoring/components'
 import { AuditDateFilter } from './audit-date-filter'
-import { ResourceTable, Title } from './components'
 
 type Filters = { search: string; module: string; from?: string; to?: string }
 type Entry = {

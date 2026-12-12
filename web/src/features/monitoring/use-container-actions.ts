@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { ApiError, createRequestId, type LiveClient } from './api'
 import type { Container } from './model'
+import type { DockerActivityController } from './use-docker-activity'
 
 export type ContainerAction =
   'start' | 'stop' | 'restart' | 'recreate' | 'remove'
@@ -37,8 +38,12 @@ const confirmedMessage = {
   remove: 'Container removed',
 }
 
-export function useContainerActions(live?: LiveClient) {
+export function useContainerActions(
+  live: LiveClient | undefined,
+  activity: DockerActivityController
+) {
   const [tasks, setTasks] = useState<Record<string, Task>>({})
+  const finishActivity = activity.finish
 
   async function run(container: Container, action: ContainerAction) {
     if (
@@ -57,6 +62,15 @@ export function useContainerActions(live?: LiveClient) {
       ...previous,
       [id]: { container, action, deadline, progress },
     }))
+    activity.begin({
+      id,
+      agent: container.agent,
+      container: container.id,
+      resource: 'container',
+      action,
+      name: container.name,
+      server: container.server_name,
+    })
     toast.loading(progress, {
       id,
       description: container.name,
@@ -74,8 +88,10 @@ export function useContainerActions(live?: LiveClient) {
         },
         id
       )
+      activity.accept(id)
     } catch (error) {
       if (error instanceof ApiError) {
+        activity.finish(id, error.message)
         toast.error(error.message, {
           id,
           description: container.name,
@@ -120,6 +136,7 @@ export function useContainerActions(live?: LiveClient) {
         for (const [id, task] of requests) {
           const operation = byId.get(id)
           if (operation?.confirmed) {
+            finishActivity(id)
             toast.success(confirmedMessage[task.action], {
               id,
               description: operation.message || task.container.name,
@@ -133,6 +150,11 @@ export function useContainerActions(live?: LiveClient) {
               ['rejected', 'failed', 'unknown'].includes(operation.state)) ||
             Date.now() >= task.deadline
           ) {
+            finishActivity(
+              id,
+              operation?.message ??
+                'The container state could not be confirmed.'
+            )
             toast.error(
               operation?.message ??
                 'The container state could not be confirmed.',
@@ -183,11 +205,12 @@ export function useContainerActions(live?: LiveClient) {
       active = false
       clearTimeout(timer)
     }
-  }, [live, tasks])
+  }, [live, tasks, finishActivity])
 
   return {
     available: Boolean(live),
     run,
+    activity,
     pending: Object.values(tasks).map(
       ({ container }) => `${container.agent}/${container.id}`
     ),

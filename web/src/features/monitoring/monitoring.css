@@ -1,9 +1,3 @@
-@import '../../styles/index.css';
-@import '../../styles/fitness.css';
-
-@source './';
-@source '../../components';
-
 /* Dockby's green, gold, red and blue status families, with readable text shades. */
 :root {
   --monitoring-success-bg: #f6ffed;
@@ -23,6 +17,7 @@
   --monitoring-memory: #118579;
   --monitoring-receive: #2475d7;
   --monitoring-transmit: #118579;
+  --monitoring-no-data: #cbd5e1;
 }
 
 .dark {
@@ -43,6 +38,7 @@
   --monitoring-memory: #54c8b7;
   --monitoring-receive: #6da8f5;
   --monitoring-transmit: #54c8b7;
+  --monitoring-no-data: #475569;
 }
 
 .monitoring-tone {
@@ -158,46 +154,6 @@ a.overview-tile:hover {
 
 .server-records [data-slot='table-cell']:has(.utilization-fill) {
   vertical-align: top;
-}
-
-.audit-records [data-slot='table-cell'] {
-  vertical-align: top;
-}
-
-.audit-records [data-slot='table-head']:first-child {
-  width: 26%;
-}
-
-.audit-records
-  :is([data-slot='table-head'], [data-slot='table-cell']):first-child {
-  padding-inline-end: 0.5rem;
-}
-
-.audit-records
-  :is([data-slot='table-head'], [data-slot='table-cell']):nth-child(2) {
-  padding-inline-start: 0.5rem;
-}
-
-.audit-records [data-slot='table-head']:nth-child(3) {
-  width: 23%;
-}
-
-.audit-records [data-slot='table-head']:nth-child(4) {
-  width: 17%;
-}
-
-@container records (width >= 50rem) {
-  .audit-records [data-slot='table-head']:first-child {
-    width: 11.5rem;
-  }
-
-  .audit-records [data-slot='table-head']:nth-child(3) {
-    width: 11.5rem;
-  }
-
-  .audit-records [data-slot='table-head']:nth-child(4) {
-    width: 12rem;
-  }
 }
 
 [data-metric='cpu'] {

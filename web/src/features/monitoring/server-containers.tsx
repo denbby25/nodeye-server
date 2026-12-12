@@ -139,7 +139,7 @@ export function ServerContainers({
     )
   const { rows, pagination } = useInventoryPage(sorted)
   const usage = new Map(
-    snapshot?.chart?.containers.map((sample) => [sample[0], sample])
+    snapshot?.chart?.containers?.map((sample) => [sample[0], sample])
   )
   const observed = Date.parse(
     snapshot?.chart?.time ?? snapshot?.detail?.observed_at ?? ''
@@ -339,6 +339,12 @@ export function ServerContainers({
                         {Object.entries(actions).map(
                           ([key, { label, icon: Icon }]) => {
                             const action = key as ContainerAction
+                            if (
+                              container.nodeye_agent &&
+                              (action === 'stop' || action === 'remove')
+                            ) {
+                              return null
+                            }
                             const needsRemoveUpdate =
                               action === 'remove' && !snapshot?.remove
                             const unavailable =

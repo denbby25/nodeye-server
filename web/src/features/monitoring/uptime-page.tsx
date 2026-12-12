@@ -33,6 +33,7 @@ import type { LiveClient } from './api'
 import { Status, Title } from './components'
 import { CopyBlock } from './copy-block'
 import {
+  formatTime,
   percentage,
   hostUptime,
   type HeartbeatStatus,
@@ -127,11 +128,14 @@ function HeartbeatBars({
   heartbeats,
   compact = false,
 }: {
-  heartbeats: { status: HeartbeatStatus; timestamp?: string | null }[]
+  heartbeats: { status: HeartbeatStatus | null; timestamp?: string | null }[]
   compact?: boolean
 }) {
-  const counts = { up: 0, down: 0, pending: 0 }
-  for (const { status } of heartbeats) counts[status] += 1
+  const counts = { up: 0, down: 0, pending: 0, noData: 0 }
+  for (const { status } of heartbeats) {
+    if (status) counts[status] += 1
+    else counts.noData += 1
+  }
   const slots = compact
     ? [
         ...Array.from(
@@ -145,7 +149,7 @@ function HeartbeatBars({
   return (
     <div
       role='img'
-      aria-label={`Recent checks: ${counts.up} up, ${counts.down} down, ${counts.pending} pending`}
+      aria-label={`Recent checks: ${counts.up} up, ${counts.down} down, ${counts.pending} pending, ${counts.noData} no data`}
       className={cn(
         'min-w-0',
         compact
@@ -159,16 +163,18 @@ function HeartbeatBars({
           key={index}
           aria-hidden='true'
           title={
-            heartbeat?.timestamp
-              ? `${heartbeat.timestamp} · ${heartbeat.status}`
-              : heartbeat?.status
+            heartbeat?.status
+              ? heartbeat.timestamp
+                ? `${heartbeat.timestamp} · ${heartbeat.status}`
+                : heartbeat.status
+              : undefined
           }
           className={cn(
             'min-w-0 rounded-full',
             !compact && 'max-w-3 flex-1',
-            heartbeat
+            heartbeat?.status
               ? heartbeatColors[heartbeat.status]
-              : 'bg-muted-foreground/20'
+              : 'bg-(--monitoring-no-data)'
           )}
         />
       ))}
@@ -587,13 +593,28 @@ export function UptimePage({
                   {results.length ? (
                     <div className='grid min-w-0 gap-2'>
                       <HeartbeatBars
-                        heartbeats={results
-                          .slice()
-                          .reverse()
-                          .map((result) => ({
-                            status: checkStatus(result),
-                            timestamp: result.timestamp,
-                          }))}
+                        heartbeats={
+                          snapshot?.heartbeat_slots
+                            ? snapshot.heartbeat_slots
+                                .slice()
+                                .reverse()
+                                .map((slot) => ({
+                                  status: slot.status,
+                                  timestamp: slot.status
+                                    ? formatTime(
+                                        slot.observed_at,
+                                        snapshot.time_zone
+                                      )
+                                    : null,
+                                }))
+                            : results
+                                .slice()
+                                .reverse()
+                                .map((result) => ({
+                                  status: checkStatus(result),
+                                  timestamp: result.timestamp,
+                                }))
+                        }
                       />
                       <div className='flex min-w-0 flex-wrap justify-between gap-2 text-xs text-muted-foreground tabular-nums'>
                         <span>

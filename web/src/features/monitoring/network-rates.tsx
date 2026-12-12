@@ -10,8 +10,25 @@ export function NetworkRates({
   stacked?: boolean
 }) {
   if (rates?.receive_rate == null && rates?.transmit_rate == null) return '—'
-  const receive = decimalByteRate(rates.receive_rate)
-  const transmit = decimalByteRate(rates.transmit_rate)
+  return (
+    <NetworkTraffic
+      receive={decimalByteRate(rates.receive_rate)}
+      transmit={decimalByteRate(rates.transmit_rate)}
+      stacked={stacked}
+    />
+  )
+}
+
+export function NetworkTraffic({
+  receive,
+  transmit,
+  stacked = false,
+}: {
+  receive?: string
+  transmit?: string
+  stacked?: boolean
+}) {
+  if (receive == null || transmit == null) return '—'
   return (
     <div
       className={cn(
@@ -24,7 +41,7 @@ export function NetworkRates({
     >
       <span className='inline-flex max-w-full min-w-0 items-center gap-0.5'>
         <ArrowDown
-          className='size-3 shrink-0 text-(--monitoring-danger-text)'
+          className='size-3 shrink-0 text-[var(--monitoring-danger-text,var(--destructive))]'
           aria-hidden='true'
         />
         <span className='truncate'>
@@ -34,7 +51,7 @@ export function NetworkRates({
       </span>
       <span className='inline-flex max-w-full min-w-0 items-center gap-0.5'>
         <ArrowUp
-          className='size-3 shrink-0 text-(--monitoring-success-text)'
+          className='size-3 shrink-0 text-[var(--monitoring-success-text,var(--color-green-700))] dark:text-[var(--monitoring-success-text,var(--color-green-300))]'
           aria-hidden='true'
         />
         <span className='truncate'>

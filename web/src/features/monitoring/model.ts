@@ -29,6 +29,15 @@ export function containerLogsPath(container: string, agent?: string) {
 }
 
 export type Memory = { used: number; capacity: number }
+export type GpuReading = {
+  id: string
+  name: string
+  supported: ('utilization' | 'memory' | 'temperature' | 'power')[]
+  utilization_percent?: number | null
+  memory?: Memory | null
+  temperature_celsius?: number | null
+  power_watts?: number | null
+}
 type NetworkRates = {
   receive_rate: number | null
   transmit_rate: number | null
@@ -58,6 +67,7 @@ export type Metrics = {
     fifteen_minutes: number
   } | null
   swap?: Memory | null
+  gpus?: GpuReading[]
   block_io?: { read: number; write: number } | null
   observed_at?: string
 }
@@ -83,6 +93,7 @@ export type Container = {
   agent: string
   name: string
   image: string
+  nodeye_agent?: boolean
   image_update?: boolean
   state: string
   health: string
@@ -102,7 +113,7 @@ export type ProbeSummary = {
   latency_ms: number | null
 }
 export type Probe = ProbeSummary & {
-  heartbeats?: HeartbeatStatus[]
+  heartbeats?: (HeartbeatStatus | null)[]
   maintenance?: boolean
   kind: MonitorType
   settings: MonitorSettings | null
@@ -116,6 +127,10 @@ export type Probe = ProbeSummary & {
   availability: number | null
 }
 export type HeartbeatStatus = 'up' | 'down' | 'pending'
+export type HeartbeatSlot = {
+  status: HeartbeatStatus | null
+  observed_at?: string | null
+}
 export type UptimeEvent = {
   probe: string
   name: string
@@ -145,6 +160,7 @@ export type AlertSettings = {
   enabled: boolean
   uptime?: boolean
   server_offline: boolean
+  server_timeout_seconds?: number
   cpu: AlertThreshold
   memory: AlertThreshold
   storage: AlertThreshold
@@ -166,10 +182,12 @@ export type ProbeResult = {
   success: boolean
   latency_ms: number | null
 }
-export type GeneralSettings = {
+export type AccountPreferences = {
   time_zone: string
-  audit_retention_days: number
   alert_retention_days: number
+}
+export type GeneralSettings = AccountPreferences & {
+  audit_retention_days: number
 }
 
 export type AutoUpdates = {
@@ -188,6 +206,8 @@ export type Snapshot = {
   observed_at?: string
   time_zone?: string
   general?: GeneralSettings
+  plan_name?: string
+  preferences?: AccountPreferences
   auto_updates?: AutoUpdates
   docker_agent?: string | null
   favorite_docker_agent?: string | null
@@ -197,6 +217,7 @@ export type Snapshot = {
     volumes: DockerUsage | null
     running: number | null
     total: number | null
+    unhealthy?: number | null
     updates: number | null
     updates_checked_at?: string | null
   } | null
@@ -215,11 +236,14 @@ export type Snapshot = {
   limited?: boolean
   chart?: ChartFrame | null
   live_frames?: ChartFrame[]
+  chart_history_concurrency?: number
+  chart_history_end?: number
   controls?: boolean
   recreate?: boolean
   remove?: boolean
   prune?: boolean
   probes?: Probe[]
+  heartbeat_slots?: HeartbeatSlot[]
   push_url?: string | null
   uptime_events?: UptimeEvent[]
   uptime_summary?: UptimeSummary | null
@@ -319,4 +343,8 @@ export function containerStatus(item: Container) {
 
 export function memoryPercentage(memory?: Memory | null) {
   return memory?.capacity ? (memory.used * 100) / memory.capacity : null
+}
+
+export function validRetentionDays(days: string) {
+  return /^\d+$/.test(days) && Number(days) >= 1 && Number(days) <= 36500
 }

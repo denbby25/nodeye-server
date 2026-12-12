@@ -4,8 +4,8 @@ import { DirectionProvider } from '@/context/direction-provider'
 import { ThemeProvider } from '@/context/theme-provider'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
+import { MonitoringApp } from './monitoring-app'
 import './monitoring.css'
-import { MonitoringApp } from './workspace'
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

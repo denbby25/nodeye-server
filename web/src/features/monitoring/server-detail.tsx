@@ -1,5 +1,5 @@
 import { useEffect, useRef, type MouseEvent, type ReactNode } from 'react'
-import { monitoringPath } from '@/config/monitoring'
+import { monitoring, monitoringPath } from '@/config/monitoring'
 import {
   ArrowLeft,
   ArrowDown,
@@ -41,6 +41,7 @@ const serverTabs = [
   ['dashboard', 'Dashboard'],
   ['processes', 'Processes'],
   ['storage', 'Storage'],
+  ['temperatures', 'Temperatures'],
   ['settings', 'Settings'],
 ] as const
 export function ServerDetailPage({
@@ -242,7 +243,10 @@ export function ServerDetailPage({
                   onRangeChange={(value) =>
                     navigate('servers', {
                       ...selection,
-                      range: value === 'live' ? undefined : value,
+                      range:
+                        value === 'live' && !monitoring.hosted
+                          ? undefined
+                          : value,
                     })
                   }
                 />
@@ -260,6 +264,26 @@ export function ServerDetailPage({
           </TabsContent>
           <TabsContent value='storage' className={panelClass}>
             <ServerStorage filesystems={metrics?.filesystems} />
+          </TabsContent>
+          <TabsContent value='temperatures' className={panelClass}>
+            {tab === 'temperatures' && (
+              <ServerDashboard
+                item={item}
+                snapshot={snapshot}
+                live={live}
+                selection={selection}
+                view='temperatures'
+                onRangeChange={(value) =>
+                  navigate('servers', {
+                    ...selection,
+                    range:
+                      value === 'live' && !monitoring.hosted
+                        ? undefined
+                        : value,
+                  })
+                }
+              />
+            )}
           </TabsContent>
           <TabsContent value='settings' className={panelClass}>
             <div className='grid min-w-0 gap-4'>

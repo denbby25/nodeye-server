@@ -593,11 +593,24 @@ test('server details fit long names, addresses, charts, and the time range on na
     { path: storagePath, capacity: 4e12, used: 2e12, available: 2e12 },
   ]
   const memory = { used: 1024, capacity: 2048 }
+  const gpuName = 'accelerator-with-a-long-unbroken-model-name-'.repeat(4)
+  const gpus = [
+    {
+      id: 'gpu:0',
+      name: gpuName,
+      supported: ['utilization', 'memory', 'temperature', 'power'],
+      utilization_percent: 36,
+      memory: { used: 2 ** 30, capacity: 4 * 2 ** 30 },
+      temperature_celsius: 63,
+      power_watts: 120.5,
+    },
+  ]
   const load = { one_minute: 0.78, five_minutes: 1.03, fifteen_minutes: 0.65 }
   const processName = 'long-process-name-'.repeat(7)
   const processCommand =
     '/usr/bin/worker --config=' + 'long-config-path-'.repeat(10)
   const containerName = 'worker-'.repeat(14)
+  const cpuSensor = 'CPU-package-temperature-'.repeat(4) + 'sensor'
   const image = 'registry.example.com/' + 'image'.repeat(20)
   const volume = 'nodeye-data-'.repeat(14)
   const mountpoint = `/var/lib/docker/volumes/${volume}/_data`
@@ -615,10 +628,17 @@ test('server details fit long names, addresses, charts, and the time range on na
     time: observed,
     cpu: 24,
     memory,
+    swap: { used: 256, capacity: 1024 },
+    gpus,
     load,
     bandwidth: { receive_rate: 2048, transmit_rate: 1024 },
+    temperatures: [
+      { id: 'cpu', name: cpuSensor, celsius: 56 },
+      { id: 'nvme', name: 'nvme (nvme0) · Composite', celsius: 38 },
+    ],
+    disk_io: { read_rate: 0, write_rate: 512_000 },
     containers: [
-      [id, containerName, 0.02, 1_000_000, 2048, 1024],
+      [id, containerName, 0.02, 1_000_000, 2048, 1024, 2048, 8192],
       ...Array.from({ length: 32 }, (_, index) => [
         `worker-${index}`,
         `worker-${index}-with-a-long-unbroken-name`,
@@ -762,6 +782,7 @@ test('server details fit long names, addresses, charts, and the time range on na
                   docker_summary: {
                     running: 10,
                     total: 11,
+                    unhealthy: 1,
                     images: {
                       unused: 22,
                       reclaimable_bytes: 2_600_000_000,
@@ -815,7 +836,7 @@ test('server details fit long names, addresses, charts, and the time range on na
     })
   })
 
-  await page.goto(`/servers/${agent}`)
+  await page.goto(`/servers/${agent}?range=1h`)
   const heading = page.getByRole('heading', { name, exact: true })
   await heading.waitFor()
   const tabs = page.getByRole('tablist', { name: 'Server details' })
@@ -876,6 +897,12 @@ test('server details fit long names, addresses, charts, and the time range on na
     })
   const loadChart = chartCard('Load average')
   const storageChart = chartCard('Storage')
+  const gpu = page.getByRole('region', { name: gpuName })
+  const gpuUtilization = chartCard('GPU utilization')
+  const gpuMemory = chartCard('VRAM')
+  await gpu.getByRole('heading', { name: gpuName }).waitFor()
+  await gpuUtilization.locator('.recharts-surface').waitFor()
+  await gpuMemory.locator('.recharts-surface').waitFor()
   await loadChart.locator('.recharts-surface').waitFor()
   await storageChart.locator('.recharts-pie-sector').first().waitFor()
   for (const [width, height] of [
@@ -910,6 +937,10 @@ test('server details fit long names, addresses, charts, and the time range on na
   expect(storageBox.x + storageBox.width).toBeLessThan(loadBox.x)
   expect(Math.abs(storageBox.y - loadBox.y)).toBeLessThan(1)
   expect(Math.abs(storageBox.width - loadBox.width)).toBeLessThan(1)
+  const utilizationBox = (await gpuUtilization.boundingBox())!
+  const vramBox = (await gpuMemory.boundingBox())!
+  expect(utilizationBox.x + utilizationBox.width).toBeLessThan(vramBox.x)
+  expect(Math.abs(utilizationBox.y - vramBox.y)).toBeLessThan(1)
 
   async function hoverMetric(title: string) {
     const plot = chartCard(title).locator('.recharts-cartesian-grid')
@@ -924,6 +955,8 @@ test('server details fit long names, addresses, charts, and the time range on na
     'Memory usage',
     'Load average',
     'Bandwidth',
+    'Root disk I/O',
+    'Hottest sensor',
   ]) {
     await hoverMetric(title)
     await expect(page.getByRole('dialog', { name: title })).toBeInViewport({
@@ -932,7 +965,26 @@ test('server details fit long names, addresses, charts, and the time range on na
     await page.mouse.move(0, 0)
   }
 
-  await page.goto('/docker')
+  await tabs.getByRole('tab', { name: 'Temperatures' }).click()
+  await chartCard(cpuSensor).locator('.recharts-surface').waitFor()
+  for (const width of [320, 390, 768, 1440]) {
+    await page.setViewportSize({ width, height: 840 })
+    await documentFits(page)
+    await expect
+      .poll(() =>
+        chartCard(cpuSensor).evaluate(
+          (card) => card.scrollWidth <= card.clientWidth + 1
+        )
+      )
+      .toBe(true)
+  }
+
+  await page.goto('/docker?range=1h')
+  const dockerStats = page.getByRole('region', {
+    name: 'Docker statistics',
+  })
+  await dockerStats.getByText('Unhealthy', { exact: true }).waitFor()
+  await chartCard('Docker disk I/O').locator('.recharts-surface').waitFor()
   const metrics = page.getByRole('dialog', { name: 'Docker CPU usage' })
   await chartCard('Docker CPU usage').locator('.recharts-surface').waitFor()
   for (const [width, height] of [
@@ -967,19 +1019,30 @@ test('server details fit long names, addresses, charts, and the time range on na
 
   for (const width of [1440, 1024, 768, 390]) {
     await page.setViewportSize({ width, height: 900 })
+    expect(
+      await dockerStats.evaluate((node) => node.scrollWidth <= node.clientWidth)
+    ).toBe(true)
     const cpuCard = chartCard('Docker CPU usage')
     const memoryCard = chartCard('Docker memory usage')
     const networkCard = chartCard('Docker network I/O')
-    await expect(networkCard).toBeVisible()
+    const diskCard = chartCard('Docker disk I/O')
     await expect
       .poll(async () => {
-        const [cpu, memory, network] = await Promise.all(
-          [cpuCard, memoryCard, networkCard].map((card) => card.boundingBox())
+        const [cpu, memory, network, disk] = await Promise.all(
+          [cpuCard, memoryCard, networkCard, diskCard].map((card) =>
+            card.boundingBox()
+          )
         )
-        if (!cpu || !memory || !network) return false
+        if (!cpu || !memory || !network || !disk) return false
+        if (width <= 768) {
+          return (
+            Math.abs(disk.x - cpu.x) < 1 && disk.y >= network.y + network.height
+          )
+        }
         return (
           Math.abs(network.x - cpu.x) < 1 &&
-          Math.abs(network.x + network.width - memory.x - memory.width) < 1 &&
+          Math.abs(disk.x - memory.x) < 1 &&
+          Math.abs(network.y - disk.y) < 1 &&
           network.y >= memory.y + memory.height
         )
       })
