@@ -6,6 +6,7 @@ import {
   MemoryStick,
   Network,
   Thermometer,
+  Zap,
   type LucideIcon,
 } from 'lucide-react'
 import {
@@ -24,6 +25,8 @@ import {
 } from 'recharts'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
+import { Skeleton } from '@/components/ui/skeleton'
+import { SectionHeading } from './components'
 import {
   bytes,
   clockFormat,
@@ -32,13 +35,20 @@ import {
   percentage,
   type Container,
   type Filesystem,
+  type GpuReading,
 } from './model'
-import type { ChartFrame, ChartRange } from './server-history'
+import {
+  gpuMetrics,
+  type ChartFrame,
+  type ChartRange,
+  type ChartReader,
+  type ChartState,
+  type ChartView,
+} from './server-history'
 
 type Point = { time: number; [key: string]: number | null }
-type Series = { key: string; name: string; color: string }
+type Series = { key: string; name: string; color: string; outline?: boolean }
 type Format = (value: number) => string
-export type ChartView = 'host' | 'docker' | 'temperatures'
 
 const temperatureNumber = new Intl.NumberFormat(undefined, {
   maximumFractionDigits: 1,
@@ -59,266 +69,396 @@ const palette = [
   'var(--monitoring-chart-rose)',
 ]
 
-const grid = 'grid min-w-0 gap-4 @min-[45rem]/content:grid-cols-2'
+const hostGrid = 'grid min-w-0 gap-4 @min-[41rem]/charts:grid-cols-2'
+const dockerGrid = 'grid min-w-0 gap-4 @min-[31rem]/charts:grid-cols-2'
 
-export default memo(
-  function ServerCharts({
-    timeZone,
-    frames,
-    window,
-    gap,
-    range,
-    containers,
-    storage,
-    view,
-  }: {
-    timeZone?: string
-    frames: ChartFrame[]
-    window?: [number, number]
-    gap: number
-    range: ChartRange
-    containers: Container[]
-    storage?: Filesystem | null
-    view: ChartView
-  }) {
-    const times = useMemo(
-      () => ({
-        axis: clockFormat(
-          timeZone,
-          range === 'live'
-            ? { hour: 'numeric', minute: '2-digit', second: '2-digit' }
-            : range === '7d' || range === '30d'
-              ? { month: 'short', day: 'numeric' }
-              : { hour: 'numeric', minute: '2-digit' }
-        ),
-        full: clockFormat(timeZone, {
-          dateStyle: 'medium',
-          timeStyle: 'medium',
-        }),
+const gpuCharts = {
+  utilization: {
+    title: 'GPU utilization',
+    icon: Activity,
+    format: percentage,
+    name: 'GPU',
+    value: (gpu?: GpuReading) => gpu?.utilization_percent,
+  },
+  memory: {
+    title: 'VRAM',
+    icon: MemoryStick,
+    format: bytes,
+    name: 'Used',
+    value: (gpu?: GpuReading) => gpu?.memory?.used,
+  },
+  temperature: {
+    title: 'GPU temperature',
+    icon: Thermometer,
+    format: celsius,
+    name: 'Temperature',
+    value: (gpu?: GpuReading) => gpu?.temperature_celsius,
+  },
+  power: {
+    title: 'GPU power',
+    icon: Zap,
+    format: (value: number) => `${temperatureNumber.format(value)} W`,
+    name: 'Power',
+    value: (gpu?: GpuReading) => gpu?.power_watts,
+  },
+}
+
+function ServerCharts({
+  timeZone,
+  history,
+  range,
+  containers,
+  storage,
+  gpus,
+  view,
+}: {
+  timeZone?: string
+  history: ChartReader
+  range: ChartRange
+  containers: Container[]
+  storage?: Filesystem | null
+  gpus: GpuReading[]
+  view: ChartView
+}) {
+  const times = useMemo(
+    () => ({
+      axis: clockFormat(
+        timeZone,
+        range === 'live'
+          ? { hour: 'numeric', minute: '2-digit', second: '2-digit' }
+          : range === '7d' || range === '30d'
+            ? { month: 'short', day: 'numeric' }
+            : { hour: 'numeric', minute: '2-digit' }
+      ),
+      full: clockFormat(timeZone, {
+        dateStyle: 'medium',
+        timeStyle: 'medium',
       }),
-      [range, timeZone]
-    )
-    const base = { window, gap, times }
-    if (view === 'temperatures') {
-      const sensors = new Map<string, string>()
-      const readings = frames.map((frame) => {
-        const values = new Map<string, number>()
-        for (const { id, name, celsius } of frame.temperatures ?? []) {
-          sensors.set(id, name)
-          values.set(id, celsius)
-        }
-        return { time: Date.parse(frame.time), values }
-      })
-      if (!sensors.size) {
-        return (
-          <Card className='py-4'>
-            <CardContent className='px-4 text-sm text-muted-foreground'>
-              No temperature readings in this range.
-            </CardContent>
-          </Card>
-        )
+    }),
+    [range, timeZone]
+  )
+  if (view === 'temperatures') {
+    const metrics = history('temperature')
+    const sensors = new Map<string, string>()
+    const readings = metrics.frames.map((frame) => {
+      const values = new Map<string, number>()
+      for (const { id, name, celsius } of frame.temperatures ?? []) {
+        sensors.set(id, name)
+        values.set(id, celsius)
       }
-      return (
-        <div className={grid}>
-          {[...sensors]
-            .sort(
-              ([leftId, left], [rightId, right]) =>
-                left.localeCompare(right) || leftId.localeCompare(rightId)
-            )
-            .map(([id, name]) => (
-              <Chart
-                key={id}
-                {...base}
-                title={name}
-                data={readings.map(({ time, values }) => ({
-                  time,
-                  value: values.get(id) ?? null,
-                }))}
-                series={[{ key: 'value', name, color: blue }]}
-                format={celsius}
-                temperature
-                lines
-              />
-            ))}
-        </div>
-      )
-    }
-    if (view === 'docker') {
-      const names = new Map(
-        containers.map((container) => [container.id, container.name])
-      )
-      const cpu = dockerSeries(frames, names, 2)
-      const ram = dockerSeries(frames, names, 3)
-      const network = dockerSeries(frames, names, 4)
-      const disk = dockerSeries(frames, names, 6)
-      return (
-        <div className='grid min-w-0 gap-4'>
-          <div className={grid}>
-            <Chart
-              {...base}
-              {...cpu}
-              stacked
-              title='Docker CPU usage'
-              description='Per container · 100% equals total host CPU capacity'
-              icon={Cpu}
-              format={percentage}
-            />
-            <Chart
-              {...base}
-              {...ram}
-              stacked
-              title='Docker memory usage'
-              description='Working set by container'
-              icon={MemoryStick}
-              format={bytes}
-            />
-          </div>
-          <Chart
-            {...base}
-            {...network}
-            title='Docker network I/O'
-            description='Receive and transmit rates combined per container'
-            icon={Network}
-            format={decimalByteRate}
-          />
-          <Chart
-            {...base}
-            {...disk}
-            title='Docker disk I/O'
-            description='Read and write rates combined per container'
-            icon={HardDrive}
-            format={decimalByteRate}
-            lines
-          />
-        </div>
-      )
-    }
-
-    const host = frames.map((frame) => {
-      return {
-        time: Date.parse(frame.time),
-        cpu: frame.cpu,
-        memory: frame.memory?.used ?? null,
-        receive: frame.bandwidth.receive_rate,
-        transmit: frame.bandwidth.transmit_rate,
-        one: frame.load?.one_minute ?? null,
-        five: frame.load?.five_minutes ?? null,
-        fifteen: frame.load?.fifteen_minutes ?? null,
-        diskRead: frame.disk_io?.read_rate ?? null,
-        diskWrite: frame.disk_io?.write_rate ?? null,
-        hottest: frame.temperatures?.length
-          ? Math.max(...frame.temperatures.map(({ celsius }) => celsius))
-          : null,
-      }
+      return { time: Date.parse(frame.time), values }
     })
-    const newestFirst = frames.slice().reverse()
-    const memory = newestFirst.find((frame) => frame.memory != null)?.memory
-
+    if (!sensors.size) {
+      return (
+        <Chart
+          {...metrics}
+          times={times}
+          title='Temperature sensors'
+          icon={Thermometer}
+          data={[]}
+          series={[]}
+          format={celsius}
+          temperature
+        />
+      )
+    }
     return (
-      <div className='grid min-w-0 gap-4'>
-        <div className={grid}>
-          <Chart
-            {...base}
-            title='CPU usage'
-            description='Host CPU utilization'
-            icon={Cpu}
-            data={host}
-            series={[{ key: 'cpu', name: 'Host CPU', color: blue }]}
-            format={percentage}
-          />
-          <Chart
-            {...base}
-            title='Memory usage'
-            description={
-              memory
-                ? `${bytes(memory.capacity)} installed`
-                : 'Host memory used'
-            }
-            icon={MemoryStick}
-            data={host}
-            series={[{ key: 'memory', name: 'Used memory', color: teal }]}
-            format={bytes}
-            capacity={memory?.capacity}
-          />
-        </div>
-        <div className={grid}>
-          <StorageChart storage={storage} />
-          <Chart
-            {...base}
-            title='Load average'
-            description='Host scheduler load over time'
-            icon={Activity}
-            data={host}
-            lines
-            legend
-            series={[
-              { key: 'one', name: '1 min', color: violet },
-              { key: 'five', name: '5 min', color: blue },
-              { key: 'fifteen', name: '15 min', color: amber },
-            ]}
-            format={formatLoadValue}
-          />
-        </div>
-        <section aria-label='Network' className='min-w-0'>
-          <Chart
-            {...base}
-            title='Bandwidth'
-            description='Combined host interface traffic'
-            icon={Network}
-            data={host}
-            series={[
-              { key: 'receive', name: 'Receive', color: teal },
-              { key: 'transmit', name: 'Transmit', color: violet },
-            ]}
-            format={decimalByteRate}
-          />
-        </section>
-        <div className={grid}>
-          <Chart
-            {...base}
-            title='Root disk I/O'
-            icon={HardDrive}
-            data={host}
-            series={[
-              { key: 'diskRead', name: 'Read', color: blue },
-              { key: 'diskWrite', name: 'Write', color: violet },
-            ]}
-            format={decimalByteRate}
-            lines
-            legend
-          />
-          <Chart
-            {...base}
-            title='Hottest sensor'
-            icon={Thermometer}
-            data={host}
-            series={[{ key: 'hottest', name: 'Hottest sensor', color: blue }]}
-            format={celsius}
-            temperature
-            lines
-          />
-        </div>
+      <div className={hostGrid}>
+        {[...sensors]
+          .sort(
+            ([leftId, left], [rightId, right]) =>
+              left.localeCompare(right) || leftId.localeCompare(rightId)
+          )
+          .map(([id, name]) => (
+            <Chart
+              key={id}
+              {...metrics}
+              times={times}
+              title={name}
+              data={readings.map(({ time, values }) => ({
+                time,
+                value: values.get(id) ?? null,
+              }))}
+              series={[{ key: 'value', name, color: blue }]}
+              format={celsius}
+              temperature
+              lines
+            />
+          ))}
       </div>
     )
-  },
-  (previous, next) =>
-    previous.view === next.view &&
-    previous.timeZone === next.timeZone &&
-    previous.frames === next.frames &&
-    previous.window?.[0] === next.window?.[0] &&
-    previous.window?.[1] === next.window?.[1] &&
-    previous.range === next.range &&
-    previous.gap === next.gap &&
+  }
+  if (view === 'docker') {
+    const names = new Map(
+      containers.map((container) => [container.id, container.name])
+    )
+    const metrics = [
+      {
+        key: 'docker_cpu',
+        column: 2,
+        title: 'Docker CPU usage',
+        description: 'Per container · 100% equals total host CPU capacity',
+        icon: Cpu,
+        format: percentage,
+        stacked: true,
+      },
+      {
+        key: 'docker_memory',
+        column: 3,
+        title: 'Docker memory usage',
+        description: 'Working set by container',
+        icon: MemoryStick,
+        format: bytes,
+        stacked: true,
+      },
+      {
+        key: 'docker_network',
+        column: 4,
+        title: 'Docker network I/O',
+        description: 'Receive and transmit rates combined per container',
+        icon: Network,
+        format: decimalByteRate,
+      },
+      {
+        key: 'docker_disk_io',
+        column: 6,
+        title: 'Docker disk I/O',
+        description: 'Read and write rates combined per container',
+        icon: HardDrive,
+        format: decimalByteRate,
+        lines: true,
+      },
+    ] as const
+    return (
+      <div className={dockerGrid}>
+        {metrics.map(({ key, column, ...chart }) => {
+          const state = history(key)
+          return (
+            <Chart
+              key={key}
+              {...state}
+              {...chart}
+              times={times}
+              {...dockerSeries(state.frames, names, column)}
+            />
+          )
+        })}
+      </div>
+    )
+  }
+
+  const cpu = history('cpu')
+  const memory = history('memory')
+  const load = history('load')
+  const network = history('bandwidth')
+  const disk = history('disk_io')
+  const temperature = history('temperature')
+  const memoryCapacity = [...memory.frames]
+    .reverse()
+    .find((frame) => frame.memory != null)?.memory?.capacity
+
+  return (
+    <div className='grid min-w-0 gap-4'>
+      <div className={hostGrid}>
+        <Chart
+          {...cpu}
+          times={times}
+          title='CPU usage'
+          icon={Cpu}
+          data={chartPoints(cpu.frames, (frame) => ({
+            cpu: frame.cpu ?? null,
+          }))}
+          series={[{ key: 'cpu', name: 'Host CPU', color: blue }]}
+          format={percentage}
+          capacity={100}
+        />
+        <Chart
+          {...memory}
+          times={times}
+          title='Memory usage'
+          description={
+            memoryCapacity ? `${bytes(memoryCapacity)} installed` : undefined
+          }
+          icon={MemoryStick}
+          data={chartPoints(memory.frames, (frame) => ({
+            memory: frame.memory?.used ?? null,
+            swap: frame.swap?.used ?? null,
+          }))}
+          series={[
+            { key: 'memory', name: 'RAM', color: teal },
+            { key: 'swap', name: 'Swap', color: violet },
+          ]}
+          format={bytes}
+          capacity={memoryCapacity}
+          legend
+        />
+        <StorageChart storage={storage} />
+        <Chart
+          {...load}
+          times={times}
+          title='Load average'
+          icon={Activity}
+          data={chartPoints(load.frames, (frame) => ({
+            one: frame.load?.one_minute ?? null,
+            five: frame.load?.five_minutes ?? null,
+            fifteen: frame.load?.fifteen_minutes ?? null,
+          }))}
+          lines
+          legend
+          series={[
+            { key: 'one', name: '1 min', color: violet },
+            { key: 'five', name: '5 min', color: blue },
+            { key: 'fifteen', name: '15 min', color: amber },
+          ]}
+          format={formatLoadValue}
+        />
+      </div>
+      <Chart
+        {...network}
+        times={times}
+        title='Bandwidth'
+        icon={Network}
+        data={chartPoints(network.frames, (frame) => ({
+          receive: frame.bandwidth?.receive_rate ?? null,
+          transmit: frame.bandwidth?.transmit_rate ?? null,
+        }))}
+        series={[
+          { key: 'receive', name: 'Receive', color: teal },
+          { key: 'transmit', name: 'Transmit', color: violet },
+        ]}
+        format={decimalByteRate}
+      />
+      <div className={hostGrid}>
+        <Chart
+          {...disk}
+          times={times}
+          title='Root disk I/O'
+          icon={HardDrive}
+          data={chartPoints(disk.frames, (frame) => ({
+            diskRead: frame.disk_io?.read_rate ?? null,
+            diskWrite: frame.disk_io?.write_rate ?? null,
+          }))}
+          series={[
+            { key: 'diskRead', name: 'Read', color: blue },
+            { key: 'diskWrite', name: 'Write', color: violet },
+          ]}
+          format={decimalByteRate}
+          lines
+          legend
+        />
+        <Chart
+          {...temperature}
+          times={times}
+          title='Hottest sensor'
+          icon={Thermometer}
+          data={chartPoints(temperature.frames, (frame) => ({
+            hottest: frame.temperatures?.length
+              ? Math.max(...frame.temperatures.map(({ celsius }) => celsius))
+              : null,
+          }))}
+          series={[{ key: 'hottest', name: 'Hottest sensor', color: blue }]}
+          format={celsius}
+          temperature
+          lines
+        />
+      </div>
+      {gpus.map(({ id, name, supported }) => (
+        <section key={id} aria-label={name} className='grid min-w-0 gap-3'>
+          <SectionHeading icon={Cpu}>{name}</SectionHeading>
+          <div className={hostGrid}>
+            {gpuMetrics
+              .filter((metric) => supported.includes(metric))
+              .map((metric) => {
+                const state = history(`gpu_${metric}:${id}`)
+                const { value, name, ...chart } = gpuCharts[metric]
+                const memory = metric === 'memory'
+                return (
+                  <Chart
+                    key={metric}
+                    {...state}
+                    {...chart}
+                    times={times}
+                    data={chartPoints(state.frames, (frame) => {
+                      const gpu = frame.gpus?.find((gpu) => gpu.id === id)
+                      return {
+                        value: value(gpu) ?? null,
+                        capacity: memory
+                          ? (gpu?.memory?.capacity ?? null)
+                          : null,
+                      }
+                    })}
+                    series={[
+                      { key: 'value', name, color: blue },
+                      ...(memory
+                        ? [
+                            {
+                              key: 'capacity',
+                              name: 'Capacity',
+                              color: teal,
+                              outline: true,
+                            },
+                          ]
+                        : []),
+                    ]}
+                    legend={memory}
+                    capacity={metric === 'utilization' ? 100 : undefined}
+                    temperature={metric === 'temperature'}
+                  />
+                )
+              })}
+          </div>
+        </section>
+      ))}
+    </div>
+  )
+}
+
+export default memo(ServerCharts, (previous, next) => {
+  if (
+    previous.view !== next.view ||
+    previous.timeZone !== next.timeZone ||
+    previous.history !== next.history ||
+    previous.range !== next.range
+  )
+    return false
+
+  if (next.view === 'docker') {
+    return (
+      previous.containers.length === next.containers.length &&
+      previous.containers.every(
+        ({ id, name }, index) =>
+          id === next.containers[index].id &&
+          name === next.containers[index].name
+      )
+    )
+  }
+  if (next.view === 'temperatures') return true
+  return (
     previous.storage?.capacity === next.storage?.capacity &&
     previous.storage?.used === next.storage?.used &&
     previous.storage?.available === next.storage?.available &&
-    previous.containers.length === next.containers.length &&
-    previous.containers.every(
-      (container, index) =>
-        container.id === next.containers[index].id &&
-        container.name === next.containers[index].name
-    )
-)
+    previous.gpus.length === next.gpus.length &&
+    previous.gpus.every(({ id, name, supported }, index) => {
+      const gpu = next.gpus[index]
+      return (
+        id === gpu.id &&
+        name === gpu.name &&
+        supported.length === gpu.supported.length &&
+        supported.every((metric) => gpu.supported.includes(metric))
+      )
+    })
+  )
+})
+
+function chartPoints(
+  frames: ChartFrame[],
+  values: (frame: ChartFrame) => Omit<Point, 'time'>
+): Point[] {
+  return frames.map((frame) => ({
+    ...values(frame),
+    time: Date.parse(frame.time),
+  }))
+}
 
 function StorageChart({ storage }: { storage?: Filesystem | null }) {
   const capacity = storage?.capacity ?? 0
@@ -411,7 +551,7 @@ function dockerSeries(
   const totals = new Map<string, { total: number; name: string }>()
   const data = frames.map((frame) => {
     const point: Point = { time: Date.parse(frame.time) }
-    for (const row of frame.containers) {
+    for (const row of frame.containers ?? []) {
       const [id, name] = row
       const first = row[metric]
       const second = row[metric === 6 ? 7 : 5]
@@ -462,6 +602,8 @@ function Chart({
   lines,
   legend,
   temperature,
+  loading,
+  error,
 }: {
   title: string
   description?: string
@@ -477,7 +619,7 @@ function Chart({
   lines?: boolean
   legend?: boolean
   temperature?: boolean
-}) {
+} & Pick<ChartState, 'loading' | 'error'>) {
   const points: Point[] = []
   const counts = new Map<string, number>()
   const temperatureKey = temperature ? series[0]?.key : undefined
@@ -522,12 +664,12 @@ function Chart({
             )}
           </div>
         </div>
-        {legend && (
+        {legend && visible.length > 0 && (
           <ul
             className='mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground'
             aria-label={`${title} series`}
           >
-            {series.map(({ key, name, color }) => (
+            {visible.map(({ key, name, color }) => (
               <li key={key} className='flex items-center gap-1.5'>
                 <span
                   aria-hidden='true'
@@ -540,9 +682,15 @@ function Chart({
           </ul>
         )}
       </CardHeader>
-      <CardContent className='px-4'>
-        {visible.length ? (
-          <div className='@container h-48 min-w-0 [&_.recharts-wrapper]:max-w-[100cqw]'>
+      <CardContent className='mt-auto px-4'>
+        {loading ? (
+          <Skeleton
+            role='status'
+            className='h-48'
+            aria-label={`Loading ${title}`}
+          />
+        ) : visible.length ? (
+          <div className='@container h-48 min-w-0 [&_.recharts-surface]:max-w-full [&_.recharts-wrapper]:max-w-[100cqw]'>
             <ResponsiveContainer width='100%' height='100%' minWidth={0}>
               <Plot
                 accessibilityLayer
@@ -599,7 +747,7 @@ function Chart({
                     />
                   }
                 />
-                {visible.map(({ key, name, color }) => {
+                {visible.map(({ key, name, color, outline }) => {
                   const seriesProps = {
                     dataKey: key,
                     name,
@@ -617,7 +765,7 @@ function Chart({
                       type='monotone'
                       stackId={stacked ? 'usage' : undefined}
                       fill={color}
-                      fillOpacity={stacked ? 0.42 : 0.17}
+                      fillOpacity={outline ? 0 : stacked ? 0.42 : 0.17}
                     />
                   )
                 })}
@@ -626,9 +774,10 @@ function Chart({
           </div>
         ) : (
           <p className='grid h-48 place-items-center rounded-md border border-dashed bg-muted/30 px-3 text-center text-sm text-muted-foreground'>
-            {temperature
-              ? 'No temperature readings in this range.'
-              : 'No measurements in this range.'}
+            {error ??
+              (temperature
+                ? 'No temperature readings in this range.'
+                : 'No measurements in this range.')}
           </p>
         )}
       </CardContent>

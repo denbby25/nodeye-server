@@ -48,7 +48,7 @@ pub(super) async fn snapshot(app: &App, view: &View, mobile: bool) -> Result<Val
                 let mut data =
                     server_detail(app, *agent, interface.as_deref(), *probe, *charts, mobile)
                         .await?;
-                if mobile && *charts {
+                if *charts {
                     let concurrency = app.gateway.history_concurrency(*agent);
                     data[HISTORY_CONCURRENCY_FIELD] = json!(concurrency);
                     if concurrency > 1 {
@@ -397,6 +397,7 @@ async fn docker(app: &App, requested: Option<Uuid>, mobile: bool) -> Result<Valu
     }
     data["server_options"] = json!(options);
     data["docker_agent"] = json!(agent);
+    data[HISTORY_CONCURRENCY_FIELD] = json!(1);
     data["favorite_docker_agent"] = json!(favorite);
     Ok(data)
 }

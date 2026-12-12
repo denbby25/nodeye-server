@@ -139,7 +139,7 @@ export function ServerContainers({
     )
   const { rows, pagination } = useInventoryPage(sorted)
   const usage = new Map(
-    snapshot?.chart?.containers.map((sample) => [sample[0], sample])
+    snapshot?.chart?.containers?.map((sample) => [sample[0], sample])
   )
   const observed = Date.parse(
     snapshot?.chart?.time ?? snapshot?.detail?.observed_at ?? ''

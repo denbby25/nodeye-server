@@ -9,7 +9,6 @@ import {
   PackageCheck,
   Thermometer,
 } from 'lucide-react'
-import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import {
   Select,
@@ -25,14 +24,20 @@ import {
   bytes,
   formatTime,
   type DockerUsage,
+  type GpuReading,
   type Selection,
   type Server,
   type Snapshot,
 } from './model'
-import type { ChartView } from './server-charts'
-import { chartRange, chartRanges, useChartHistory } from './server-history'
+import {
+  chartRange,
+  chartRanges,
+  useChartHistory,
+  type ChartView,
+} from './server-history'
 
-const chartGrid = 'grid min-w-0 gap-4 @min-[45rem]/content:grid-cols-2'
+const noGpus: GpuReading[] = []
+const noContainers: NonNullable<Snapshot['containers']> = []
 const ServerCharts = lazy(() => import('./server-charts'))
 
 export function ServerDashboard({
@@ -51,13 +56,19 @@ export function ServerDashboard({
   view?: ChartView
 }) {
   const range = chartRange(selection.range)
-  const { frames, window, gap, error, loading } = useChartHistory(
-    live,
-    item.id,
-    range,
-    snapshot?.live_frames ?? []
-  )
   const filesystems = snapshot?.detail?.metrics?.filesystems
+  const gpus =
+    snapshot?.detail?.metrics?.gpus ?? snapshot?.chart?.gpus ?? noGpus
+  const history = useChartHistory({
+    live,
+    agent: item.id,
+    range,
+    view,
+    gpus,
+    frames: snapshot?.live_frames,
+    concurrency: snapshot?.chart_history_concurrency,
+    windowEnd: snapshot?.chart_history_end,
+  })
   const storage = filesystems?.length
     ? filesystems.reduce(
         (total, disk) => ({
@@ -78,7 +89,7 @@ export function ServerDashboard({
       )}
       <section
         aria-labelledby='server-resources'
-        className='grid min-w-0 gap-3'
+        className='@container/charts grid min-w-0 gap-3'
       >
         <div className='flex min-w-0 flex-wrap items-center justify-between gap-2'>
           {view === 'temperatures' ? (
@@ -120,38 +131,25 @@ export function ServerDashboard({
             </Select>
           </div>
         </div>
-        {error && (
-          <Alert>
-            <AlertDescription>{error}</AlertDescription>
-          </Alert>
-        )}
         {!item.online && snapshot?.detail?.observed_at && (
           <p className='text-sm text-muted-foreground'>
             Last measurement{' '}
             {formatTime(snapshot.detail.observed_at, snapshot.time_zone)}
           </p>
         )}
-        {loading ? (
-          <div className={chartGrid}>
-            <Skeleton className='h-64' aria-label='Loading chart history' />
-            <Skeleton className='hidden h-64 @min-[45rem]/content:block' />
-          </div>
-        ) : (
-          <Suspense
-            fallback={<Skeleton className='h-64' aria-label='Loading charts' />}
-          >
-            <ServerCharts
-              timeZone={snapshot?.time_zone}
-              frames={frames}
-              window={window}
-              gap={gap}
-              range={range}
-              containers={snapshot?.containers ?? []}
-              storage={storage}
-              view={view}
-            />
-          </Suspense>
-        )}
+        <Suspense
+          fallback={<Skeleton className='h-64' aria-label='Loading charts' />}
+        >
+          <ServerCharts
+            timeZone={snapshot?.time_zone}
+            history={history}
+            range={range}
+            containers={snapshot?.containers ?? noContainers}
+            storage={storage}
+            gpus={gpus}
+            view={view}
+          />
+        </Suspense>
       </section>
     </div>
   )

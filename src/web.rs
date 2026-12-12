@@ -226,11 +226,11 @@ struct Connection {
 }
 
 impl Connection {
-    fn chart_fields(&self) -> Fields {
+    fn chart_fields(&self, selected_series: bool) -> Fields {
         Fields::for_mobile_view(
             self.view
                 .as_ref()
-                .and_then(|(_, view)| view.mobile.then_some(&view.view)),
+                .and_then(|(_, view)| (view.mobile || selected_series).then_some(&view.view)),
         )
     }
 }
@@ -352,7 +352,7 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
                             match authorize().await {
                                 Ok(Some(name)) => {
                                     if let Operation::Monitoring(Command::ChartHistory(query)) = request.command {
-                                        let fields = connection.chart_fields();
+                                        let fields = connection.chart_fields(query.chart.is_some());
                                         let limit = if fields == Fields::Host && query.chart.is_some() {
                                             app.gateway.history_concurrency(query.agent)
                                         } else {
@@ -451,19 +451,27 @@ impl CommandLog {
             name,
             started,
         } = self;
-        let elapsed = started.elapsed().as_millis();
-        if let Some(problem) = problem {
-            log::log!(
-                problem.log_level(),
-                "WebSocket {socket_id} command {name} ({id}) failed ({}) in {elapsed} ms: {}",
-                problem.1,
-                problem.diagnostic()
-            );
-        } else if *name == "operation_status" {
-            log::debug!("WebSocket {name} {id} completed in {elapsed} ms");
-        } else {
-            log::info!("WebSocket {name} {id} completed in {elapsed} ms");
+        let polling = matches!(
+            *name,
+            "host_processes" | "operation_status" | "chart_history"
+        );
+        let Some(problem) = problem else {
+            if !polling {
+                let elapsed = started.elapsed().as_millis();
+                log::info!("WebSocket {name} {id} completed in {elapsed} ms");
+            }
+            return;
+        };
+        if *name == "chart_history" && matches!(problem.1, "history_busy" | "rate_limited") {
+            return;
         }
+        let elapsed = started.elapsed().as_millis();
+        log::log!(
+            problem.log_level(),
+            "WebSocket {socket_id} command {name} ({id}) failed ({}) in {elapsed} ms: {}",
+            problem.1,
+            problem.diagnostic()
+        );
     }
 }
 
@@ -602,7 +610,8 @@ async fn execute(
             settings::save_docker_favorite(&app.db, actor, agent, favorite).await
         }
         Command::ChartHistory(query) => {
-            charts::history(app, query, connection.chart_fields(), None).await
+            let fields = connection.chart_fields(query.chart.is_some());
+            charts::history(app, query, fields, None).await
         }
         Command::ActivityHistory { agent, query } => {
             crate::gateway::processes::activity(app, agent, query).await

@@ -29,6 +29,15 @@ export function containerLogsPath(container: string, agent?: string) {
 }
 
 export type Memory = { used: number; capacity: number }
+export type GpuReading = {
+  id: string
+  name: string
+  supported: ('utilization' | 'memory' | 'temperature' | 'power')[]
+  utilization_percent?: number | null
+  memory?: Memory | null
+  temperature_celsius?: number | null
+  power_watts?: number | null
+}
 type NetworkRates = {
   receive_rate: number | null
   transmit_rate: number | null
@@ -58,6 +67,7 @@ export type Metrics = {
     fifteen_minutes: number
   } | null
   swap?: Memory | null
+  gpus?: GpuReading[]
   block_io?: { read: number; write: number } | null
   observed_at?: string
 }
@@ -226,6 +236,8 @@ export type Snapshot = {
   limited?: boolean
   chart?: ChartFrame | null
   live_frames?: ChartFrame[]
+  chart_history_concurrency?: number
+  chart_history_end?: number
   controls?: boolean
   recreate?: boolean
   remove?: boolean
