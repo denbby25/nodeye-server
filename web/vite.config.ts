@@ -9,6 +9,11 @@ export default defineConfig(({ mode }) => {
     ...loadEnv(mode, root, 'VITE_MONITORING_'),
     ...process.env,
   }
+  const defaultFavicon = '/brand/favicon-light.svg'
+  const favicon = env.VITE_MONITORING_FAVICON || defaultFavicon
+  const darkFavicon =
+    env.VITE_MONITORING_FAVICON_DARK ||
+    (favicon === defaultFavicon ? '/brand/favicon-dark.svg' : favicon)
   return {
     plugins: [
       react(),
@@ -21,10 +26,8 @@ export default defineConfig(({ mode }) => {
               '__NODEYE_MONITORING_NAME__',
               env.VITE_MONITORING_NAME || 'Nodeye'
             )
-            .replaceAll(
-              '__NODEYE_MONITORING_FAVICON__',
-              env.VITE_MONITORING_FAVICON || '/brand/favicon-light.svg'
-            )
+            .replaceAll('__NODEYE_MONITORING_FAVICON__', favicon)
+            .replaceAll('__NODEYE_MONITORING_FAVICON_DARK__', darkFavicon)
         },
       },
     ],

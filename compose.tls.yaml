@@ -1,7 +1,6 @@
 services:
   nodeye-server:
     environment:
-      NODEYE_SERVER_ORIGIN: ${NODEYE_SERVER_ORIGIN:?Set the public HTTPS origin including its port if needed}
       NODEYE_SERVER_INSECURE_LOCAL: "false"
       NODEYE_SERVER_TLS_CERT: /run/nodeye-tls/fullchain.pem
       NODEYE_SERVER_TLS_KEY: /run/nodeye-tls/privkey.pem

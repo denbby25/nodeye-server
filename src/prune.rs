@@ -1,7 +1,7 @@
 use axum::http::StatusCode;
+use nodeye_monitoring::gateway::OUTCOME_UNKNOWN;
 use prost::Message;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
@@ -9,28 +9,15 @@ use crate::{
     App,
     audit::{self, Actor, Module},
     auth::Problem,
-    protocol::{DockerPrune, DockerPruneResult},
+    enrollment, logging,
+    protocol::DockerPruneResult,
 };
 
 const RECOVERY_BATCH_SIZE: i64 = 8;
 const JOURNAL_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
 
-pub(crate) const OUTCOME_UNKNOWN: Problem = Problem(
-    StatusCode::SERVICE_UNAVAILABLE,
-    "prune_outcome_unknown",
-    "The agent did not confirm the prune result. Check Docker inventory before trying again.",
-);
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PruneOptions {
-    containers: bool,
-    images: bool,
-    all_unused_images: bool,
-    networks: bool,
-    volumes: bool,
-    build_cache: bool,
-}
+pub(crate) use nodeye_monitoring::docker::PruneOptions;
+use nodeye_monitoring::docker::{prune_removed_resources, prune_response};
 
 pub(crate) async fn run(
     app: &App,
@@ -39,24 +26,7 @@ pub(crate) async fn run(
     id: Uuid,
     options: PruneOptions,
 ) -> Result<Value, Problem> {
-    if !((options.containers
-        || options.images
-        || options.networks
-        || options.volumes
-        || options.build_cache)
-        && (options.images || !options.all_unused_images))
-    {
-        return Err(Problem::INVALID);
-    }
-    let request = DockerPrune {
-        request_id: id.to_string(),
-        containers: options.containers,
-        images: options.images,
-        all_unused_images: options.all_unused_images,
-        networks: options.networks,
-        volumes: options.volumes,
-        build_cache: options.build_cache,
-    };
+    let request = options.request(id).ok_or(Problem::INVALID)?;
     let bytes = request.encode_to_vec();
     let registered = sqlx::query(
         "INSERT INTO docker_prune (id,agent_id,actor,actor_ip,request)
@@ -73,20 +43,39 @@ pub(crate) async fn run(
     if registered.rows_affected() == 0 {
         return previous(&app.db, agent, id, &bytes).await;
     }
+    let server = enrollment::label(&app.db, agent).await;
     let receiver = match app.gateway.start_prune(agent, id, request) {
         Ok(receiver) => receiver,
         Err(problem) => {
+            log::warn!(
+                "Could not dispatch Docker prune {id} by {:?} on server {server}: {}",
+                actor.name,
+                problem.2
+            );
             // No frame was queued, so a later request can safely try this ID.
             sqlx::query("DELETE FROM docker_prune WHERE id=? AND result IS NULL")
                 .bind(id.hyphenated())
                 .execute(&app.db)
                 .await?;
-            return Err(problem);
+            return Err(problem.into());
         }
     };
-    log::info!("Dispatched Docker prune {id} to agent {agent}");
-    let result = app.gateway.wait_for_prune(agent, id, receiver).await?;
-    Ok(response(result))
+    log::info!(
+        "Operator {:?} dispatched Docker prune {id} on server {server}",
+        actor.name
+    );
+    let result = app
+        .gateway
+        .wait_for_prune(agent, id, receiver)
+        .await
+        .map_err(|problem| {
+            let message = problem.2;
+            Problem::from(problem).with_cause(
+                format!("Wait for Docker prune {id} on server {server}"),
+                message,
+            )
+        })?;
+    Ok(prune_response(result))
 }
 
 async fn previous(
@@ -102,7 +91,7 @@ async fn previous(
             .await?;
     if let Some((prior_agent, prior_request, result)) = prior {
         if prior_agent != agent.to_string() || prior_request != request {
-            return Err(Problem(
+            return Err(Problem::new(
                 StatusCode::CONFLICT,
                 "request_conflict",
                 "This request ID was used for another operation.",
@@ -111,7 +100,7 @@ async fn previous(
         let result = result.ok_or(OUTCOME_UNKNOWN)?;
         let result = DockerPruneResult::decode(result.as_slice())
             .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
-        return Ok(response(result));
+        return Ok(prune_response(result));
     }
     let ready: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent WHERE id=? AND ready)")
         .bind(agent.hyphenated())
@@ -124,44 +113,31 @@ async fn previous(
     })
 }
 
-fn response(result: DockerPruneResult) -> Value {
-    json!({
-        "rejection": (!result.rejection.is_empty()).then_some(result.rejection),
-        "steps": result.steps.into_iter().take(5).map(|step| json!({
-            "resource":step.resource,"completed":step.completed,"removed":step.removed,
-            "reclaimed_bytes":step.reclaimed_bytes,"storage_reduction_bytes":step.storage_reduction_bytes
-        })).collect::<Vec<_>>()
-    })
-}
-
 pub(crate) async fn record_result(
     db: &SqlitePool,
     agent: Uuid,
     result: &DockerPruneResult,
 ) -> Result<(), sqlx::Error> {
     let Ok(id) = Uuid::parse_str(&result.request_id) else {
+        log::warn!("Agent {agent} sent a Docker prune result with an invalid request ID");
         return Ok(());
     };
     let mut tx = db.begin().await?;
-    let operation: Option<(String, Option<String>)> = sqlx::query_as(
+    let operation: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
         "UPDATE docker_prune SET result=?3 WHERE id=?1 AND agent_id=?2 AND result IS NULL
-         RETURNING actor,actor_ip",
+         RETURNING actor,actor_ip,(SELECT name FROM agent WHERE id=?2)",
     )
     .bind(id.hyphenated())
     .bind(agent.hyphenated())
     .bind(result.encode_to_vec())
     .fetch_optional(&mut *tx)
     .await?;
-    let recorded = operation.is_some();
-    if let Some((name, ip)) = operation
-        && result
-            .steps
-            .iter()
-            .any(|step| step.completed && step.removed)
+    if let Some((name, ip, _)) = &operation
+        && prune_removed_resources(result)
     {
         let actor = Actor {
-            name: &name,
-            ip_address: ip.and_then(|ip| ip.parse().ok()),
+            name,
+            ip_address: ip.as_deref().and_then(|ip| ip.parse().ok()),
         };
         audit::record(
             &mut tx,
@@ -173,16 +149,28 @@ pub(crate) async fn record_result(
         .await?;
     }
     tx.commit().await?;
-    if recorded {
+    if let Some((actor, _, server_name)) = operation {
+        let server = logging::resource(agent, server_name.as_deref());
         let completed = result.steps.iter().filter(|step| step.completed).count();
         let total = result.steps.len();
         if result.rejection.is_empty() && completed == total && completed > 0 {
             log::info!(
-                "Stored Docker prune {id} result for agent {agent} ({completed} steps completed)"
+                "Docker prune {id} by {actor:?} on server {server} completed ({completed} steps)"
+            );
+        } else if !result.rejection.is_empty() {
+            let reason = crate::logging::docker_diagnostic(&result.rejection);
+            log::warn!("Server {server} rejected Docker prune {id} by {actor:?}: {reason}");
+        } else if let Some(step) = result.steps.iter().find(|step| !step.completed) {
+            let resource = match step.resource.as_str() {
+                "containers" | "networks" | "images" | "build_cache" | "volumes" => &step.resource,
+                _ => "unknown resource",
+            };
+            log::warn!(
+                "Server {server} did not complete the {resource} step of Docker prune {id} by {actor:?} ({completed}/{total} steps completed)"
             );
         } else {
             log::warn!(
-                "Stored incomplete Docker prune {id} result for agent {agent} ({completed}/{total} steps completed)"
+                "Server {server} returned an empty result for Docker prune {id} by {actor:?}"
             );
         }
     }
@@ -218,7 +206,7 @@ pub(crate) async fn expire(db: &SqlitePool) -> Result<(), sqlx::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::DockerPruneStep;
+    use crate::protocol::{DockerPrune, DockerPruneStep};
 
     #[tokio::test]
     async fn recovered_result_is_scoped_to_its_agent_and_audited_once() {
@@ -268,7 +256,7 @@ mod tests {
         assert!(recoverable(&db, agent, "").await.unwrap().is_empty());
         assert_eq!(
             previous(&db, agent, id, &request).await.unwrap(),
-            response(result)
+            prune_response(result)
         );
         let audit: Vec<(String, String, String)> =
             sqlx::query_as("SELECT actor,ip_address,action FROM audit_event")

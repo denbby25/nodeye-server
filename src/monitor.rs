@@ -1,3 +1,8 @@
+use nodeye_monitoring::commands::ProbeEdit;
+use nodeye_monitoring::{
+    alerts::{Category, State},
+    uptime::{self, AlertReading, PreviousCheck},
+};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -12,27 +17,8 @@ use crate::{
     auth::{self, Problem},
     protocol::{UptimeMonitor, UptimeResult},
     time_zone,
-    uptime_settings::{Kind, MAX_MONITORS, MAX_SETTINGS_BYTES, Settings},
+    uptime_settings::{INTERVAL_SECONDS, Kind, MAX_MONITORS, MAX_SETTINGS_BYTES, Settings},
 };
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProbeServer {
-    agent: Option<Uuid>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Edit {
-    pub probe: Option<Uuid>,
-    server: Option<ProbeServer>,
-    name: String,
-    target: String,
-    interval_seconds: i32,
-    enabled: bool,
-    settings: Option<Settings>,
-    maintenance: Option<bool>,
-}
 
 #[derive(sqlx::FromRow)]
 struct Stored {
@@ -49,9 +35,12 @@ pub async fn save(
     app: &App,
     actor: Actor<'_>,
     request: Uuid,
-    edit: Edit,
+    edit: ProbeEdit,
 ) -> Result<Value, Problem> {
-    if !auth::valid_name(&edit.name) || !(10..=3600).contains(&edit.interval_seconds) {
+    if !auth::valid_name(&edit.name)
+        || !u32::try_from(edit.interval_seconds)
+            .is_ok_and(|value| INTERVAL_SECONDS.contains(&value))
+    {
         return Err(Problem::INVALID);
     }
     let id = edit.probe.unwrap_or(request);
@@ -100,10 +89,8 @@ pub async fn save(
                 .and_then(|value| value.settings.as_ref())
                 .and_then(|value| serde_json::from_str(value).ok())
         })
-        .unwrap_or_else(|| legacy_settings(&target));
-    if matches!(settings.kind, Kind::Manual | Kind::Group) {
-        settings.retries = 0;
-    }
+        .unwrap_or_else(|| Settings::legacy(&target));
+    settings.normalize();
     if settings.kind == Kind::Push {
         target = previous
             .as_ref()
@@ -122,8 +109,7 @@ pub async fn save(
     }
     settings.validate(&target).map_err(invalid)?;
     if settings.kind == Kind::Group {
-        settings.members.sort_unstable();
-        settings.members.dedup();
+        settings.normalize_members();
         let valid: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM uptime_probe WHERE agent_id=?1 AND id<>?2
              AND coalesce(settings->>'kind','http')<>'group' AND id IN (SELECT value FROM json_each(?3))",
@@ -214,19 +200,12 @@ pub async fn save(
     };
     audit::record(&mut tx, actor, Module::Uptime, action, &id.to_string()).await?;
     tx.commit().await?;
-    log::info!("{action} {id}");
+    log::info!(
+        "{action} {} by operator {:?}",
+        crate::logging::resource(id, Some(name)),
+        actor.name
+    );
     Ok(json!({"id":id}))
-}
-
-fn legacy_settings(target: &str) -> Settings {
-    Settings {
-        kind: if target.starts_with("tcp:") {
-            Kind::Tcp
-        } else {
-            Kind::Http
-        },
-        ..Settings::default()
-    }
 }
 
 pub async fn set_enabled(
@@ -244,14 +223,14 @@ pub async fn set_enabled(
     } else {
         "Paused uptime check"
     };
-    let mut changed = 0;
+    let mut changed = Vec::new();
     for id in ids {
-        let current: Option<(bool, Option<String>)> =
-            sqlx::query_as("SELECT enabled,agent_id FROM uptime_probe WHERE id=?1")
+        let current: Option<(bool, Option<String>, String)> =
+            sqlx::query_as("SELECT enabled,agent_id,name FROM uptime_probe WHERE id=?1")
                 .bind(id.hyphenated())
                 .fetch_optional(&mut *tx)
                 .await?;
-        let (current, agent) = current.ok_or(Problem::MISSING)?;
+        let (current, agent, name) = current.ok_or(Problem::MISSING)?;
         if current == enabled {
             continue;
         }
@@ -262,11 +241,15 @@ pub async fn set_enabled(
             latency_ms=NULL,last_checked_at=NULL,last_message=NULL,certificate_days=NULL WHERE id=?1")
             .bind(id.hyphenated()).bind(enabled).execute(&mut *tx).await?;
         audit::record(&mut tx, actor, Module::Uptime, action, &id.to_string()).await?;
-        changed += 1;
+        changed.push((*id, name));
     }
     tx.commit().await?;
-    if changed > 0 {
-        log::info!("{action} ({changed} monitors)");
+    for (id, name) in changed {
+        log::info!(
+            "{action} {} by operator {:?}",
+            crate::logging::resource(id, Some(&name)),
+            actor.name
+        );
     }
     Ok(Value::Null)
 }
@@ -277,15 +260,11 @@ pub(crate) async fn remove(
     probe: Uuid,
 ) -> Result<Value, Problem> {
     let mut tx = db.begin().await?;
-    if sqlx::query("DELETE FROM uptime_probe WHERE id=?1")
+    let name: String = sqlx::query_scalar("DELETE FROM uptime_probe WHERE id=?1 RETURNING name")
         .bind(probe.hyphenated())
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?
-        .rows_affected()
-        == 0
-    {
-        return Err(Problem::MISSING);
-    }
+        .ok_or(Problem::MISSING)?;
     sqlx::query("DELETE FROM metrics.probe_result WHERE probe_id=?1")
         .bind(probe.hyphenated())
         .execute(&mut *tx)
@@ -307,12 +286,16 @@ pub(crate) async fn remove(
     )
     .await?;
     tx.commit().await?;
-    log::info!("Removed uptime check {probe}");
+    log::info!(
+        "Operator {:?} removed uptime check {}",
+        actor.name,
+        crate::logging::resource(probe, Some(&name))
+    );
     Ok(Value::Null)
 }
 
 fn invalid(message: &'static str) -> Problem {
-    Problem(
+    Problem::new(
         axum::http::StatusCode::BAD_REQUEST,
         "invalid_monitor",
         message,
@@ -320,7 +303,7 @@ fn invalid(message: &'static str) -> Problem {
 }
 
 pub fn docker_targets(app: &App, agent: Uuid) -> Result<Vec<Value>, Problem> {
-    let inventory = app.gateway.known_inventory(agent).ok_or(Problem(
+    let inventory = app.gateway.known_inventory(agent).ok_or(Problem::new(
         axum::http::StatusCode::CONFLICT,
         "docker_unavailable",
         "Docker inventory is unavailable. Check the agent connection and Docker access.",
@@ -363,7 +346,7 @@ pub async fn assignments(db: &SqlitePool, agent: Uuid) -> Result<Vec<UptimeMonit
         .into_iter()
         .map(|(id, version, target, interval_seconds, settings)| {
             let settings_json = settings.unwrap_or_else(|| {
-                serde_json::to_string(&legacy_settings(&target))
+                serde_json::to_string(&Settings::legacy(&target))
                     .expect("serializable monitor settings")
             });
             UptimeMonitor {
@@ -385,54 +368,43 @@ pub async fn accept(
 ) -> Result<(), sqlx::Error> {
     let (Ok(id), Some(observed)) = (
         Uuid::parse_str(&result.id),
-        DateTime::from_timestamp_millis(result.observed_millis),
+        uptime::observation_time(&result, now),
     ) else {
         return Ok(());
     };
-    if observed < now - chrono::Duration::days(30)
-        || observed > now + chrono::Duration::minutes(5)
-        || result.latency_ms.is_some_and(|value| value > 60_000)
-        || result.message.len() > 160
-    {
-        return Ok(());
-    }
     let id = id.hyphenated();
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let previous: Option<(String, bool)> =
-        sqlx::query_as("SELECT status,alert_day IS NOT NULL FROM uptime_probe WHERE id=?1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((previous_status, outage_alerted)) = previous else {
-        return Ok(());
-    };
-    let updated: Option<AlertState> = sqlx::query_as(
-        "UPDATE uptime_probe SET latency_ms=?4,last_checked_at=?5,last_message=?6,certificate_days=?7,
-        failures=CASE WHEN ?8 THEN 0 WHEN ?4 IS NULL THEN min(failures+1,11) ELSE 0 END,
-        successes=CASE WHEN ?4 IS NULL THEN 0 ELSE min(successes+1,2) END,
-        status=CASE WHEN ?8 THEN 'pending'
-                    WHEN ?4 IS NULL AND failures>=coalesce(settings->>'retries',2) THEN 'down'
-                    WHEN ?4 IS NOT NULL AND (successes>=1 OR status='pending') THEN 'up' ELSE status END,
-        alert_day=CASE WHEN ?4 IS NOT NULL AND (successes>=1 OR status='pending') THEN NULL ELSE alert_day END
-        WHERE id=?1 AND version=?2 AND agent_id=?3 AND enabled AND
-            (last_checked_at IS NULL OR last_checked_at<?5)
-            AND EXISTS(SELECT 1 FROM agent WHERE id=?3 AND ready AND enabled)
-        RETURNING name,status,maintenance,alert_day,certificate_alert_day,
-            coalesce(settings->>'certificate_alert_days',0) AS certificate_alert_days",
+    let previous: Option<CheckRow> = sqlx::query_as(
+        "SELECT name,status,failures,successes,maintenance,alert_day,certificate_alert_day,
+                coalesce(settings->>'retries',2) AS retries,
+                coalesce(settings->>'kind', CASE WHEN target LIKE 'tcp:%' THEN 'tcp' ELSE 'http' END) AS monitor_kind,
+                coalesce(settings->>'certificate_alert_days',0) AS certificate_alert_days
+         FROM uptime_probe
+         WHERE id=?1 AND version=?2 AND agent_id=?3 AND enabled
+            AND (last_checked_at IS NULL OR last_checked_at<?4)
+            AND EXISTS (SELECT 1 FROM agent WHERE id=?3 AND ready AND enabled)",
     )
-    .bind(id)
-    .bind(result.version)
-    .bind(agent.hyphenated())
-    .bind(result.latency_ms)
-    .bind(observed)
-    .bind(&result.message)
-    .bind(result.certificate_days)
-    .bind(result.pending)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(state) = updated else {
+    .bind(id).bind(result.version).bind(agent.hyphenated()).bind(observed)
+    .fetch_optional(&mut *tx).await?;
+    let Some(previous) = previous else {
         return Ok(());
     };
+    let check = PreviousCheck {
+        status: &previous.status,
+        failures: previous.failures,
+        successes: previous.successes,
+        retries: previous.retries,
+        alert_day: previous.alert_day,
+    }
+    .apply(&result);
+    sqlx::query(
+        "UPDATE uptime_probe SET latency_ms=?2,last_checked_at=?3,last_message=?4,certificate_days=?5,
+                failures=?6,successes=?7,status=?8,alert_day=?9 WHERE id=?1",
+    )
+    .bind(id).bind(result.latency_ms)
+    .bind(observed).bind(&result.message).bind(result.certificate_days)
+    .bind(check.failures).bind(check.successes).bind(check.status).bind(check.alert_day)
+    .execute(&mut *tx).await?;
     let inserted = sqlx::query(
         "INSERT INTO metrics.probe_result (probe_id,observed_at,success,latency_ms,message,pending)
         VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(probe_id,observed_at) DO NOTHING",
@@ -457,32 +429,41 @@ pub async fn accept(
         .bind(id).bind(observed).bind(result.latency_ms.is_some()).bind(result.latency_ms)
         .execute(&mut *tx).await?;
     }
-    let status_changed = inserted
-        && !state.maintenance
-        && matches!(state.status.as_str(), "up" | "down")
-        && previous_status != state.status;
-    if status_changed {
+    if inserted && !previous.maintenance && check.status_changed {
         sqlx::query("INSERT INTO metrics.probe_event (probe_id,observed_at,status,message) VALUES (?1,?2,?3,?4)")
-            .bind(id).bind(observed).bind(&state.status).bind(&result.message).execute(&mut *tx).await?;
+            .bind(id).bind(observed).bind(check.status).bind(&result.message).execute(&mut *tx).await?;
     }
-    let recovered =
-        status_changed && previous_status == "down" && state.status == "up" && outage_alerted;
-    let recorded = record_alerts(&mut tx, id, agent, now, state, &result, recovered).await?;
+    let events = AlertReading {
+        name: &previous.name,
+        check: &check,
+        maintenance: previous.maintenance,
+        certificate_alert_day: previous.certificate_alert_day,
+        certificate_alert_days: previous.certificate_alert_days,
+    }
+    .apply(&result, inserted);
+    let recorded = record_alerts(&mut tx, id, agent, now, &previous.monitor_kind, events).await?;
     tx.commit().await?;
     if recorded {
-        log::info!("Recorded an alert for uptime monitor {id}");
+        log::info!(
+            "Recorded an alert for uptime monitor {}",
+            crate::logging::resource(id, Some(&previous.name))
+        );
     }
     Ok(())
 }
 
 #[derive(sqlx::FromRow)]
-struct AlertState {
+struct CheckRow {
     name: String,
+    monitor_kind: String,
     status: String,
+    failures: i32,
+    successes: i32,
+    retries: i32,
     maintenance: bool,
     alert_day: Option<NaiveDate>,
     certificate_alert_day: Option<NaiveDate>,
-    certificate_alert_days: u32,
+    certificate_alert_days: i64,
 }
 
 async fn record_alerts(
@@ -490,94 +471,61 @@ async fn record_alerts(
     id: Hyphenated,
     agent: Uuid,
     now: DateTime<Utc>,
-    state: AlertState,
-    result: &UptimeResult,
-    recovered: bool,
+    monitor_kind: &str,
+    alerts: uptime::AlertTransition,
 ) -> Result<bool, sqlx::Error> {
-    let down = result.latency_ms.is_none() && state.status == "down";
-    let expiry = result
-        .certificate_days
-        .filter(|days| state.certificate_alert_days > 0 && *days <= state.certificate_alert_days);
-    let certificate_cleared = result.certificate_days.filter(|days| {
-        state.certificate_alert_day.is_some() && *days > state.certificate_alert_days
-    });
-    if certificate_cleared.is_some() {
+    if alerts.clear_certificate_alert {
         sqlx::query("UPDATE uptime_probe SET certificate_alert_day=NULL WHERE id=?1")
             .bind(id)
             .execute(&mut **tx)
             .await?;
     }
-    let certificate_recovered =
-        certificate_cleared.filter(|_| state.certificate_alert_days > 0 && !result.pending);
-    if state.maintenance
-        || !(down || recovered || expiry.is_some() || certificate_recovered.is_some())
-    {
+    if alerts.events.is_empty() {
         return Ok(false);
     }
-    let zone: Option<String> = sqlx::query_scalar(
-        "SELECT time_zone FROM local_instance
-         WHERE alert_settings->>'enabled' AND alert_settings->>'uptime'",
-    )
-    .fetch_optional(&mut **tx)
-    .await?;
-    let Some(zone) = zone else { return Ok(false) };
+    let config: Option<(String, sqlx::types::Json<Value>)> =
+        sqlx::query_as("SELECT time_zone,alert_settings FROM local_instance")
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some((zone, _)) =
+        config.filter(|(_, settings)| nodeye_monitoring::alerts::uptime_enabled(settings))
+    else {
+        return Ok(false);
+    };
     let today = time_zone::local_date(now, &zone);
     let agent = agent.to_string();
-    let mut recorded = false;
-    if down && state.alert_day.is_none() {
-        sqlx::query("UPDATE uptime_probe SET alert_day=?2 WHERE id=?1")
-            .bind(id)
-            .bind(today)
-            .execute(&mut **tx)
-            .await?;
+    for alert in alerts.events {
+        let mark = match (alert.category, alert.state) {
+            (Category::UptimeCheck, State::Down) => {
+                Some("UPDATE uptime_probe SET alert_day=?2 WHERE id=?1")
+            }
+            (Category::TlsCertificate, State::Warning) => {
+                Some("UPDATE uptime_probe SET certificate_alert_day=?2 WHERE id=?1")
+            }
+            _ => None,
+        };
+        if let Some(mark) = mark {
+            sqlx::query(mark)
+                .bind(id)
+                .bind(today)
+                .execute(&mut **tx)
+                .await?;
+        }
         alerts::record(
             tx,
             Source::Uptime,
             Some(&agent),
-            &format!("{} is down", state.name),
+            &alert.message,
+            Some(alerts::Details {
+                kind: alert.category,
+                state: alert.state,
+                target_id: Some(*id.as_uuid()),
+                monitor_kind: Some(monitor_kind),
+            }),
         )
         .await?;
-        recorded = true;
     }
-    if recovered {
-        alerts::record(
-            tx,
-            Source::Uptime,
-            Some(&agent),
-            &format!("{} is back up", state.name),
-        )
-        .await?;
-        recorded = true;
-    }
-    if let Some(days) = expiry.filter(|_| state.certificate_alert_day.is_none()) {
-        sqlx::query("UPDATE uptime_probe SET certificate_alert_day=?2 WHERE id=?1")
-            .bind(id)
-            .bind(today)
-            .execute(&mut **tx)
-            .await?;
-        alerts::record(
-            tx,
-            Source::Uptime,
-            Some(&agent),
-            &format!("TLS certificate for {} expires in {days} days", state.name),
-        )
-        .await?;
-        recorded = true;
-    }
-    if let Some(days) = certificate_recovered {
-        alerts::record(
-            tx,
-            Source::Uptime,
-            Some(&agent),
-            &format!(
-                "TLS certificate for {} is back within limits ({days} days remaining)",
-                state.name
-            ),
-        )
-        .await?;
-        recorded = true;
-    }
-    Ok(recorded)
+    Ok(true)
 }
 
 pub async fn run(app: App) {
@@ -635,9 +583,15 @@ async fn expire_operations(app: &App) -> Result<(), sqlx::Error> {
 }
 
 async fn prune(app: &App) -> Result<(), sqlx::Error> {
+    let expired = sqlx::query("DELETE FROM agent WHERE NOT ready AND enrolled_at<=?1")
+        .bind(time_zone::sqlite_instant(
+            nodeye_monitoring::enrollment::expiry_cutoff(Utc::now()),
+        ))
+        .execute(&app.db)
+        .await?
+        .rows_affected();
     let result = sqlx::raw_sql(
-        "DELETE FROM agent WHERE NOT ready AND enrolled_at<=strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-1 day');
-         DELETE FROM operator_session WHERE expires_at<=strftime('%Y-%m-%dT%H:%M:%f000Z', 'now');
+        "DELETE FROM operator_session WHERE expires_at<=strftime('%Y-%m-%dT%H:%M:%f000Z', 'now');
          DELETE FROM agent_cursor WHERE updated_at<strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-30 days');
          DELETE FROM metrics.telemetry_gap WHERE created_at<strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-30 days');
          DELETE FROM metrics.probe_result WHERE observed_at<strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-30 days');
@@ -646,11 +600,9 @@ async fn prune(app: &App) -> Result<(), sqlx::Error> {
     )
     .execute(&app.db)
     .await?;
-    if result.rows_affected() > 0 {
-        log::debug!(
-            "Removed {} expired records during monitoring cleanup",
-            result.rows_affected()
-        );
+    let removed = expired + result.rows_affected();
+    if removed > 0 {
+        log::debug!("Removed {removed} expired records during monitoring cleanup");
     }
     Ok(())
 }
@@ -701,7 +653,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_assigned_agents_report_and_uptime_alerts_require_opt_in() {
+    async fn only_assigned_agents_report_and_uptime_alerts_follow_settings() {
         let db = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -750,6 +702,22 @@ mod tests {
             probe.to_string()
         );
         assert!(assignments(&db, Uuid::new_v4()).await.unwrap().is_empty());
+        use crate::uptime_history;
+        assert_eq!(
+            uptime_history::summary(&db, probe).await.unwrap(),
+            json!({"average_ms":null,"month":null,"year":null})
+        );
+        for range in [uptime_history::Range::Hour, uptime_history::Range::Year] {
+            let chart = uptime_history::chart(&db, probe, range).await.unwrap();
+            assert_eq!(chart["points"], json!([]));
+        }
+
+        sqlx::query(
+            "UPDATE local_instance SET alert_settings=json_set(alert_settings,'$.uptime',json('false'))",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
 
         let now: DateTime<Utc> = "2026-01-02T00:00:10Z".parse().unwrap();
         let mut result = UptimeResult {
@@ -765,29 +733,7 @@ mod tests {
         accept(&db, agent, result.clone(), now).await.unwrap();
         result.version = 1;
 
-        for (latency, offset, alerts) in [
-            (Some(1), -16, 0),
-            (None, -15, 0),
-            (None, -14, 0),
-            (None, -14, 0),
-            (None, -13, 0),
-            (None, -12, 1),
-            (None, 0, 1),
-            (Some(1), 1, 1),
-            (Some(1), 2, 2),
-            (Some(1), 2, 2),
-            (None, 3, 2),
-            (None, 4, 2),
-            (None, 5, 3),
-            (Some(1), 6, 3),
-            (Some(1), 7, 4),
-            (Some(1), 8, 4),
-            (None, 9, 4),
-            (None, 10, 4),
-            (None, 11, 4),
-            (Some(1), 12, 4),
-            (Some(1), 13, 4),
-        ] {
+        for (latency, offset, alerts) in nodeye_monitoring::fixtures::UPTIME_RESULTS {
             let observed = now + chrono::Duration::seconds(offset);
             result.latency_ms = latency;
             result.observed_millis = observed.timestamp_millis();
@@ -817,10 +763,12 @@ mod tests {
                 .unwrap();
             }
             if offset == 8 {
-                sqlx::query("UPDATE local_instance SET alert_settings=json_remove(alert_settings,'$.uptime')")
-                    .execute(&db)
-                    .await
-                    .unwrap();
+                sqlx::query(
+                    "UPDATE local_instance SET alert_settings=json_set(alert_settings,'$.uptime',json('false'))",
+                )
+                .execute(&db)
+                .await
+                .unwrap();
             }
         }
         assert_eq!(
@@ -868,16 +816,7 @@ mod tests {
         .execute(&db)
         .await
         .unwrap();
-        for (offset, days, alerts) in [
-            (14, Some(90), 4),
-            (15, Some(7), 5),
-            (16, Some(6), 5),
-            (17, None, 5),
-            (18, Some(90), 6),
-            (18, Some(90), 6),
-            (19, Some(89), 6),
-            (20, Some(7), 7),
-        ] {
+        for (offset, days, alerts) in nodeye_monitoring::fixtures::CERTIFICATE_RESULTS {
             let observed = now + chrono::Duration::seconds(offset);
             result.observed_millis = observed.timestamp_millis();
             result.certificate_days = days;
@@ -903,6 +842,26 @@ mod tests {
                 "TLS certificate for Private check is back within limits (90 days remaining)",
                 "TLS certificate for Private check expires in 7 days",
             ]
+        );
+
+        sqlx::query(
+            "UPDATE local_instance SET alert_settings=json_remove(alert_settings,'$.uptime')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        for (latency, offset) in [(None, 21), (None, 22), (None, 23)] {
+            let observed = now + chrono::Duration::seconds(offset);
+            result.latency_ms = latency;
+            result.observed_millis = observed.timestamp_millis();
+            accept(&db, agent, result.clone(), observed).await.unwrap();
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM alert_event")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            8
         );
     }
 }

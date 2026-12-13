@@ -1,18 +1,30 @@
-use serde::Deserialize;
+use nodeye_monitoring::docker::reference_key;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{App, auth::Problem, image_updates::reference_key};
+use crate::{App, auth::Problem, gateway::Gateway, image_updates::RESULT_TTL_SECONDS, logging};
 
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Inventory {
-    Volumes,
-    Images,
-    Networks,
+pub(crate) use nodeye_monitoring::docker::Inventory;
+
+pub(crate) fn container_label(gateway: &Gateway, agent: Uuid, id: &str) -> String {
+    if !nodeye_monitoring::docker::exact_docker_id(id) {
+        return "with invalid ID".to_owned();
+    }
+    let inventory = gateway.known_inventory(agent);
+    let name = inventory
+        .as_ref()
+        .and_then(|inventory| inventory.data["containers"].as_array())
+        .and_then(|containers| containers.iter().find(|item| item["id"] == id))
+        .and_then(|item| item["name"].as_str());
+    logging::resource(id, name)
 }
 
-pub async fn inventory(app: &App, agent: Uuid, kind: Inventory) -> Result<Value, Problem> {
+pub async fn inventory(
+    app: &App,
+    agent: Uuid,
+    kind: Inventory,
+    mobile: bool,
+) -> Result<Value, Problem> {
     let key = match kind {
         Inventory::Volumes => "volumes",
         Inventory::Images => "images",
@@ -33,7 +45,7 @@ pub async fn inventory(app: &App, agent: Uuid, kind: Inventory) -> Result<Value,
     };
     let mut data = inventory.data["resources"][key].clone();
     if matches!(kind, Inventory::Images)
-        && let Some(items) = data["items"].as_array_mut()
+        && let Some(items) = data.get_mut("items").and_then(Value::as_array_mut)
     {
         let updates = image_updates(app, agent, &inventory.data["containers"]).await?;
         for item in items {
@@ -44,7 +56,11 @@ pub async fn inventory(app: &App, agent: Uuid, kind: Inventory) -> Result<Value,
             }
         }
     }
-    Ok(data)
+    Ok(if mobile {
+        nodeye_monitoring::views::mobile_docker_inventory(data, &kind)
+    } else {
+        data
+    })
 }
 
 async fn image_updates(
@@ -56,12 +72,13 @@ async fn image_updates(
         "SELECT u.docker_id,c.value->>'image_id',u.reference FROM agent a
          CROSS JOIN json_each(?2) c
          JOIN image_update u ON u.agent_id=a.id AND u.docker_id=c.value->>'id'
-            AND u.reference=c.value->>'image' AND u.checked_at>=unixepoch()-900
+            AND u.reference=c.value->>'image' AND u.checked_at>=unixepoch()-?3
          WHERE a.id=?1 AND a.ready AND a.enabled AND c.value->>'image_id' IS NOT NULL
          ORDER BY u.docker_id",
     )
     .bind(agent.hyphenated())
     .bind(sqlx::types::Json(containers))
+    .bind(RESULT_TTL_SECONDS)
     .fetch_all(&app.db)
     .await
 }

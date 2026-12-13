@@ -15,6 +15,7 @@
 !/build.rs
 !/.env.example
 !/README.md
+!/AGENTS.md
 !/CONTRIBUTING.md
 !/SECURITY.md
 !/LICENSE

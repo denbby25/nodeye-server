@@ -1,3 +1,5 @@
+use chrono::{DateTime, Utc};
+use nodeye_monitoring::enrollment::{Activation, MAX_PREPARED_ENROLLMENTS, activation};
 use serde_json::{Value, json};
 use sqlx::{SqliteExecutor, SqlitePool};
 use url::Url;
@@ -7,6 +9,7 @@ use crate::{
     App,
     audit::{self, Actor, Module},
     auth::{self, Problem},
+    logging,
 };
 
 pub(crate) async fn save_server_url(
@@ -16,7 +19,7 @@ pub(crate) async fn save_server_url(
 ) -> Result<Value, Problem> {
     let url = url.trim();
     Url::parse(url).map_err(|_| {
-        Problem(
+        Problem::new(
             axum::http::StatusCode::BAD_REQUEST,
             "invalid_server_url",
             "Enter a valid URL.",
@@ -56,6 +59,23 @@ pub(crate) async fn server_url<'db>(
         .await
 }
 
+pub(crate) async fn label(db: &SqlitePool, agent: Uuid) -> String {
+    let name = sqlx::query_scalar::<_, String>("SELECT name FROM agent WHERE id=?1 AND ready")
+        .bind(agent.hyphenated())
+        .fetch_optional(db)
+        .await;
+    match name {
+        Ok(name) => logging::resource(agent, name.as_deref()),
+        Err(error) => {
+            log::warn!(
+                "Could not read the name of server {agent}: {}",
+                logging::cause(&error)
+            );
+            agent.to_string()
+        }
+    }
+}
+
 pub(crate) async fn create(
     db: &SqlitePool,
     default_url: &str,
@@ -73,7 +93,7 @@ pub(crate) async fn create(
         && sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent WHERE NOT ready")
             .fetch_one(&mut *tx)
             .await?
-            >= 64
+            >= MAX_PREPARED_ENROLLMENTS
     {
         return Err(Problem::LIMITED);
     }
@@ -87,7 +107,7 @@ pub(crate) async fn create(
     .execute(&mut *tx)
     .await?;
     if inserted.rows_affected() != 1 {
-        return Err(Problem(
+        return Err(Problem::new(
             axum::http::StatusCode::CONFLICT,
             "token_already_issued",
             "This request already issued an enrollment token.",
@@ -105,8 +125,12 @@ pub(crate) async fn create(
     }
     let origin = server_url(&mut *tx, default_url).await?;
     tx.commit().await?;
-    if ready {
-        log::info!("Enrolled server {id}");
+    if let Some(name) = name {
+        log::info!(
+            "Operator {:?} enrolled server {}",
+            actor.name,
+            logging::resource(id, Some(name.trim()))
+        );
     }
     Ok(json!({"agent":id,"token":token,"origin":origin}))
 }
@@ -122,14 +146,13 @@ pub(crate) async fn replace_enrollment_token(
 ) -> Result<Value, Problem> {
     let token = token(agent);
     let mut tx = app.db.begin().await?;
-    let updated = sqlx::query("UPDATE agent SET token_hash=?2 WHERE id=?1 AND ready")
-        .bind(agent.hyphenated())
-        .bind(auth::digest(&token).as_slice())
-        .execute(&mut *tx)
-        .await?;
-    if updated.rows_affected() == 0 {
-        return Err(Problem::MISSING);
-    }
+    let name: String =
+        sqlx::query_scalar("UPDATE agent SET token_hash=?2 WHERE id=?1 AND ready RETURNING name")
+            .bind(agent.hyphenated())
+            .bind(auth::digest(&token).as_slice())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Problem::MISSING)?;
     audit::record(
         &mut tx,
         actor,
@@ -141,7 +164,11 @@ pub(crate) async fn replace_enrollment_token(
     let origin = server_url(&mut *tx, &app.config.default_server_url).await?;
     tx.commit().await?;
     app.gateway.disconnect(agent);
-    log::info!("Replaced enrollment token for server {agent}");
+    log::info!(
+        "Operator {:?} replaced the enrollment token for server {}",
+        actor.name,
+        logging::resource(agent, Some(&name))
+    );
     Ok(json!({"agent":agent,"token":token,"origin":origin}))
 }
 
@@ -156,28 +183,39 @@ pub(crate) async fn activate(
     }
     let name = name.trim();
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let (ready, saved_name): (bool, String) = sqlx::query_as(
-        "SELECT ready,name FROM agent WHERE id=?1 AND
-            (ready OR enrolled_at>strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-1 day'))",
+    let enrollment: Option<(bool, String, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT ready,name,strftime('%Y-%m-%dT%H:%M:%f000Z',enrolled_at) FROM agent WHERE id=?1",
     )
     .bind(agent.hyphenated())
     .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(Problem(
-        axum::http::StatusCode::GONE,
-        "enrollment_expired",
-        "This enrollment expired. Open Add server again to generate a new token.",
-    ))?;
-    if ready {
-        return if saved_name == name {
-            Ok(Value::Null)
-        } else {
-            Err(Problem(
+    .await?;
+    match activation(
+        enrollment.as_ref().map(|(ready, name, at)| {
+            (
+                *ready,
+                name.as_str(),
+                at.unwrap_or(DateTime::<Utc>::MIN_UTC),
+            )
+        }),
+        name,
+        Utc::now(),
+    ) {
+        Activation::Activate => {}
+        Activation::AlreadySaved => return Ok(Value::Null),
+        Activation::Expired => {
+            return Err(Problem::new(
+                axum::http::StatusCode::GONE,
+                "enrollment_expired",
+                "This enrollment expired. Open Add server again to generate a new token.",
+            ));
+        }
+        Activation::NameConflict => {
+            return Err(Problem::new(
                 axum::http::StatusCode::CONFLICT,
                 "server_already_saved",
                 "This server is already saved. Use Edit server to change its name.",
-            ))
-        };
+            ));
+        }
     }
     sqlx::query("UPDATE agent SET name=?2,ready=1 WHERE id=?1 AND NOT ready")
         .bind(agent.hyphenated())
@@ -193,7 +231,11 @@ pub(crate) async fn activate(
     )
     .await?;
     tx.commit().await?;
-    log::info!("Enrolled server {agent}");
+    log::info!(
+        "Operator {:?} enrolled server {}",
+        actor.name,
+        logging::resource(agent, Some(name))
+    );
     Ok(Value::Null)
 }
 
@@ -235,20 +277,22 @@ pub(crate) async fn update(
         app.gateway.disconnect(agent);
     }
     if changed.rows_affected() > 0 {
-        log::info!("Updated server {agent} (enabled: {enabled})");
+        log::info!(
+            "Operator {:?} updated server {} (enabled: {enabled})",
+            actor.name,
+            logging::resource(agent, Some(name.trim()))
+        );
     }
     Ok(Value::Null)
 }
 
 pub(crate) async fn remove(app: &App, actor: Actor<'_>, agent: Uuid) -> Result<Value, Problem> {
     let mut tx = app.db.begin().await?;
-    let changed = sqlx::query("DELETE FROM agent WHERE id=?1 AND ready")
+    let name: String = sqlx::query_scalar("DELETE FROM agent WHERE id=?1 AND ready RETURNING name")
         .bind(agent.hyphenated())
-        .execute(&mut *tx)
-        .await?;
-    if changed.rows_affected() != 1 {
-        return Err(Problem::MISSING);
-    }
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Problem::MISSING)?;
     sqlx::query("DELETE FROM metrics.telemetry_gap WHERE agent_id=?1")
         .bind(agent.hyphenated())
         .execute(&mut *tx)
@@ -263,7 +307,11 @@ pub(crate) async fn remove(app: &App, actor: Actor<'_>, agent: Uuid) -> Result<V
     .await?;
     tx.commit().await?;
     app.gateway.disconnect(agent);
-    log::info!("Removed server {agent}");
+    log::info!(
+        "Operator {:?} removed server {}",
+        actor.name,
+        logging::resource(agent, Some(&name))
+    );
     Ok(Value::Null)
 }
 

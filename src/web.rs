@@ -1,24 +1,33 @@
 mod views;
+mod widget_snapshot;
 
+use nodeye_monitoring::charts::{
+    Fields, HISTORY_PROGRESS_CAPABILITY, HISTORY_SERIES_CAPABILITY, HistoryProgress,
+};
+use nodeye_monitoring::commands::{self, Command, Operation};
+use nodeye_monitoring::subscriptions::{LiveView, SocketSubscriptions};
+pub(crate) use views::LiveSnapshots;
 use views::{View, server_options, snapshot};
 
 use std::{
     net::{IpAddr, SocketAddr},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use axum::{
-    Router,
+    Json, Router,
     extract::{
-        ConnectInfo, MatchedPath, State, WebSocketUpgrade,
+        ConnectInfo, FromRequest, MatchedPath, OriginalUri, State, WebSocketUpgrade,
+        rejection::JsonRejection,
         ws::{CloseFrame, Message, WebSocket},
     },
     http::{HeaderMap, Method},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
     routing::get,
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -27,23 +36,73 @@ use crate::{
     App, alerts,
     audit::{self, Actor},
     auth::{self, Problem},
-    charts::{self, Range},
-    client_ip, docker, enrollment, monitor,
+    charts, client_ip, docker, enrollment, logging, monitor,
     operations::{self, Action, OperationActor},
     prune, settings,
 };
-
-const MAX_COMMAND_BYTES: usize = 160 * 1024;
 
 pub fn routes() -> Router<App> {
     Router::new().route("/api/v1/live", get(upgrade))
 }
 
+#[derive(Clone)]
+struct HttpFailure(String);
+
+pub(crate) struct LoggedJson<T>(pub T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for LoggedJson<T> {
+    type Rejection = Response;
+
+    async fn from_request(request: axum::extract::Request, state: &S) -> Result<Self, Response> {
+        Json::<T>::from_request(request, state)
+            .await
+            .map(|Json(value)| Self(value))
+            .map_err(|error| {
+                // JSON errors can quote field names and values from login or device requests.
+                let diagnostic = match &error {
+                    JsonRejection::JsonDataError(_) => {
+                        "JSON fields do not match the request schema".to_owned()
+                    }
+                    JsonRejection::JsonSyntaxError(_) => "Malformed JSON request body".to_owned(),
+                    _ => logging::cause(&error).to_string(),
+                };
+                let mut response = error.into_response();
+                response.extensions_mut().insert(HttpFailure(diagnostic));
+                response
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn json_rejection_diagnostics_do_not_echo_untrusted_fields() {
+        let request = axum::http::Request::builder()
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                r#"{"private-field":"private-value"}"#,
+            ))
+            .unwrap();
+        let response = LoggedJson::<Request>::from_request(request, &())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            response.extensions().get::<HttpFailure>().unwrap().0,
+            "JSON fields do not match the request schema"
+        );
+    }
+}
+
 pub(crate) async fn log_http(request: axum::extract::Request, next: Next) -> Response {
     let path = request.uri().path();
-    if path != "/health" && !path.starts_with("/api/") {
-        return next.run(request).await;
-    }
+    let is_api = path == "/health" || path.starts_with("/api/");
     let started = Instant::now();
     let method = match *request.method() {
         Method::GET => "GET",
@@ -58,6 +117,9 @@ pub(crate) async fn log_http(request: axum::extract::Request, next: Next) -> Res
     let route = route.as_ref().map_or("<unmatched>", MatchedPath::as_str);
     let response = next.run(request).await;
     let status = response.status();
+    if !is_api && !status.is_server_error() {
+        return response;
+    }
     let level = if status.is_server_error() {
         log::Level::Error
     } else if status.is_client_error() {
@@ -69,12 +131,29 @@ pub(crate) async fn log_http(request: axum::extract::Request, next: Next) -> Res
     } else {
         log::Level::Info
     };
-    log::log!(
-        level,
-        "HTTP {method} {route} -> {} in {} ms",
-        status.as_u16(),
-        started.elapsed().as_millis()
-    );
+    let elapsed = started.elapsed().as_millis();
+    if let Some(problem) = response.extensions().get::<Problem>() {
+        log::log!(
+            level,
+            "HTTP {method} {route} -> {} ({}) in {elapsed} ms: {}",
+            status.as_u16(),
+            problem.1,
+            problem.diagnostic()
+        );
+    } else if let Some(failure) = response.extensions().get::<HttpFailure>() {
+        log::log!(
+            level,
+            "HTTP {method} {route} -> {} in {elapsed} ms: {}",
+            status.as_u16(),
+            failure.0
+        );
+    } else {
+        log::log!(
+            level,
+            "HTTP {method} {route} -> {} in {elapsed} ms",
+            status.as_u16()
+        );
+    }
     response
 }
 
@@ -82,6 +161,7 @@ async fn upgrade(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     ws: WebSocketUpgrade,
 ) -> Result<Response, Problem> {
     let ip = client_ip::resolve(peer.ip(), &headers, &app.config.cloudflare_ranges);
@@ -89,7 +169,6 @@ async fn upgrade(
         return Err(Problem::LIMITED);
     }
     let hash = auth::credential(&app, &headers).ok_or(Problem::UNAUTHORIZED)?;
-    auth::guard_socket(&app, &headers, &hash)?;
     auth::operator(&app.db, &hash)
         .await?
         .ok_or(Problem::UNAUTHORIZED)?;
@@ -98,210 +177,65 @@ async fn upgrade(
         .clone()
         .try_acquire_owned()
         .map_err(|_| Problem::LIMITED)?;
+    let mobile = nodeye_monitoring::views::mobile_projection(uri.query());
     Ok(ws
         .protocols(["nodeye.v1"])
-        .max_message_size(MAX_COMMAND_BYTES)
-        .max_frame_size(MAX_COMMAND_BYTES)
+        .max_message_size(commands::MAX_COMMAND_BYTES)
+        .max_frame_size(commands::MAX_COMMAND_BYTES)
         .max_write_buffer_size(12 * 1024 * 1024)
+        .on_failed_upgrade(|error| {
+            log::warn!("WebSocket upgrade failed: {}", logging::cause(&error))
+        })
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            serve(socket, app, ip, hash).await;
+            serve(socket, app, ip, hash, mobile).await;
         }))
 }
 
 #[derive(Deserialize)]
-struct Request {
-    id: Uuid,
-    #[serde(flatten)]
-    command: Command,
-}
-
-#[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum Command {
-    Subscribe {
-        view: View,
-    },
-    AlertNotifications {
-        after: Option<String>,
-        agent: Option<Uuid>,
-        search: Option<String>,
-        source: Option<alerts::Source>,
-        #[serde(default)]
-        mark_seen: bool,
-        include_servers: Option<bool>,
-    },
-    SaveDockerFavorite {
-        agent: Uuid,
-        favorite: bool,
-    },
-    ChartHistory {
-        agent: Uuid,
-        range: Range,
-        probe: Option<Uuid>,
-    },
-    HostProcesses {
-        agent: Uuid,
-        sort: crate::gateway::processes::Sort,
-        page: u32,
-        #[serde(default)]
-        refresh: bool,
-    },
-    DockerInventory {
-        agent: Uuid,
-        kind: docker::Inventory,
-    },
-    PruneDocker {
-        agent: Uuid,
-        options: prune::PruneOptions,
-    },
-    PrepareServer,
-    AddServer {
-        name: String,
-    },
-    SaveServer {
-        agent: Uuid,
-        name: String,
-    },
-    ReplaceEnrollmentToken {
-        agent: Uuid,
-    },
-    UpdateServer {
-        agent: Uuid,
-        name: String,
-        enabled: bool,
-        priority: Option<i32>,
-    },
-    RemoveServer {
-        agent: Uuid,
-    },
-    SaveProbe(Box<monitor::Edit>),
-    SetProbeEnabled {
-        probe: Uuid,
-        enabled: bool,
-    },
-    SetProbesEnabled {
-        probes: Vec<Uuid>,
-        enabled: bool,
-    },
-    UptimeDockerTargets {
-        agent: Uuid,
-    },
-    UptimeChart {
-        probe: Uuid,
-        range: crate::uptime_history::Range,
-    },
-    ClearUptimeEvents {
-        probe: Option<Uuid>,
-    },
-    RemoveProbe {
-        probe: Uuid,
-    },
-    AlertSettings,
-    SaveAlertSettings {
-        settings: alerts::Settings,
-    },
-    TimeZones,
-    AuditLog {
-        filters: audit::Filters,
-    },
-    SaveGeneral {
-        settings: settings::General,
-    },
-    SaveAutoUpdates {
-        agent: Uuid,
-        settings: settings::AutoUpdates,
-    },
-    SaveServerUrl {
-        url: String,
-    },
-    OpenLogs {
-        agent: Uuid,
-        container: String,
-        stream: Uuid,
-    },
-    CloseLogs {
-        stream: Uuid,
-    },
-    PullImage {
-        agent: Uuid,
-        image: String,
-        tag: String,
-    },
-    OperationStatus {
-        ids: Vec<Uuid>,
-    },
-    ContainerAction {
-        agent: Uuid,
-        container: String,
-        action: Action,
-    },
+enum LocalCommand {
+    AuditLog { filters: audit::Filters },
+    SaveGeneral { settings: settings::General },
+    SaveServerUrl { url: String },
 }
 
-impl Command {
+type Request = commands::Request<LocalCommand>;
+
+impl LocalCommand {
     fn name(&self) -> &'static str {
         match self {
-            Self::Subscribe { .. } => "subscribe",
-            Self::AlertNotifications { .. } => "alert_notifications",
-            Self::SaveDockerFavorite { .. } => "save_docker_favorite",
-            Self::ChartHistory { .. } => "chart_history",
-            Self::HostProcesses { .. } => "host_processes",
-            Self::DockerInventory { .. } => "docker_inventory",
-            Self::PruneDocker { .. } => "prune_docker",
-            Self::PrepareServer => "prepare_server",
-            Self::AddServer { .. } => "add_server",
-            Self::SaveServer { .. } => "save_server",
-            Self::ReplaceEnrollmentToken { .. } => "replace_enrollment_token",
-            Self::UpdateServer { .. } => "update_server",
-            Self::RemoveServer { .. } => "remove_server",
-            Self::SaveProbe(_) => "save_probe",
-            Self::SetProbeEnabled { .. } => "set_probe_enabled",
-            Self::SetProbesEnabled { .. } => "set_probes_enabled",
-            Self::UptimeDockerTargets { .. } => "uptime_docker_targets",
-            Self::UptimeChart { .. } => "uptime_chart",
-            Self::ClearUptimeEvents { .. } => "clear_uptime_events",
-            Self::RemoveProbe { .. } => "remove_probe",
-            Self::AlertSettings => "alert_settings",
-            Self::SaveAlertSettings { .. } => "save_alert_settings",
-            Self::TimeZones => "time_zones",
             Self::AuditLog { .. } => "audit_log",
             Self::SaveGeneral { .. } => "save_general",
-            Self::SaveAutoUpdates { .. } => "save_auto_updates",
             Self::SaveServerUrl { .. } => "save_server_url",
-            Self::OpenLogs { .. } => "open_logs",
-            Self::CloseLogs { .. } => "close_logs",
-            Self::PullImage { .. } => "pull_image",
-            Self::OperationStatus { .. } => "operation_status",
-            Self::ContainerAction { .. } => "container_action",
         }
     }
 }
 
 struct CommandLog {
     id: Uuid,
+    socket_id: Uuid,
     name: &'static str,
     started: Instant,
 }
 
 struct Connection {
-    view: Option<(Uuid, View)>,
-    logs: Vec<LogSubscription>,
-    events: mpsc::Sender<Value>,
+    view: Option<(Uuid, Arc<LiveView>)>,
+    mobile: bool,
+    subscriptions: SocketSubscriptions,
 }
 
-struct LogSubscription {
-    agent: Uuid,
-    stream: Uuid,
-    requested: Uuid,
-}
-
-impl LogSubscription {
-    fn matches(&self, id: Uuid) -> bool {
-        self.stream == id || self.requested == id
+impl Connection {
+    fn chart_fields(&self, selected_series: bool) -> Fields {
+        Fields::for_mobile_view(
+            self.view
+                .as_ref()
+                .and_then(|(_, view)| (view.mobile || selected_series).then_some(&view.view)),
+        )
     }
 }
 
-async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
+async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobile: bool) {
     let authorize = || async {
         auth::operator(&app.db, &hash)
             .await
@@ -312,18 +246,21 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
     let (sender, mut events) = mpsc::channel(64);
     let mut connection = Connection {
         view: None,
-        logs: Vec::new(),
-        events: sender,
+        mobile,
+        subscriptions: SocketSubscriptions::new(app.gateway.clone(), socket_id, sender),
     };
     let mut processes = tokio::task::JoinSet::new();
     let mut history = tokio::task::JoinSet::new();
+    let mut parallel_history = false;
+    let (history_chunks, mut chunks) = mpsc::channel::<Value>(4);
     let mut prunes = tokio::task::JoinSet::new();
     let mut ticks = tokio::time::interval(Duration::from_secs(1));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut budget = 24;
     let mut heartbeat = 0;
     let mut last_received = tokio::time::Instant::now();
-    loop {
+    let mut snapshot_failure: Option<(Uuid, &'static str, String)> = None;
+    'connection: loop {
         let event = tokio::select! {
             _ = ticks.tick() => {
                 heartbeat += 1;
@@ -331,39 +268,65 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
                 match authorize().await {
                     Ok(Some(_)) => {}
                     Ok(None) => {
-                        let _ = write(&mut socket, Message::Close(Some(CloseFrame { code:4401, reason:"Session expired".into() }))).await;
+                        write(&mut socket, socket_id, "close frame", Message::Close(Some(CloseFrame { code:4401, reason:"Session expired".into() }))).await;
                         break;
                     }
-                    Err(_) => break,
+                    Err(error) => {
+                        log::error!("WebSocket {socket_id} session check failed: {}", error.diagnostic());
+                        break;
+                    }
                 }
-                if heartbeat % 20 == 0
-                    && (last_received.elapsed() > Duration::from_secs(45)
-                        || write(&mut socket, Message::Ping(Vec::new().into())).await.is_err())
-                {
-                    break;
+                if heartbeat % 20 == 0 {
+                    if last_received.elapsed() > Duration::from_secs(45) {
+                        log::warn!("WebSocket {socket_id} closed after more than 45 seconds without a frame");
+                        break;
+                    }
+                    if !write(&mut socket, socket_id, "ping", Message::Ping(Vec::new().into())).await {
+                        break;
+                    }
                 }
                 if let Some((id, view)) = &connection.view {
-                    Some(match snapshot(&app, view).await {
-                        Ok(data) => json!({"type":"snapshot","subscription":id,"data":data}),
-                        Err(error) => json!({"type":"snapshot.error","subscription":id,"code":error.1,"message":error.2}),
-                    })
+                    match view.refresh(snapshot(&app, &view.view, view.mobile)).await {
+                        Ok(data) => {
+                            if snapshot_failure.take().is_some_and(|(failed, ..)| failed == *id) {
+                                log::info!("WebSocket {socket_id} snapshot delivery resumed for subscription {id}");
+                            }
+                            let message = format!(r#"{{"type":"snapshot","subscription":"{id}","data":{data}}}"#);
+                            if !write(&mut socket, socket_id, "snapshot", Message::Text(message.into())).await {
+                                break;
+                            }
+                            None
+                        }
+                        Err(error) => {
+                            let diagnostic = error.diagnostic().to_string();
+                            let failure = (*id, error.1, diagnostic);
+                            if snapshot_failure.as_ref() != Some(&failure) {
+                                log::log!(error.log_level(), "WebSocket {socket_id} snapshot failed for subscription {id} ({}): {}", error.1, failure.2);
+                                snapshot_failure = Some(failure);
+                            }
+                            Some(json!({"type":"snapshot.error","subscription":id,"code":error.1,"message":error.2}))
+                        }
+                    }
                 } else { None }
             }
-            Some(Ok((id, result))) = processes.join_next(), if !processes.is_empty() => {
-                Some(reply(id, result))
+            Some(result) = processes.join_next(), if !processes.is_empty() => {
+                task_reply(socket_id, "process query", result)
             }
-            Some(Ok((id, result))) = history.join_next(), if !history.is_empty() => {
-                Some(reply(id, result))
+            Some(chunk) = chunks.recv() => Some(chunk),
+            Some(result) = history.join_next(), if !history.is_empty() => {
+                // Deliver queued chunks before the reply closes the request on the client.
+                while let Ok(chunk) = chunks.try_recv() {
+                    if !write(&mut socket, socket_id, "history chunk", Message::Text(chunk.to_string().into())).await {
+                        break 'connection;
+                    }
+                }
+                task_reply(socket_id, "chart history", result)
             }
-            Some(Ok((id, result))) = prunes.join_next(), if !prunes.is_empty() => {
-                Some(reply(id, result))
+            Some(result) = prunes.join_next(), if !prunes.is_empty() => {
+                task_reply(socket_id, "Docker prune", result)
             }
             Some(event) = events.recv() => {
-                if event["type"] == "log.end"
-                    && let Some(id) = event["stream"].as_str().and_then(|id| Uuid::parse_str(id).ok())
-                {
-                    connection.logs.retain(|log| log.stream != id);
-                }
+                connection.subscriptions.receive(&event);
                 Some(event)
             }
             message = socket.recv() => {
@@ -374,28 +337,51 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
                 }
                 budget -= 1;
                 match message {
-                    Some(Ok(Message::Text(text))) => Some(match serde_json::from_str::<Request>(&text) {
-                        Ok(request) => {
+                    Some(Ok(Message::Text(text))) => Some(match decode_command(socket_id, &text) {
+                        Some(request) => {
                             let id = request.id;
                             let command = CommandLog {
                                 id,
-                                name: request.command.name(),
+                                socket_id,
+                                name: match &request.command {
+                                    Operation::Monitoring(command) => command.name(),
+                                    Operation::Local(command) => command.name(),
+                                },
                                 started: Instant::now(),
                             };
                             match authorize().await {
                                 Ok(Some(name)) => {
-                                    if let Command::ChartHistory { agent, range, probe } = request.command {
-                                        if history.is_empty() {
+                                    if let Operation::Monitoring(Command::ChartHistory(query)) = request.command {
+                                        let fields = connection.chart_fields(query.chart.is_some());
+                                        let limit = if query.chart.is_some() {
+                                            app.gateway.history_concurrency(query.agent, fields)
+                                        } else {
+                                            1
+                                        };
+                                        if history.is_empty() || (parallel_history && history.len() < limit) {
+                                            parallel_history = limit > 1;
                                             let app = app.clone();
+                                            let progress = query.progress.then(|| HistoryProgress::new(id, history_chunks.clone()));
                                             history.spawn(async move {
-                                                let result = charts::history(&app, agent, range, probe).await;
+                                                let result = charts::history(&app, query, fields, progress).await;
                                                 command.log(result.as_ref().err());
                                                 (id, result)
                                             });
                                             continue;
                                         }
                                         command_reply(command, Err(Problem::LIMITED))
-                                    } else if let Command::HostProcesses { agent, sort, page, refresh } = request.command {
+                                    } else if let Operation::Monitoring(Command::ActivityHistory { agent, query }) = request.command {
+                                        if processes.is_empty() {
+                                            let app = app.clone();
+                                            processes.spawn(async move {
+                                                let result = crate::gateway::processes::activity(&app, agent, query).await;
+                                                command.log(result.as_ref().err());
+                                                (id, result)
+                                            });
+                                            continue;
+                                        }
+                                        command_reply(command, Err(Problem::LIMITED))
+                                    } else if let Operation::Monitoring(Command::HostProcesses { agent, sort, page, refresh }) = request.command {
                                         if processes.is_empty() {
                                             let app = app.clone();
                                             processes.spawn(async move {
@@ -406,7 +392,7 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
                                             continue;
                                         }
                                         command_reply(command, Err(Problem::LIMITED))
-                                    } else if let Command::PruneDocker { agent, options } = request.command {
+                                    } else if let Operation::Monitoring(Command::PruneDocker { agent, options }) = request.command {
                                         if prunes.is_empty() {
                                             let app = app.clone();
                                             prunes.spawn(async move {
@@ -424,19 +410,16 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
                                 operator => {
                                     let problem = operator.err().unwrap_or(Problem::UNAUTHORIZED);
                                     command.log(Some(&problem));
-                                    let _ = write(&mut socket, Message::Close(Some(CloseFrame { code:4401, reason:"Session expired".into() }))).await;
+                                    write(&mut socket, socket_id, "close frame", Message::Close(Some(CloseFrame { code:4401, reason:"Session expired".into() }))).await;
                                     break;
                                 }
                             }
                         }
-                        Err(_) => {
-                            log::debug!("WebSocket {socket_id} received an invalid command");
-                            json!({"type":"error","code":"invalid_request","message":"Expected a request with a UUID and a valid operation."})
-                        }
+                        None => commands::invalid_request(),
                     }),
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => None,
-                    Some(Err(_)) => {
-                        log::debug!("WebSocket {socket_id} read failed");
+                    Some(Err(error)) => {
+                        log::warn!("WebSocket {socket_id} read failed: {}", logging::cause(&error));
                         break;
                     }
                     _ => break,
@@ -444,43 +427,51 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32]) {
             },
         };
         if let Some(event) = event
-            && write(&mut socket, Message::Text(event.to_string().into()))
-                .await
-                .is_err()
+            && !write(
+                &mut socket,
+                socket_id,
+                "event",
+                Message::Text(event.to_string().into()),
+            )
+            .await
         {
-            log::debug!("WebSocket {socket_id} write failed or timed out");
             break;
         }
     }
-    // A pending history request removes its correlation from the gateway on completion.
-    history.detach_all();
     prunes.detach_all();
-    for log in connection.logs {
-        app.gateway.close_logs(log.agent, log.stream);
-    }
+    drop(connection);
     log::debug!("WebSocket {socket_id} closed");
 }
 
 impl CommandLog {
     fn log(&self, problem: Option<&Problem>) {
-        let Self { id, name, started } = self;
-        let elapsed = started.elapsed().as_millis();
-        if let Some(problem) = problem {
-            let level = if problem.0.is_server_error() {
-                log::Level::Error
-            } else {
-                log::Level::Warn
-            };
-            log::log!(
-                level,
-                "WebSocket {name} {id} failed ({}) in {elapsed} ms",
-                problem.1
-            );
-        } else if *name == "operation_status" {
-            log::debug!("WebSocket {name} {id} completed in {elapsed} ms");
-        } else {
-            log::info!("WebSocket {name} {id} completed in {elapsed} ms");
+        let Self {
+            id,
+            socket_id,
+            name,
+            started,
+        } = self;
+        let polling = matches!(
+            *name,
+            "host_processes" | "operation_status" | "chart_history"
+        );
+        let Some(problem) = problem else {
+            if !polling {
+                let elapsed = started.elapsed().as_millis();
+                log::info!("WebSocket {name} {id} completed in {elapsed} ms");
+            }
+            return;
+        };
+        if *name == "chart_history" && matches!(problem.1, "history_busy" | "rate_limited") {
+            return;
         }
+        let elapsed = started.elapsed().as_millis();
+        log::log!(
+            problem.log_level(),
+            "WebSocket {socket_id} command {name} ({id}) failed ({}) in {elapsed} ms: {}",
+            problem.1,
+            problem.diagnostic()
+        );
     }
 }
 
@@ -490,17 +481,63 @@ fn command_reply(command: CommandLog, result: Result<Value, Problem>) -> Value {
 }
 
 fn reply(id: Uuid, result: Result<Value, Problem>) -> Value {
+    commands::reply(id, result.map_err(|error| (error.1, error.2)))
+}
+
+fn task_reply(
+    socket_id: Uuid,
+    task: &str,
+    result: Result<(Uuid, Result<Value, Problem>), tokio::task::JoinError>,
+) -> Option<Value> {
     match result {
-        Ok(data) => json!({"type":"reply","id":id,"ok":true,"data":data}),
-        Err(error) => json!({"type":"reply","id":id,"ok":false,"code":error.1,"message":error.2}),
+        Ok((id, result)) => Some(reply(id, result)),
+        Err(error) => {
+            log::error!("WebSocket {socket_id} {task} task failed: {error}");
+            None
+        }
     }
 }
 
-async fn write(socket: &mut WebSocket, message: Message) -> Result<(), ()> {
-    tokio::time::timeout(Duration::from_secs(3), socket.send(message))
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())
+fn decode_command(socket_id: Uuid, text: &str) -> Option<Request> {
+    match serde_json::from_str::<Request>(text) {
+        Ok(request)
+            if matches!(
+                request.command,
+                Operation::Monitoring(Command::Subscribe { view: View::Plans })
+            ) =>
+        {
+            log::warn!("WebSocket {socket_id} rejected the hosted plans subscription");
+            None
+        }
+        Ok(request) => Some(request),
+        Err(error) => {
+            // A Serde message can quote fields or values from the request.
+            log::warn!(
+                "WebSocket {socket_id} rejected an invalid command ({:?} at line {}, column {})",
+                error.classify(),
+                error.line(),
+                error.column()
+            );
+            None
+        }
+    }
+}
+
+async fn write(socket: &mut WebSocket, socket_id: Uuid, frame: &str, message: Message) -> bool {
+    match tokio::time::timeout(Duration::from_secs(3), socket.send(message)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            log::warn!(
+                "WebSocket {socket_id} could not send {frame}: {}",
+                logging::cause(&error)
+            );
+            false
+        }
+        Err(error) => {
+            log::warn!("WebSocket {socket_id} could not send {frame} within 3 seconds: {error}");
+            false
+        }
+    }
 }
 
 async fn execute(
@@ -509,19 +546,42 @@ async fn execute(
     connection: &mut Connection,
     request: Request,
 ) -> Result<Value, Problem> {
-    match request.command {
+    let command = match request.command {
+        Operation::Monitoring(command) => command,
+        Operation::Local(command) => {
+            return match command {
+                LocalCommand::AuditLog { filters } => audit::list(&app.db, filters).await,
+                LocalCommand::SaveGeneral { settings } => {
+                    settings::save_general(app, actor, settings).await
+                }
+                LocalCommand::SaveServerUrl { url } => {
+                    enrollment::save_server_url(app, actor, &url).await
+                }
+            };
+        }
+    };
+    match command {
         Command::Subscribe { view } => {
             let entering_alerts = matches!(&view, View::Alerts { .. })
-                && !matches!(&connection.view, Some((_, View::Alerts { .. })));
+                && !connection
+                    .view
+                    .as_ref()
+                    .is_some_and(|(_, old)| matches!(&old.view, View::Alerts { .. }));
             connection.view = None;
-            let mut data = snapshot(app, &view).await?;
+            let mobile = connection.mobile && Fields::for_mobile_view(Some(&view)) != Fields::Full;
+            let mut data = snapshot(app, &view, mobile).await?;
             if entering_alerts {
                 alerts::mark_seen(&app.db, data["latest_alert_id"].as_i64()).await?;
                 data["unread_alerts"] = json!(0);
             }
-            connection.view = Some((request.id, view));
+            if mobile {
+                data[HISTORY_PROGRESS_CAPABILITY] = json!(true);
+                data[HISTORY_SERIES_CAPABILITY] = json!(true);
+            }
+            connection.view = Some((request.id, app.live_snapshots.subscribe(view, mobile)));
             Ok(data)
         }
+        Command::WidgetSnapshot => widget_snapshot::read(app).await,
         Command::AlertNotifications {
             after,
             agent,
@@ -549,18 +609,22 @@ async fn execute(
         Command::SaveDockerFavorite { agent, favorite } => {
             settings::save_docker_favorite(&app.db, actor, agent, favorite).await
         }
-        Command::ChartHistory {
-            agent,
-            range,
-            probe,
-        } => charts::history(app, agent, range, probe).await,
+        Command::ChartHistory(query) => {
+            let fields = connection.chart_fields(query.chart.is_some());
+            charts::history(app, query, fields, None).await
+        }
+        Command::ActivityHistory { agent, query } => {
+            crate::gateway::processes::activity(app, agent, query).await
+        }
         Command::HostProcesses {
             agent,
             sort,
             page,
             refresh,
         } => crate::gateway::processes::list(app, agent, sort, page, refresh).await,
-        Command::DockerInventory { agent, kind } => docker::inventory(app, agent, kind).await,
+        Command::DockerInventory { agent, kind } => {
+            docker::inventory(app, agent, kind, connection.mobile).await
+        }
         Command::PruneDocker { agent, options } => {
             prune::run(app, actor, agent, request.id, options).await
         }
@@ -614,39 +678,34 @@ async fn execute(
         Command::RemoveProbe { probe } => monitor::remove(&app.db, actor, probe).await,
         Command::AlertSettings => Ok(json!(alerts::settings(&app.db).await?)),
         Command::SaveAlertSettings { settings } => alerts::save(&app.db, actor, settings).await,
-        Command::AuditLog { filters } => audit::list(&app.db, filters).await,
         Command::TimeZones => Ok(json!(settings::time_zones().collect::<Vec<_>>())),
-        Command::SaveGeneral { settings } => settings::save_general(app, actor, settings).await,
         Command::SaveAutoUpdates { agent, settings } => {
             settings::save_auto_updates(app, actor, agent, settings).await
         }
-        Command::SaveServerUrl { url } => enrollment::save_server_url(app, actor, &url).await,
         Command::OpenLogs {
             agent,
             container,
             stream,
         } => {
-            if connection.logs.len() >= 2 || connection.logs.iter().any(|log| log.matches(stream)) {
-                return Err(Problem::LIMITED);
+            let mut target = None;
+            let value = connection
+                .subscriptions
+                .open_log(agent, &container, stream, async {
+                    target = Some(operations::target(app, &app.db, agent, &container).await?);
+                    Ok::<_, Problem>(())
+                })
+                .await?;
+            if let Some((server, container)) = target {
+                log::info!(
+                    "Operator {:?} opened Docker logs for container {container} on server {server} (stream {})",
+                    actor.name,
+                    value["stream"]
+                );
             }
-            operations::target(app, &app.db, agent, &container).await?;
-            let stream_id = Uuid::new_v4();
-            // The server chooses the actual stream ID to isolate logs between sockets.
-            app.gateway
-                .open_logs(agent, stream_id, container, connection.events.clone())?;
-            connection.logs.push(LogSubscription {
-                agent,
-                stream: stream_id,
-                requested: stream,
-            });
-            Ok(json!({"stream":stream_id}))
+            Ok(value)
         }
         Command::CloseLogs { stream } => {
-            // The client can cancel before receiving the server-assigned stream ID.
-            if let Some(index) = connection.logs.iter().position(|log| log.matches(stream)) {
-                let log = connection.logs.swap_remove(index);
-                app.gateway.close_logs(log.agent, log.stream);
-            }
+            connection.subscriptions.close_log(stream);
             Ok(Value::Null)
         }
         Command::PullImage { agent, image, tag } => {
@@ -662,6 +721,17 @@ async fn execute(
             .await
         }
         Command::OperationStatus { ids } => operations::operation_status(app, ids).await,
+        Command::WatchOperation { operation } => {
+            connection
+                .subscriptions
+                .watch_operation(operation, operations::watching(app, operation))
+                .await?;
+            Ok(Value::Null)
+        }
+        Command::CloseOperation { operation } => {
+            connection.subscriptions.close_operation(operation);
+            Ok(Value::Null)
+        }
         Command::ContainerAction {
             agent,
             container,

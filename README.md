@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="web/public/brand/logo-dark.png">
-    <img src="web/public/brand/logo-light.png" width="84" height="84" alt="">
+    <img src="web/public/brand/logo-light.png" width="88" height="88" alt="">
   </picture>
 </p>
 
@@ -95,12 +95,12 @@ For an agent on another Linux host, use the installation command from the consol
 
 ## Documentation
 
-| Guide                                  | Covers                                                     |
-| -------------------------------------- | ---------------------------------------------------------- |
-| [Installation](docs/installation.md)   | Agent connections, HTTPS, backups, and upgrades            |
-| [Configuration](docs/configuration.md) | Environment variables, browser origins, and proxy behavior |
-| [Operation](docs/operation.md)         | Metrics, alerts, audit history, and cloud check-ins        |
-| [Development](docs/development.md)     | Source builds and local checks                             |
+| Guide                                  | Covers                                              |
+| -------------------------------------- | --------------------------------------------------- |
+| [Installation](docs/installation.md)   | Agent connections, HTTPS, backups, and upgrades     |
+| [Configuration](docs/configuration.md) | Environment variables, TLS, and proxy behavior      |
+| [Operation](docs/operation.md)         | Metrics, alerts, audit history, and cloud check-ins |
+| [Development](docs/development.md)     | Source builds and local checks                      |
 
 ## Acknowledgments
 

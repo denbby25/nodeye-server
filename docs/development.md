@@ -12,7 +12,7 @@ cd ..
 cargo run --locked
 ```
 
-Open `http://127.0.0.1:4100` to use the console served from `web/dist`. For console development, run `npm run dev` in `web/` and start the server with `NODEYE_SERVER_ORIGIN=http://127.0.0.1:5174`. Open the Vite console on port `5174`. Vite proxies API and WebSocket traffic to port `4100`.
+Open `http://127.0.0.1:4100` to use the console served from `web/dist`. For console development, run `npm run dev` in `web/` and open the Vite console on port `5174`. Vite proxies API and WebSocket traffic to port `4100`.
 
 The repository's `compose.yaml` builds the checkout locally. Run `docker compose up --build -d` from the checkout root to run it in Docker.
 
@@ -22,8 +22,8 @@ Run the Rust checks from the checkout root.
 
 ```sh
 cargo fmt --all --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 ```
 
 Run the console checks from `web/`.
@@ -46,5 +46,23 @@ The layout suite needs a running local server with a configured operator, Chromi
 | `src/gateway/` | Agent sessions, telemetry, and command responses |
 | `src/cloud.rs`, `src/cloud/` | Optional hosted API integration |
 | `migrations/`, `metrics-migrations/` | Versioned SQLite schemas |
-| `proto/` | Agent gRPC contract |
+| `nodeye-monitoring` | Monitoring rules, WebSocket commands, and the agent gRPC contract |
 | `web/` | Vite console bundled into the container image |
+
+## Shared React monitoring workspace
+
+Edit common screens and styles in `web/src/features/monitoring`. The self-hosted console supplies its account, audit, session, and connection code from `web/src/features/console`. The Cloud member console supplies its own integration from `backend/nodeye-api/web/src/features/member`.
+
+From `backend/nodeye-api/web`, `pnpm dev` and `pnpm build` link the local monitoring source into the Cloud app. For a local Cloud Docker build, run `sh web/scripts/sync-monitoring.sh --stage-local` from `backend/nodeye-api` before building. Cloud CI stages the source from the matching `nodeye-server` branch once per build and records the commit SHA in the image label. Land shared changes on `nodeye-server/main` before running a production Cloud pipeline that depends on them.
+
+## Shared monitoring library
+
+CI refreshes [nodeye-monitoring](https://github.com/denbby25/nodeye-monitoring) from its `main` branch before building. Both platform images in a release use the same resolved lockfile. To test library source edits locally, check out `nodeye-monitoring` alongside `nodeye-server`, `nodeye-api`, and `nodeye-agent`. Add this to `.cargo/config.toml` in their common parent, then run the Rust checks from the affected checkouts.
+
+```toml
+paths = ["nodeye-monitoring"]
+```
+
+On a fresh machine, run `cargo fetch --locked` in the backend checkout to populate Cargo's dependency cache.
+
+For a release, run `cargo update --package nodeye-monitoring` after the tested monitoring changes land on its `main` branch. Commit the updated `Cargo.lock` so `cargo build --locked` and local Docker builds use the same revision.

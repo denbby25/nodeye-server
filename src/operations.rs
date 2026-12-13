@@ -1,5 +1,4 @@
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{SqliteExecutor, SqlitePool};
 use uuid::{Uuid, fmt::Hyphenated};
@@ -8,61 +7,48 @@ use crate::{
     App,
     audit::{self, Actor, Module},
     auth::Problem,
+    docker,
+    gateway::Gateway,
+    logging,
     protocol::{self as wire, ContainerAction, ExecuteContainerOperation, server_frame::Payload},
     settings,
 };
 
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Action {
-    Start,
-    Stop,
-    Restart,
-    Recreate,
-    Remove,
-    #[serde(skip)]
-    PullImage(String),
-}
-
-impl Action {
-    fn names(&self) -> (&'static str, ContainerAction) {
-        match self {
-            Self::Start => ("start", ContainerAction::Start),
-            Self::Stop => ("stop", ContainerAction::Stop),
-            Self::Restart => ("restart", ContainerAction::Restart),
-            Self::Recreate => ("recreate", ContainerAction::PullAndRecreateRunning),
-            Self::PullImage(_) => ("pull_image", ContainerAction::PullImage),
-            Self::Remove => ("remove", ContainerAction::Remove),
-        }
-    }
-}
-
-pub(crate) fn exact_docker_id(container: &str) -> bool {
-    container.len() == 64 && container.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
+pub(crate) use nodeye_monitoring::docker::{Action, exact_docker_id};
+use nodeye_monitoring::docker::{operation_description, outcome_state, stream_event};
 
 pub(crate) async fn target<'db>(
     app: &App,
     db: impl SqliteExecutor<'db>,
     agent: Uuid,
     container: &str,
-) -> Result<(), Problem> {
+) -> Result<(String, String), Problem> {
     if !exact_docker_id(container) {
         return Err(Problem::INVALID);
     }
-    let current: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent
-        WHERE id=?1 AND ready AND enabled AND last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-4 seconds'))")
-        .bind(agent.hyphenated()).fetch_one(db).await?;
-    if !current
-        || !app.gateway.inventory(agent).is_some_and(|inventory| {
-            inventory.data["containers"]
-                .as_array()
-                .is_some_and(|containers| containers.iter().any(|item| item["id"] == container))
-        })
-    {
-        return Err(Problem::OFFLINE);
+    let row: Option<(String, bool)> = sqlx::query_as(
+        "SELECT name, enabled AND coalesce(
+        last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z','now','-4 seconds'),false)
+        FROM agent WHERE id=?1 AND ready",
+    )
+    .bind(agent.hyphenated())
+    .fetch_optional(db)
+    .await?;
+    let (server_name, current) = row.ok_or(Problem::OFFLINE)?;
+    let server = logging::resource(agent, Some(&server_name));
+    let container_label = docker::container_label(&app.gateway, agent, container);
+    let present = app.gateway.inventory(agent).is_some_and(|inventory| {
+        inventory.data["containers"]
+            .as_array()
+            .is_some_and(|containers| containers.iter().any(|item| item["id"] == container))
+    });
+    if !current || !present {
+        return Err(Problem::OFFLINE.with_cause(
+            format!("Check container {container_label} on server {server}"),
+            "Server or live Docker inventory is unavailable for the requested container",
+        ));
     }
-    Ok(())
+    Ok((server, container_label))
 }
 
 pub(crate) enum OperationActor<'a> {
@@ -99,7 +85,7 @@ pub(crate) async fn operation(
         {
             return Ok(json!({"id":id}));
         }
-        return Err(Problem(
+        return Err(Problem::new(
             axum::http::StatusCode::CONFLICT,
             "request_conflict",
             "This request ID was used for another operation.",
@@ -121,12 +107,21 @@ pub(crate) async fn operation(
             ("Automatic updates", None)
         }
     };
-    target(app, &mut *tx, agent, &container).await?;
+    let (server, container_label) = target(app, &mut *tx, agent, &container).await?;
+    if app.gateway.inventory(agent).is_some_and(|inventory| {
+        nodeye_monitoring::docker::protects_agent(action, &inventory.data, &container)
+    }) {
+        return Err(Problem::new(
+            axum::http::StatusCode::FORBIDDEN,
+            "protected_agent",
+            "Nodeye agent containers cannot be stopped or removed.",
+        ));
+    }
     if !app.gateway.controls(agent) {
         return Err(Problem::FORBIDDEN);
     }
     if action == ContainerAction::Remove && !app.gateway.remove_containers(agent) {
-        return Err(Problem(
+        return Err(Problem::new(
             axum::http::StatusCode::CONFLICT,
             "agent_upgrade_required",
             "Update the agent to remove containers.",
@@ -134,11 +129,11 @@ pub(crate) async fn operation(
     }
     if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM container_operation WHERE agent_id=?1 AND docker_id=?2 AND state='pending')")
         .bind(agent.hyphenated()).bind(&container).fetch_one(&mut *tx).await? {
-        return Err(Problem(axum::http::StatusCode::CONFLICT, "operation_pending", "Wait for the current action to complete."));
+        return Err(Problem::new(axum::http::StatusCode::CONFLICT, "operation_pending", "Wait for the current action to complete."));
     }
     let lifetime = if action == ContainerAction::PullAndRecreateRunning {
         if !app.gateway.recreate(agent) {
-            return Err(Problem(
+            return Err(Problem::new(
                 axum::http::StatusCode::CONFLICT,
                 "agent_upgrade_required",
                 "Update the agent to recreate containers.",
@@ -177,14 +172,17 @@ pub(crate) async fn operation(
             nanos: deadline.timestamp_subsec_nanos() as i32,
         }),
     };
-    if app.gateway.send(agent, Payload::Execute(command)).is_err() {
+    if let Err(error) = app.gateway.send(agent, Payload::Execute(command)) {
+        log::warn!(
+            "Could not dispatch Docker operation {id} ({name}) by {actor:?} for container {container_label} on server {server}: {}",
+            error.2
+        );
         sqlx::query("UPDATE container_operation SET state='rejected',message='Agent disconnected before dispatch' WHERE id=?1")
             .bind(id.hyphenated()).execute(&app.db).await?;
-        log::warn!("Could not dispatch Docker operation {id} ({name}) to agent {agent}");
-        return Err(Problem::OFFLINE);
+        return Err(error.into());
     }
     log::info!(
-        "Dispatched Docker operation {id} ({name}, automatic: {automatic}) to agent {agent}"
+        "Dispatched Docker operation {id} ({name}) by {actor:?} for container {container_label} on server {server}"
     );
     Ok(json!({"id":id}))
 }
@@ -211,29 +209,53 @@ pub(crate) async fn operation_status(app: &App, ids: Vec<Uuid>) -> Result<Value,
     if ids.len() > 24 {
         return Err(Problem::INVALID);
     }
-    let statuses: Vec<Value> = sqlx::query_scalar(
-        "SELECT json_object('id',o.id,'state',o.state,'progress',o.progress,'message',o.message,
-            'confirmed',json(iif(o.state='succeeded' AND live.key IS NOT NULL
-                AND a.last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-4 seconds')
-                AND CASE WHEN o.action='pull_image' THEN true WHEN o.action='stop' THEN NOT EXISTS (
-                    SELECT 1 FROM json_each(live.value) c WHERE c.value->>'id'=o.docker_id
-                        AND c.value->>'state' IN ('running','paused','restarting','starting')
-                ) WHEN o.action='remove' THEN NOT EXISTS (
-                    SELECT 1 FROM json_each(live.value) c WHERE c.value->>'id'=o.docker_id
-                ) ELSE EXISTS (
-                    SELECT 1 FROM json_each(live.value) c
-                    WHERE c.value->>'id'=coalesce(o.replacement_id,o.docker_id) AND (o.automatic OR c.value->>'state'='running')
-                ) END, 'true','false')))
+    let mut statuses: Vec<(Value, Hyphenated, String, String, bool, bool)> = sqlx::query_as(
+        "SELECT json_object('id',o.id,'state',o.state,'progress',o.progress,'message',o.message),
+            o.agent_id,o.action,
+            CASE WHEN o.action IN ('stop','remove') THEN o.docker_id ELSE coalesce(o.replacement_id,o.docker_id) END,
+            o.automatic,
+            coalesce(a.last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z','now','-4 seconds'),false)
          FROM container_operation o JOIN agent a ON a.id=o.agent_id
-         LEFT JOIN json_each(?2) live ON live.key=a.id
-         WHERE a.ready AND o.id IN (SELECT value FROM json_each(?1))"
-    ).bind(json!(ids)).bind(app.gateway.container_lists(None)).fetch_all(&app.db).await?;
-    Ok(json!(statuses))
+         WHERE a.ready AND o.id IN (SELECT value FROM json_each(?1))",
+    )
+    .bind(json!(ids))
+    .fetch_all(&app.db)
+    .await?;
+    for (status, agent, action, container, automatic, fresh) in &mut statuses {
+        let confirmed = *fresh
+            && status["state"] == "succeeded"
+            && app
+                .gateway
+                .inventory(agent.into_uuid())
+                .is_some_and(|inventory| {
+                    let items = inventory.data["containers"]
+                        .as_array()
+                        .map_or(&[][..], Vec::as_slice);
+                    let mut matching = items.iter().filter(|item| item["id"] == container.as_str());
+                    match action.as_str() {
+                        "pull_image" => true,
+                        "stop" => !matching.any(|item| {
+                            matches!(
+                                item["state"].as_str(),
+                                Some("running" | "paused" | "restarting" | "starting")
+                            )
+                        }),
+                        "remove" => matching.next().is_none(),
+                        _ => matching.any(|item| *automatic || item["state"] == "running"),
+                    }
+                });
+        status["confirmed"] = json!(confirmed);
+    }
+    Ok(Value::Array(
+        statuses.into_iter().map(|(status, ..)| status).collect(),
+    ))
 }
 
 pub(crate) async fn record_result(
     db: &SqlitePool,
+    gateway: &Gateway,
     agent: Uuid,
+    server: &str,
     value: wire::ContainerOperationEvent,
 ) -> Result<(), sqlx::Error> {
     use wire::container_operation_event::Event;
@@ -242,8 +264,14 @@ pub(crate) async fn record_result(
         value.event,
         i64::try_from(value.sequence),
     ) else {
+        log::warn!(
+            "Server {server} sent a Docker operation event with an invalid ID, sequence, or missing event"
+        );
         return Ok(());
     };
+    if let Some(stream) = stream_event(&event) {
+        gateway.record_operation(id, value.sequence, stream);
+    }
     match event {
         Event::Progress(progress) => {
             sqlx::query(
@@ -258,12 +286,7 @@ pub(crate) async fn record_result(
             .await?;
         }
         Event::Result(result) => {
-            let state = match wire::OperationOutcome::try_from(result.outcome).unwrap_or_default() {
-                wire::OperationOutcome::Succeeded => "succeeded",
-                wire::OperationOutcome::Rejected => "rejected",
-                wire::OperationOutcome::Failed => "failed",
-                _ => "unknown",
-            };
+            let state = outcome_state(result.outcome);
             let replacement = result
                 .replacement_docker_id
                 .filter(|id| exact_docker_id(id));
@@ -279,6 +302,7 @@ pub(crate) async fn record_result(
             .bind(
                 result
                     .error
+                    .as_ref()
                     .map(|error| error.message.chars().take(512).collect::<String>()),
             )
             .bind(replacement)
@@ -287,14 +311,7 @@ pub(crate) async fn record_result(
             if let Some((actor, action, target, false, ip)) =
                 updated.as_ref().filter(|_| state == "succeeded")
             {
-                let description = match action.as_str() {
-                    "start" => "Started container",
-                    "stop" => "Stopped container",
-                    "restart" => "Restarted container",
-                    "remove" => "Removed container",
-                    "pull_image" => "Pulled Docker image",
-                    _ => "Recreated container",
-                };
+                let description = operation_description(action.as_str());
                 let actor = Actor {
                     name: actor,
                     ip_address: ip.as_deref().and_then(|value| value.parse().ok()),
@@ -302,19 +319,47 @@ pub(crate) async fn record_result(
                 audit::record(&mut tx, actor, Module::Docker, description, target).await?;
             }
             tx.commit().await?;
-            if let Some((_, action, _, automatic, _)) = updated {
-                let level = if state == "succeeded" {
-                    log::Level::Info
+            if let Some((actor, action, target, _, _)) = updated {
+                let container = docker::container_label(gateway, agent, &target);
+                if state == "succeeded" {
+                    log::info!(
+                        "Docker operation {id} ({action}) by {actor:?} for container {container} on server {server} completed"
+                    );
                 } else {
-                    log::Level::Warn
-                };
-                log::log!(
-                    level,
-                    "Docker operation {id} ({action}, automatic: {automatic}) on agent {agent}: {state}"
-                );
+                    let reason = result
+                        .error
+                        .as_ref()
+                        .map(crate::logging::docker_error)
+                        .unwrap_or_else(|| {
+                            format!(
+                                "Agent reported outcome {} without error details",
+                                result.outcome
+                            )
+                        });
+                    log::warn!(
+                        "Docker operation {id} ({action}) by {actor:?} for container {container} on server {server} {state}: {reason}"
+                    );
+                }
             }
         }
         Event::Output(_) => {}
     }
     Ok(())
+}
+
+pub(crate) async fn watching(app: &App, id: Uuid) -> Result<(), Problem> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM container_operation WHERE id=?1)")
+            .bind(id.hyphenated())
+            .fetch_one(&app.db)
+            .await?;
+    if exists {
+        Ok(())
+    } else {
+        Err(Problem::new(
+            axum::http::StatusCode::NOT_FOUND,
+            "operation_not_found",
+            "The operation could not be found.",
+        ))
+    }
 }

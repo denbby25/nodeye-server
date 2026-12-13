@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -18,7 +18,6 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
-use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -29,47 +28,83 @@ use crate::{
     App,
     audit::{self, Actor, Module},
     client_ip,
+    logging::{self, Failure},
+    settings,
+    web::LoggedJson,
 };
 
-#[derive(Debug)]
-pub struct Problem(pub StatusCode, pub &'static str, pub &'static str);
+#[derive(Clone, Debug)]
+pub struct Problem(
+    pub StatusCode,
+    pub &'static str,
+    pub &'static str,
+    Option<Arc<Failure>>,
+);
 
 impl Problem {
-    pub const INVALID: Self = Self(
+    pub const INVALID: Self = Self::new(
         StatusCode::BAD_REQUEST,
         "invalid_request",
         "Check the request fields.",
     );
-    pub const UNAUTHORIZED: Self = Self(
+    pub const UNAUTHORIZED: Self = Self::new(
         StatusCode::UNAUTHORIZED,
         "unauthorized",
         "Sign in to continue.",
     );
-    pub const FORBIDDEN: Self = Self(
+    pub const FORBIDDEN: Self = Self::new(
         StatusCode::FORBIDDEN,
         "forbidden",
         "This request is not allowed.",
     );
-    pub const MISSING: Self = Self(
+    pub const MISSING: Self = Self::new(
         StatusCode::NOT_FOUND,
         "not_found",
         "This resource no longer exists.",
     );
-    pub const LIMITED: Self = Self(
+    pub const LIMITED: Self = Self::new(
         StatusCode::TOO_MANY_REQUESTS,
         "rate_limited",
         "Too many requests. Try again shortly.",
     );
-    pub const UNAVAILABLE: Self = Self(
+    pub const UNAVAILABLE: Self = Self::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "unavailable",
         "The service is temporarily unavailable.",
     );
-    pub const OFFLINE: Self = Self(
+    pub const OFFLINE: Self = Self::new(
         StatusCode::CONFLICT,
         "agent_offline",
         "The agent is offline or busy.",
     );
+
+    pub(crate) const fn new(status: StatusCode, code: &'static str, message: &'static str) -> Self {
+        Self(status, code, message, None)
+    }
+
+    pub(crate) fn with_cause(
+        mut self,
+        action: impl Into<String>,
+        error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
+        self.3 = Some(Arc::new(Failure::new(action, error)));
+        self
+    }
+
+    pub(crate) fn diagnostic(&self) -> std::borrow::Cow<'static, str> {
+        match self.3.as_deref() {
+            Some(error) => logging::cause(error).to_string().into(),
+            None => self.2.into(),
+        }
+    }
+
+    pub(crate) fn log_level(&self) -> log::Level {
+        if self.0.is_server_error() {
+            log::Level::Error
+        } else {
+            log::Level::Warn
+        }
+    }
 }
 
 impl IntoResponse for Problem {
@@ -81,20 +116,14 @@ impl IntoResponse for Problem {
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
         }
+        response.extensions_mut().insert(self);
         response
     }
 }
 
 impl From<sqlx::Error> for Problem {
     fn from(error: sqlx::Error) -> Self {
-        log::error!(
-            "Database operation failed: {}",
-            error
-                .as_database_error()
-                .and_then(|error| error.code())
-                .unwrap_or_default()
-        );
-        Self::UNAVAILABLE
+        Self::UNAVAILABLE.with_cause("SQLite operation failed", error)
     }
 }
 
@@ -172,6 +201,12 @@ struct DisplayName {
     name: String,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AccountTimeZone {
+    time_zone: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChangePassword {
@@ -186,6 +221,10 @@ pub fn routes() -> Router<App> {
         .route("/api/v1/setup", axum::routing::post(setup))
         .route("/api/v1/account", patch(update_name))
         .route("/api/v1/account/password", put(update_password))
+        .route(
+            "/api/v1/account/time-zone",
+            get(account_time_zone).put(update_time_zone),
+        )
         .layer(DefaultBodyLimit::max(4096))
 }
 
@@ -204,9 +243,7 @@ pub fn valid_secret(secret: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-pub fn valid_name(name: &str) -> bool {
-    !name.trim().is_empty() && name.chars().count() <= 80 && !name.chars().any(char::is_control)
-}
+pub use nodeye_monitoring::enrollment::valid_name;
 
 fn valid_password(password: &str) -> bool {
     password.len() <= 256
@@ -217,7 +254,7 @@ fn valid_password(password: &str) -> bool {
 
 fn validate_name(name: &str) -> Result<(), Problem> {
     if !valid_name(name) {
-        return Err(Problem(
+        return Err(Problem::new(
             StatusCode::BAD_REQUEST,
             "invalid_name",
             "Enter your name using 1 to 80 characters.",
@@ -228,14 +265,14 @@ fn validate_name(name: &str) -> Result<(), Problem> {
 
 fn validate_new_password(password: &str, repeat_password: &str) -> Result<(), Problem> {
     if !valid_password(password) {
-        return Err(Problem(
+        return Err(Problem::new(
             StatusCode::BAD_REQUEST,
             "invalid_password",
             "Use at least eight characters, including an uppercase letter and a number, and at most 256 bytes.",
         ));
     }
     if password != repeat_password {
-        return Err(Problem(
+        return Err(Problem::new(
             StatusCode::BAD_REQUEST,
             "password_mismatch",
             "Passwords do not match.",
@@ -248,131 +285,19 @@ fn hash_password(password: &str) -> Result<String, Problem> {
     Argon2::default()
         .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
         .map(|hash| hash.to_string())
-        .map_err(|_| Problem::UNAVAILABLE)
+        .map_err(|error| Problem::UNAVAILABLE.with_cause("Could not hash operator password", error))
 }
 
-fn verify_password(password: &str, hash: &str) -> bool {
-    PasswordHash::new(hash).is_ok_and(|hash| {
-        Argon2::default()
-            .verify_password(password.as_bytes(), &hash)
-            .is_ok()
-    })
-}
-
-fn origin_allowed(expected: &str, headers: &HeaderMap, allow_redacted_origin: bool) -> bool {
-    let fetch_site = headers.get("sec-fetch-site").map(HeaderValue::as_bytes);
-    match headers.get(header::ORIGIN).map(HeaderValue::as_bytes) {
-        // An exact origin directly identifies the document, even in browsers that
-        // classify an embedded window's requests as cross-site.
-        Some(origin) if origin == expected.as_bytes() => true,
-        // A browser can redact a POST's origin under its referrer policy.
-        Some(b"null") => allow_redacted_origin && fetch_site == Some(b"same-origin"),
-        Some(_) => false,
-        None => matches!(fetch_site, None | Some(b"same-origin" | b"none")),
-    }
-}
-
-fn untrusted_origin() -> Problem {
-    Problem(
-        StatusCode::FORBIDDEN,
-        "untrusted_origin",
-        "This browser request could not be verified. Reload the dashboard before trying again.",
-    )
-}
-
-const PROOF_LIFETIME_SECONDS: i64 = 300;
-const PROOF_PAYLOAD_SIZE: usize = 24;
-
-fn proof_mac(key: &[u8; 32], payload: &[u8], session: Option<&[u8; 32]>) -> Hmac<Sha256> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("fixed-size HMAC key");
-    mac.update(payload);
-    if let Some(session) = session {
-        mac.update(session);
-    }
-    mac
-}
-
-fn issue_proof(key: &[u8; 32], session: Option<&[u8; 32]>, now: i64) -> String {
-    let mut signed = Vec::with_capacity(PROOF_PAYLOAD_SIZE + 32);
-    signed.extend_from_slice(&now.to_be_bytes());
-    signed.extend_from_slice(&rand::random::<[u8; 16]>());
-    let mac = proof_mac(key, &signed, session).finalize().into_bytes();
-    signed.extend_from_slice(&mac);
-    URL_SAFE_NO_PAD.encode(signed)
-}
-
-fn valid_proof(key: &[u8; 32], proof: &str, session: Option<&[u8; 32]>, now: i64) -> bool {
-    if proof.len() != 75 {
-        return false;
-    }
-    let Ok(signed) = URL_SAFE_NO_PAD.decode(proof) else {
-        return false;
+fn verify_password(password: &str, hash: &str) -> Result<bool, Problem> {
+    let unavailable = |error| {
+        Problem::UNAVAILABLE.with_cause("Could not verify the stored operator password hash", error)
     };
-    let Some((payload, signature)) = signed.split_at_checked(PROOF_PAYLOAD_SIZE) else {
-        return false;
-    };
-    let Ok(issued_at) = payload[..8].try_into() else {
-        return false;
-    };
-    now.checked_sub(i64::from_be_bytes(issued_at))
-        .is_some_and(|age| (0..=PROOF_LIFETIME_SECONDS).contains(&age))
-        && proof_mac(key, payload, session)
-            .verify_slice(signature)
-            .is_ok()
-}
-
-pub fn guard_socket(app: &App, headers: &HeaderMap, session: &[u8; 32]) -> Result<(), Problem> {
-    let expected = app.config.origin.origin().ascii_serialization();
-    let browser_proof = headers
-        .get_all(header::SEC_WEBSOCKET_PROTOCOL)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .find_map(|value| value.trim().strip_prefix("proof."));
-    if origin_allowed(&expected, headers, false)
-        || app.config.browser_origin_wildcard
-            && browser_proof.is_some_and(|proof| {
-                valid_proof(
-                    &app.browser_proof_key,
-                    proof,
-                    Some(session),
-                    Utc::now().timestamp(),
-                )
-            })
-    {
-        return Ok(());
+    let hash = PasswordHash::new(hash).map_err(unavailable)?;
+    match Argon2::default().verify_password(password.as_bytes(), &hash) {
+        Ok(()) => Ok(true),
+        Err(argon2::password_hash::Error::Password) => Ok(false),
+        Err(error) => Err(unavailable(error)),
     }
-    Err(untrusted_origin())
-}
-
-fn browser_client(headers: &HeaderMap) -> bool {
-    headers
-        .get("x-nodeye-client")
-        .is_some_and(|value| value == "v1")
-}
-
-pub(crate) fn guard_write(app: &App, headers: &HeaderMap) -> Result<(), Problem> {
-    if !browser_client(headers) {
-        return Err(Problem::FORBIDDEN);
-    }
-    let expected = app.config.origin.origin().ascii_serialization();
-    let browser_proof = headers
-        .get("x-nodeye-request-proof")
-        .and_then(|value| value.to_str().ok());
-    if origin_allowed(&expected, headers, true)
-        || app.config.browser_origin_wildcard
-            && browser_proof.is_some_and(|proof| {
-                valid_proof(
-                    &app.browser_proof_key,
-                    proof,
-                    credential(app, headers).as_ref(),
-                    Utc::now().timestamp(),
-                )
-            })
-    {
-        return Ok(());
-    }
-    Err(untrusted_origin())
 }
 
 fn cookie_name(app: &App) -> &'static str {
@@ -436,20 +361,9 @@ async fn status(
         Some(token) => operator(&app.db, token).await?,
         None => None,
     };
-    // The custom header forces a cross-origin browser to preflight this request.
-    // The API does not opt in to CORS, so another site cannot read the proof.
-    let request_proof =
-        (app.config.browser_origin_wildcard && browser_client(&headers)).then(|| {
-            issue_proof(
-                &app.browser_proof_key,
-                credential.as_ref(),
-                Utc::now().timestamp(),
-            )
-        });
     Ok(Json(json!({
         "setup_required": setup_required,
         "session": session,
-        "request_proof": request_proof,
     })))
 }
 
@@ -457,15 +371,14 @@ async fn setup(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(input): Json<Setup>,
+    LoggedJson(input): LoggedJson<Setup>,
 ) -> Result<Response, Problem> {
-    guard_write(&app, &headers)?;
     let ip = client_ip::resolve(peer.ip(), &headers, &app.config.cloudflare_ranges);
     if !app.auth_limits.allow(ip) {
         return Err(Problem::LIMITED);
     }
     if configured(&app.db).await? {
-        return Err(Problem(
+        return Err(Problem::new(
             StatusCode::CONFLICT,
             "already_configured",
             "Setup has already been completed.",
@@ -483,14 +396,14 @@ async fn setup(
         hash_password(&input.password)
     })
     .await
-    .map_err(|_| Problem::UNAVAILABLE)??;
+    .map_err(|error| Problem::UNAVAILABLE.with_cause("Password setup task failed", error))??;
     let name = input.name.trim();
     let id = Uuid::new_v4();
     let mut tx = app.db.begin().await?;
     let response = sqlx::query("INSERT INTO local_instance (id, name, password_hash) VALUES (?1,?2,?3) ON CONFLICT (singleton) DO NOTHING")
         .bind(id.hyphenated()).bind(name).bind(hash).execute(&mut *tx).await?;
     if response.rows_affected() != 1 {
-        return Err(Problem(
+        return Err(Problem::new(
             StatusCode::CONFLICT,
             "already_configured",
             "Setup has already been completed.",
@@ -504,9 +417,9 @@ async fn setup(
         &id.to_string(),
     )
     .await?;
-    let session = issue(&app, &mut tx, name.to_owned()).await?;
+    let session = issue(&app, &mut tx, name.to_owned(), &headers).await?;
     tx.commit().await?;
-    log::info!("Completed initial installation setup");
+    log::info!("Operator {name:?} completed initial installation setup");
     Ok(session)
 }
 
@@ -514,15 +427,14 @@ async fn login(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(input): Json<Login>,
+    LoggedJson(input): LoggedJson<Login>,
 ) -> Result<Response, Problem> {
-    guard_write(&app, &headers)?;
     let ip = client_ip::resolve(peer.ip(), &headers, &app.config.cloudflare_ranges);
     if !app.auth_limits.allow(ip) {
         return Err(Problem::LIMITED);
     }
     let invalid = || {
-        Problem(
+        Problem::new(
             StatusCode::UNAUTHORIZED,
             "invalid_credentials",
             "The password is incorrect.",
@@ -542,10 +454,10 @@ async fn login(
         .map_err(|_| Problem::LIMITED)?;
     let hash = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        verify_password(&input.password, &hash).then_some(hash)
+        verify_password(&input.password, &hash).map(|verified| verified.then_some(hash))
     })
     .await
-    .map_err(|_| Problem::UNAVAILABLE)?
+    .map_err(|error| Problem::UNAVAILABLE.with_cause("Sign-in password task failed", error))??
     .ok_or_else(invalid)?;
     // Serialize issuance with password changes so a stale hash cannot grant a session.
     let mut tx = app.db.begin_with("BEGIN IMMEDIATE").await?;
@@ -569,9 +481,9 @@ async fn login(
         "installation",
     )
     .await?;
-    let session = issue(&app, &mut tx, name).await?;
+    let session = issue(&app, &mut tx, name.clone(), &headers).await?;
     tx.commit().await?;
-    log::info!("Signed in operator");
+    log::info!("Operator {name:?} signed in");
     Ok(session)
 }
 
@@ -579,9 +491,8 @@ async fn update_name(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(input): Json<DisplayName>,
+    LoggedJson(input): LoggedJson<DisplayName>,
 ) -> Result<Json<Operator>, Problem> {
-    guard_write(&app, &headers)?;
     let ip = client_ip::resolve(peer.ip(), &headers, &app.config.cloudflare_ranges);
     let session = credential(&app, &headers).ok_or(Problem::UNAUTHORIZED)?;
     let mut tx = app.db.begin_with("BEGIN IMMEDIATE").await?;
@@ -612,13 +523,49 @@ async fn update_name(
     Ok(Json(profile))
 }
 
+async fn account_time_zone(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, Problem> {
+    let session = credential(&app, &headers).ok_or(Problem::UNAUTHORIZED)?;
+    operator(&app.db, &session)
+        .await?
+        .ok_or(Problem::UNAUTHORIZED)?;
+    let time_zone = settings::time_zone(&app.db).await?;
+    let time_zones: Vec<_> = settings::time_zones().collect();
+    Ok(Json(
+        json!({"time_zone": time_zone, "time_zones": time_zones}),
+    ))
+}
+
+async fn update_time_zone(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    LoggedJson(input): LoggedJson<AccountTimeZone>,
+) -> Result<Json<AccountTimeZone>, Problem> {
+    let session = credential(&app, &headers).ok_or(Problem::UNAUTHORIZED)?;
+    let profile = operator(&app.db, &session)
+        .await?
+        .ok_or(Problem::UNAUTHORIZED)?;
+    let zone = input.time_zone.parse().map_err(|_| {
+        Problem::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_time_zone",
+            "Choose a valid IANA time zone.",
+        )
+    })?;
+    let ip = client_ip::resolve(peer.ip(), &headers, &app.config.cloudflare_ranges);
+    settings::set_time_zone(&app, Actor::new(&profile.name, ip), zone).await?;
+    Ok(Json(input))
+}
+
 async fn update_password(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(input): Json<ChangePassword>,
+    LoggedJson(input): LoggedJson<ChangePassword>,
 ) -> Result<StatusCode, Problem> {
-    guard_write(&app, &headers)?;
     let ip = client_ip::resolve(peer.ip(), &headers, &app.config.cloudflare_ranges);
     let session = credential(&app, &headers).ok_or(Problem::UNAUTHORIZED)?;
     operator(&app.db, &session)
@@ -628,7 +575,7 @@ async fn update_password(
         return Err(Problem::LIMITED);
     }
     validate_new_password(&input.password, &input.repeat_password)?;
-    let incorrect = Problem(
+    let incorrect = Problem::new(
         StatusCode::BAD_REQUEST,
         "invalid_current_password",
         "The current password is incorrect.",
@@ -646,11 +593,11 @@ async fn update_password(
         .map_err(|_| Problem::LIMITED)?;
     let (old_hash, new_hash) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        if !verify_password(&input.current_password, &old_hash) {
+        if !verify_password(&input.current_password, &old_hash)? {
             return Err(incorrect);
         }
         if input.current_password == input.password {
-            return Err(Problem(
+            return Err(Problem::new(
                 StatusCode::BAD_REQUEST,
                 "password_unchanged",
                 "Choose a password different from your current password.",
@@ -659,7 +606,7 @@ async fn update_password(
         Ok((old_hash, hash_password(&input.password)?))
     })
     .await
-    .map_err(|_| Problem::UNAVAILABLE)??;
+    .map_err(|error| Problem::UNAVAILABLE.with_cause("Password change task failed", error))??;
 
     let mut tx = app.db.begin_with("BEGIN IMMEDIATE").await?;
     let profile = operator(&mut *tx, &session)
@@ -672,7 +619,7 @@ async fn update_password(
     .bind(old_hash)
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or(Problem(
+    .ok_or(Problem::new(
         StatusCode::CONFLICT,
         "password_changed",
         "The password changed while you were editing it. Try again with the current password.",
@@ -690,7 +637,10 @@ async fn update_password(
     )
     .await?;
     tx.commit().await?;
-    log::info!("Changed operator password and revoked other sessions");
+    log::info!(
+        "Operator {:?} changed their password and revoked other sessions",
+        profile.name
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -698,23 +648,33 @@ async fn issue(
     app: &App,
     connection: &mut SqliteConnection,
     name: String,
+    headers: &HeaderMap,
 ) -> Result<Response, Problem> {
+    let (duration, max_age) = if headers
+        .get("x-nodeye-session")
+        .is_some_and(|value| value == "mobile")
+    {
+        ("+7 days", 604_800)
+    } else {
+        ("+30 days", 2_592_000)
+    };
     let token = secret();
     let expires_at = sqlx::query_scalar(
-        "INSERT INTO operator_session (token_hash) VALUES (?1) RETURNING expires_at",
+        "INSERT INTO operator_session (token_hash, expires_at)
+         VALUES (?1, strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', ?2)) RETURNING expires_at",
     )
     .bind(digest(&token).as_slice())
+    .bind(duration)
     .fetch_one(connection)
     .await?;
     Ok((
-        [(header::SET_COOKIE, cookie(app, &token, 2_592_000))],
+        [(header::SET_COOKIE, cookie(app, &token, max_age))],
         Json(Operator { name, expires_at }),
     )
         .into_response())
 }
 
 async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoResponse, Problem> {
-    guard_write(&app, &headers)?;
     if let Some(hash) = credential(&app, &headers) {
         sqlx::query("DELETE FROM operator_session WHERE token_hash = ?1")
             .bind(hash.as_slice())
@@ -727,61 +687,54 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoR
     ))
 }
 
+impl From<nodeye_monitoring::gateway::Problem> for Problem {
+    fn from(error: nodeye_monitoring::gateway::Problem) -> Self {
+        Self::new(error.0, error.1, error.2)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn browser_proof_expires_and_is_bound_to_the_session_and_server() {
-        let key = [1; 32];
-        let session = [2; 32];
-        let other_session = [3; 32];
-        let now = 1_000;
-        let proof = issue_proof(&key, Some(&session), now);
-        assert!(valid_proof(&key, &proof, Some(&session), now + 300));
-        assert!(!valid_proof(&key, &proof, Some(&session), now + 301));
-        assert!(!valid_proof(&key, &proof, Some(&session), now - 1));
-        assert!(!valid_proof(&key, &proof, Some(&other_session), now));
-        assert!(!valid_proof(&key, &proof, None, now));
-        assert!(!valid_proof(&[4; 32], &proof, Some(&session), now));
-
-        let anonymous = issue_proof(&key, None, now);
-        assert!(valid_proof(&key, &anonymous, None, now));
-        assert!(!valid_proof(&key, &anonymous, Some(&session), now));
+    #[tokio::test]
+    async fn database_failure_keeps_its_cause_in_the_response_extension() {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let error = sqlx::query("SELECT * FROM missing_table")
+            .execute(&db)
+            .await
+            .unwrap_err();
+        let response = Problem::from(error).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            response
+                .extensions()
+                .get::<Problem>()
+                .unwrap()
+                .diagnostic()
+                .contains("no such table: missing_table")
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            json!({"code": "unavailable", "message": "The service is temporarily unavailable."})
+        );
     }
 
     #[test]
-    fn exact_origin_takes_precedence_over_fetch_metadata() {
-        let origin = "http://127.0.0.1:4100";
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::ORIGIN,
-            HeaderValue::from_static("http://127.0.0.1:4100"),
+    fn distinguishes_password_mismatch_from_a_corrupt_stored_hash() {
+        let hash = hash_password("Test1234").unwrap();
+        assert!(verify_password("Test1234", &hash).unwrap());
+        assert!(!verify_password("Wrong1234", &hash).unwrap());
+        let problem = verify_password("Test1234", "invalid_hash").unwrap_err();
+        assert!(
+            problem
+                .diagnostic()
+                .contains("Could not verify the stored operator password hash")
         );
-        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
-        assert!(origin_allowed(origin, &headers, false));
-        headers.insert(
-            header::ORIGIN,
-            HeaderValue::from_static("https://other.example"),
-        );
-        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
-        assert!(!origin_allowed(origin, &headers, true));
-    }
-
-    #[test]
-    fn redacted_origin_requires_same_origin_metadata_on_rest_writes() {
-        let origin = "http://127.0.0.1:4100";
-        let mut headers = HeaderMap::new();
-        assert!(origin_allowed(origin, &headers, true));
-        headers.insert(header::ORIGIN, HeaderValue::from_static("null"));
-        assert!(!origin_allowed(origin, &headers, true));
-        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
-        assert!(origin_allowed(origin, &headers, true));
-        assert!(!origin_allowed(origin, &headers, false));
-        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
-        assert!(!origin_allowed(origin, &headers, true));
-        headers.remove(header::ORIGIN);
-        assert!(!origin_allowed(origin, &headers, true));
+        assert!(!problem.diagnostic().contains("invalid_hash"));
     }
 
     #[test]

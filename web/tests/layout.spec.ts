@@ -778,6 +778,9 @@ test('server details fit long names, addresses, charts, and the time range on na
                     sent_bytes: 123456789,
                   },
                   chart,
+                  chart_history_concurrency:
+                    request.view?.page === 'docker' ? 1 : 10,
+                  chart_history_end: Date.parse(observed),
                   time_zone: 'Asia/Manila',
                   docker_summary: {
                     running: 10,
@@ -956,7 +959,7 @@ test('server details fit long names, addresses, charts, and the time range on na
     'Load average',
     'Bandwidth',
     'Root disk I/O',
-    'Hottest sensor',
+    'Temperature',
   ]) {
     await hoverMetric(title)
     await expect(page.getByRole('dialog', { name: title })).toBeInViewport({
@@ -1676,6 +1679,8 @@ test('alert messages, pagination, and settings fit narrow and enlarged layouts',
               swap: highUsage,
               container_unhealthy: true,
               container_restart: true,
+              container_updates: true,
+              container_prune_reminder: true,
             }
           : {
               alerts: [
@@ -1739,6 +1744,12 @@ test('alert messages, pagination, and settings fit narrow and enlarged layouts',
     await page.getByRole('button', { name: 'Settings', exact: true }).click()
     const dialog = page.getByRole('dialog', { name: 'Alert settings' })
     await rightDrawerFits(dialog, width, height)
+    const docker = dialog.getByRole('group', { name: 'Docker' })
+    for (const name of ['Container updates', 'Container prune reminder']) {
+      const label = docker.getByText(name, { exact: true })
+      await label.scrollIntoViewIfNeeded()
+      await expect(label).toBeInViewport({ ratio: 1 })
+    }
     const save = dialog.getByRole('button', { name: 'Save settings' })
     await save.scrollIntoViewIfNeeded()
     await expect(save).toBeInViewport()
@@ -1883,6 +1894,20 @@ test('uptime list, detail, and monitor drawers fit narrow viewports', async ({
                   latency_ms: 10,
                 },
               ],
+              heartbeat_slots: Array.from({ length: 60 }, (_, index) => {
+                const status = (['up', 'down', 'pending', null] as const)[
+                  index % 4
+                ]
+                return {
+                  status,
+                  observed_at:
+                    status === null
+                      ? null
+                      : new Date(
+                          Date.parse('2026-11-24T09:11:22Z') - index * 30_000
+                        ).toISOString(),
+                }
+              }),
               probes: [
                 {
                   id: probeId,
@@ -1897,7 +1922,7 @@ test('uptime list, detail, and monitor drawers fit narrow viewports', async ({
                   maintenance: true,
                   latency_ms: 10,
                   availability: 100,
-                  heartbeats: ['up', 'down', 'pending'],
+                  heartbeats: ['up', null, 'down'],
                 },
                 {
                   id: '28338249-3c75-48bf-a314-381a53c456d7',

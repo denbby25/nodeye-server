@@ -18,11 +18,11 @@ The agent opens one outbound gRPC connection to the configured server URL. HTTPS
 
 ## Monitoring and containers
 
-The agent samples its Linux host and Docker Engine, retains local history, and streams telemetry to the server while connected. Reconnects replay a short window and report larger gaps. Server details show addresses, interfaces, storage mounts, load averages, swap, and current network rates.
+The agent samples its host and Docker Engine, retains local history, and streams telemetry to the server while connected. Reconnects replay a short window and report larger gaps. Server details show addresses, interfaces, storage mounts, load averages, swap, and current network rates. Process activity, temperature, and GPU charts appear when the agent supplies those readings.
 
-Open **Docker** to select a server and see its resource overview and container, image, volume, and network inventory. Use the star next to the selector to save or clear the default server. The Containers tab provides logs and actions. Available actions are start, stop, restart, recreate, and remove. Open the Docker **Settings** tab to schedule container updates or choose **Prune Docker** and select which resources to remove from the selected server. The request is recorded before dispatch and confirmed removals are audited once. Connected agents can also apply scheduled container updates.
+Open **Docker** to select a server and see its resource overview and container, image, volume, and network inventory. Use the star next to the selector to save or clear the default server. The Containers tab provides logs and actions. The activity view shows progress during image pulls and container recreation. Stop and Remove are disabled for Nodeye agent containers. Open the Docker **Settings** tab to schedule container updates or choose **Prune Docker** and select which resources to remove from the selected server. The request is recorded before dispatch and confirmed removals are audited once. Connected agents can also apply scheduled container updates.
 
-The image update checker defaults to enabled and runs every five minutes. The audit log and alert retention settings default to 90 days. Change the searchable time zone, checker, and retention in **Settings → General**.
+The image update checker runs every hour. The audit log and alert retention settings default to 90 days. Change the searchable time zone and retention in **Settings → General**.
 
 ## Uptime monitoring
 
@@ -38,11 +38,13 @@ The header notification bell updates over the live connection. Open it to clear 
 
 CPU, memory, filesystem, and swap alerts require 60 seconds at or above the threshold and 60 seconds below it to recover. Offline alerts require 60 seconds without telemetry and 60 seconds of resumed telemetry to recover. Container health alerts require three consecutive failed checks and two passing checks to recover. Uptime checks follow their own retry settings. Restart alerts are limited to one per container per day in the installation time zone.
 
+Under **Alerts → Settings → Docker**, you can turn container update alerts and image-prune reminders on or off separately. Both are on by default when alerting is enabled. The hourly scan groups newly available container updates into one alert. At 08:00 in the installation time zone, Nodeye sends a reminder for each connected server with at least five unused Docker images. The reminder lets you decide when to prune.
+
 ## Cloud check-ins and push alerts
 
 After setup, the server registers its installation ID and public key with the hosted Nodeye API. Signed check-ins include the installation display name, online agent count, and aggregate gRPC traffic totals. Local monitoring and the web console work during a hosted API outage.
 
-The paid Nodeye Mobile app will use the hosted relay for push alerts. The app is in development and unavailable for beta testing. The server sends alert IDs and categories in batches of up to 100. Alert messages, agent identifiers, and host telemetry stay on the installation. The server retries failed deliveries and drops pending alerts when their alert history expires. Device enrollment sends the opted-in device's Firebase registration token to the hosted API.
+The Nodeye mobile app uses the hosted relay for push alerts after the phone allows notifications and signs in to the installation's local operator account. The server needs outbound HTTPS access to the hosted API and uses its installation signing key. The server sends signed batches of up to 25 alerts with the same message shown in the inbox, the alert type and state, and the affected server or uptime monitor ID. The relay acknowledges a batch after committing it and deduplicates retries by installation and event ID. The server drops pending alerts when their local history expires. Host telemetry stays on the installation. Device enrollment sends the opted-in device's Firebase Installation ID to the hosted API with a signed, single-use request. Device enrollment expires after seven days without renewal.
 
 ## Audit log
 
@@ -60,4 +62,4 @@ The first page includes `server_options`, a list of saved servers with `id` and 
 
 Subscribe to `{page:"docker",agent}` for a server's Docker metrics and inventory summary. Omit `agent` to use the saved favorite or the first server. The `save_docker_favorite` command takes the server UUID as `agent` and a `favorite` boolean.
 
-`GET /health` reports process health. Native clients use the same JSON contract and a cookie jar for the session cookie. Authenticated clients can register or remove an opted-in push device with `PUT` or `DELETE /api/v1/notification-devices`. Send `{"token":"<Firebase registration token>"}` with the usual write headers. A successful update returns `204 No Content`.
+`GET /health` reports process health. Native clients use the same JSON contract and a cookie jar for the session cookie. Authenticated clients can register or remove an opted-in push device with `PUT` or `DELETE /api/v1/notification-devices`. Send `{"token":"<Firebase Installation ID>"}` with the usual write headers. A successful update returns `204 No Content`. A successful registration includes the `X-Nodeye-Notification-Scope` response header.
