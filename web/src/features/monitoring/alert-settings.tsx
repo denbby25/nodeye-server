@@ -188,6 +188,9 @@ function SettingsForm({
   }>()
   const saveButton = useRef<HTMLButtonElement>(null)
   const disabled = busy
+  const supportsDockerNotices =
+    initial.container_updates !== undefined &&
+    initial.container_prune_reminder !== undefined
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -216,6 +219,19 @@ function SettingsForm({
     const uptimeChanged = (value.uptime ?? true) !== (initial.uptime ?? true)
     const serverChanged =
       monitoring.hosted && value.server_offline !== initial.server_offline
+    const dockerChanged =
+      (value.container_updates ?? true) !==
+        (initial.container_updates ?? true) ||
+      (value.container_prune_reminder ?? true) !==
+        (initial.container_prune_reminder ?? true)
+    if (dockerChanged) {
+      setConfirmation({
+        settings: value,
+        title: 'Save alert changes?',
+        description: 'Apply your new alert preferences.',
+      })
+      return
+    }
     if (uptimeChanged && serverChanged) {
       setConfirmation({
         settings: value,
@@ -403,7 +419,7 @@ function SettingsForm({
               aria-hidden='true'
               className='size-4 text-muted-foreground'
             />
-            Containers
+            Docker
           </legend>
           <div className='grid min-w-0 gap-2'>
             <ToggleRow
@@ -424,6 +440,31 @@ function SettingsForm({
                 setSettings((value) => ({ ...value, container_restart }))
               }
             />
+            {supportsDockerNotices && (
+              <>
+                <ToggleRow
+                  id='alert-container-updates'
+                  label='Container updates'
+                  checked={settings.container_updates ?? true}
+                  disabled={disabled}
+                  onChange={(container_updates) =>
+                    setSettings((value) => ({ ...value, container_updates }))
+                  }
+                />
+                <ToggleRow
+                  id='alert-container-prune-reminder'
+                  label='Container prune reminder'
+                  checked={settings.container_prune_reminder ?? true}
+                  disabled={disabled}
+                  onChange={(container_prune_reminder) =>
+                    setSettings((value) => ({
+                      ...value,
+                      container_prune_reminder,
+                    }))
+                  }
+                />
+              </>
+            )}
           </div>
         </fieldset>
       </div>
