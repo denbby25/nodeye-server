@@ -18,9 +18,9 @@ The agent opens one outbound gRPC connection to the configured server URL. HTTPS
 
 ## Monitoring and containers
 
-The agent samples its Linux host and Docker Engine, retains local history, and streams telemetry to the server while connected. Reconnects replay a short window and report larger gaps. Server details show addresses, interfaces, storage mounts, load averages, swap, and current network rates.
+The agent samples its host and Docker Engine, retains local history, and streams telemetry to the server while connected. Reconnects replay a short window and report larger gaps. Server details show addresses, interfaces, storage mounts, load averages, swap, and current network rates. Process activity, temperature, and GPU charts appear when the agent supplies those readings.
 
-Open **Docker** to select a server and see its resource overview and container, image, volume, and network inventory. Use the star next to the selector to save or clear the default server. The Containers tab provides logs and actions. Available actions are start, stop, restart, recreate, and remove. Open the Docker **Settings** tab to schedule container updates or choose **Prune Docker** and select which resources to remove from the selected server. The request is recorded before dispatch and confirmed removals are audited once. Connected agents can also apply scheduled container updates.
+Open **Docker** to select a server and see its resource overview and container, image, volume, and network inventory. Use the star next to the selector to save or clear the default server. The Containers tab provides logs and actions. The activity view shows progress during image pulls and container recreation. Stop and Remove are disabled for Nodeye agent containers. Open the Docker **Settings** tab to schedule container updates or choose **Prune Docker** and select which resources to remove from the selected server. The request is recorded before dispatch and confirmed removals are audited once. Connected agents can also apply scheduled container updates.
 
 The image update checker runs every hour. The audit log and alert retention settings default to 90 days. Change the searchable time zone and retention in **Settings → General**.
 
@@ -37,6 +37,8 @@ See the [agent uptime documentation](https://github.com/denbby25/nodeye-agent/bl
 The header notification bell updates over the live connection. Open it to clear the unread count and scroll through alerts. A lightly shaded row identifies a previously unread alert while the list is open. Select **View all** to open the searchable alert history. **Settings** on the Alerts page controls installation alerting and per-server usage thresholds. Defaults are 95% CPU, 90% memory, 95% storage per filesystem, and 95% swap.
 
 CPU, memory, filesystem, and swap alerts require 60 seconds at or above the threshold and 60 seconds below it to recover. Offline alerts require 60 seconds without telemetry and 60 seconds of resumed telemetry to recover. Container health alerts require three consecutive failed checks and two passing checks to recover. Uptime checks follow their own retry settings. Restart alerts are limited to one per container per day in the installation time zone.
+
+Under **Alerts → Settings → Docker**, you can turn container update alerts and image-prune reminders on or off separately. Both are on by default when alerting is enabled. The hourly scan groups newly available container updates into one alert. At 08:00 in the installation time zone, Nodeye sends a reminder for each connected server with at least five unused Docker images. The reminder lets you decide when to prune.
 
 ## Cloud check-ins and push alerts
 

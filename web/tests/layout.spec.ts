@@ -1679,6 +1679,8 @@ test('alert messages, pagination, and settings fit narrow and enlarged layouts',
               swap: highUsage,
               container_unhealthy: true,
               container_restart: true,
+              container_updates: true,
+              container_prune_reminder: true,
             }
           : {
               alerts: [
@@ -1742,6 +1744,12 @@ test('alert messages, pagination, and settings fit narrow and enlarged layouts',
     await page.getByRole('button', { name: 'Settings', exact: true }).click()
     const dialog = page.getByRole('dialog', { name: 'Alert settings' })
     await rightDrawerFits(dialog, width, height)
+    const docker = dialog.getByRole('group', { name: 'Docker' })
+    for (const name of ['Container updates', 'Container prune reminder']) {
+      const label = docker.getByText(name, { exact: true })
+      await label.scrollIntoViewIfNeeded()
+      await expect(label).toBeInViewport({ ratio: 1 })
+    }
     const save = dialog.getByRole('button', { name: 'Save settings' })
     await save.scrollIntoViewIfNeeded()
     await expect(save).toBeInViewport()

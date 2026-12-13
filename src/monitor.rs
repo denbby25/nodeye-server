@@ -519,7 +519,7 @@ async fn record_alerts(
             Some(alerts::Details {
                 kind: alert.category,
                 state: alert.state,
-                target_id: *id.as_uuid(),
+                target_id: Some(*id.as_uuid()),
                 monitor_kind: Some(monitor_kind),
             }),
         )

@@ -43,13 +43,13 @@ pub async fn save(
         return Err(Problem::INVALID);
     }
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    if value.uptime.is_none() {
-        // Settings clients that omit this option keep the stored value; an unset
-        // value means uptime alerts stay enabled.
-        value.uptime = sqlx::query_scalar("SELECT alert_settings->>'uptime' FROM local_instance")
-            .fetch_optional(&mut *tx)
-            .await?
-            .flatten();
+    if value.has_omitted_switches()
+        && let Some(Json(stored)) =
+            sqlx::query_scalar::<_, Json<Settings>>("SELECT alert_settings FROM local_instance")
+                .fetch_optional(&mut *tx)
+                .await?
+    {
+        value.preserve_omitted(stored);
     }
     let encoded = Json(&value);
     let changed =
@@ -73,6 +73,7 @@ pub async fn save(
     if changed {
         log::info!("Updated alert settings");
     }
+    value.normalize();
     Ok(json!(value))
 }
 
@@ -354,7 +355,7 @@ impl ServerEvaluator {
                         Some(Details {
                             kind: alert.kind,
                             state: alert.state,
-                            target_id: id,
+                            target_id: Some(id),
                             monitor_kind: None,
                         }),
                     )
@@ -413,7 +414,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uptime_alerts_default_to_enabled_and_keep_an_opt_out() {
+    async fn omitted_alert_switches_default_to_enabled_and_keep_opt_outs() {
         let db = database().await;
         let actor = Actor {
             name: "Operator",
@@ -421,6 +422,8 @@ mod tests {
         };
         let update = settings(&db).await.unwrap().unwrap();
         assert_eq!(update.uptime, Some(true));
+        assert!(update.docker_updates_enabled());
+        assert!(update.docker_prune_reminder_enabled());
 
         let mut update = json!(settings(&db).await.unwrap().unwrap());
         update.as_object_mut().unwrap().remove("uptime");
@@ -436,6 +439,25 @@ mod tests {
         update.uptime = Some(false);
         save(&db, actor, update).await.unwrap();
         assert_eq!(settings(&db).await.unwrap().unwrap().uptime, Some(false));
+
+        let mut update = json!(settings(&db).await.unwrap().unwrap());
+        update["container_updates"] = json!(false);
+        update["container_prune_reminder"] = json!(false);
+        save(&db, actor, serde_json::from_value(update).unwrap())
+            .await
+            .unwrap();
+        let mut update = json!(settings(&db).await.unwrap().unwrap());
+        update.as_object_mut().unwrap().remove("container_updates");
+        update
+            .as_object_mut()
+            .unwrap()
+            .remove("container_prune_reminder");
+        save(&db, actor, serde_json::from_value(update).unwrap())
+            .await
+            .unwrap();
+        let update = settings(&db).await.unwrap().unwrap();
+        assert!(!update.docker_updates_enabled());
+        assert!(!update.docker_prune_reminder_enabled());
     }
 
     #[tokio::test]

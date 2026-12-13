@@ -6,6 +6,7 @@ mod client_ip;
 mod cloud;
 mod database;
 mod docker;
+mod docker_alerts;
 mod enrollment;
 mod gateway;
 pub use nodeye_monitoring::gateway::{AgentResponseStream, GrpcTrafficTotals};

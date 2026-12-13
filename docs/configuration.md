@@ -1,6 +1,6 @@
 # Configuration
 
-The server reads its configuration from the process environment at startup. Docker Compose reads `.env` for interpolation. Set server variables under `environment` in your Compose service to pass them to the container. The supplied Compose files forward the variables shown in `.env.example`.
+The server reads its configuration from the process environment at startup. Copy [`.env.example`](../.env.example) to `.env` to set the values referenced by the Compose files. For any additional runtime settings, add the variables under `services.nodeye-server.environment` in a local Compose override.
 
 ## Server environment
 
@@ -11,11 +11,11 @@ The server reads its configuration from the process environment at startup. Dock
 | `NODEYE_SERVER_TLS_CERT` | Unset | Path to the PEM certificate chain. Set together with the private key to enable HTTPS. |
 | `NODEYE_SERVER_TLS_KEY` | Unset | Path to the PEM private key. Set together with the certificate chain to enable HTTPS. |
 | `NODEYE_SERVER_DATABASE_PATH` | `nodeye-server.sqlite3` from source, `/var/lib/nodeye/server.sqlite3` in Docker | System SQLite database. |
-| `NODEYE_SERVER_METRICS_DATABASE_PATH` | System path with its extension replaced by `metrics.sqlite3` | SQLite database for uptime history and telemetry gaps. |
+| `NODEYE_SERVER_METRICS_DATABASE_PATH` | `nodeye-server.metrics.sqlite3` from source, `/var/lib/nodeye/server.metrics.sqlite3` in Docker | SQLite database for uptime history and telemetry gaps. Its default follows `NODEYE_SERVER_DATABASE_PATH`. |
 | `NODEYE_SERVER_UI_DIR` | `web/dist` from source, `/usr/local/share/nodeye/console` in Docker | Path to the built web console. |
 | `NODEYE_LOG_LEVEL` | `info` | Log level. Warnings and errors include the operation and the available underlying cause. Use `debug` for routine request and connection events. |
-| `NODEYE_CLOUDFLARE_CIDRS` | Bundled Cloudflare IPv4 and IPv6 ranges | Comma-separated or whitespace-separated CIDRs trusted to supply `CF-Connecting-IP`. |
-| `NODEYE_CLOUD_API_URL` | `https://api.nodeye.app` | Hosted API origin for installation registration, check-ins, and the push alert relay. The `development-cloud` Cargo feature permits local development origins. |
+| `NODEYE_CLOUDFLARE_CIDRS` | Bundled Cloudflare IPv4 and IPv6 ranges | Comma-separated or whitespace-separated CIDRs trusted to supply `CF-Connecting-IP`. An empty value uses the bundled ranges. |
+| `NODEYE_CLOUD_API_URL` | `https://api.nodeye.app` | Hosted API origin for installation registration, check-ins, and the push alert relay. Custom local origins require a build with the `development-cloud` Cargo feature. |
 
 ## Compose variables
 
@@ -24,7 +24,7 @@ These variables apply to the repository's [Compose files](../compose.yaml).
 | Variable | Purpose |
 | --- | --- |
 | `NODEYE_SERVER_PUBLISH_ADDR` | Host address for the published port. Defaults to `0.0.0.0` for both HTTP and HTTPS. |
-| `NODEYE_SERVER_PUBLISH_PORT` | Host port in the TLS override. Defaults to `443`. |
+| `NODEYE_SERVER_PUBLISH_PORT` | Host port in the TLS override. Defaults to `443`. The supplied HTTP configuration publishes port `4100`. |
 | `NODEYE_SERVER_TLS_DIR` | Host directory containing `fullchain.pem` and `privkey.pem`. Required by the TLS override. |
 
 ## TLS and proxies

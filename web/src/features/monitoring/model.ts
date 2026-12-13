@@ -168,6 +168,8 @@ export type AlertSettings = {
   swap: AlertThreshold
   container_unhealthy: boolean
   container_restart: boolean
+  container_updates?: boolean
+  container_prune_reminder?: boolean
 }
 export type History = {
   time: string

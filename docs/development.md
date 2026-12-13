@@ -57,7 +57,7 @@ From `backend/nodeye-api/web`, `pnpm dev` and `pnpm build` link the local monito
 
 ## Shared monitoring library
 
-CI refreshes [nodeye-monitoring](https://github.com/denbby25/nodeye-monitoring) from its `main` branch before building. Both platform images in a release use the same resolved lockfile. To test library source edits locally, check out `nodeye-monitoring` alongside `nodeye-server`, `nodeye-api`, and `nodeye-agent`. Add this to `.cargo/config.toml` in their common parent, then run the usual Rust checks from either backend.
+CI refreshes [nodeye-monitoring](https://github.com/denbby25/nodeye-monitoring) from its `main` branch before building. Both platform images in a release use the same resolved lockfile. To test library source edits locally, check out `nodeye-monitoring` alongside `nodeye-server`, `nodeye-api`, and `nodeye-agent`. Add this to `.cargo/config.toml` in their common parent, then run the Rust checks from the affected checkouts.
 
 ```toml
 paths = ["nodeye-monitoring"]
@@ -65,4 +65,4 @@ paths = ["nodeye-monitoring"]
 
 On a fresh machine, run `cargo fetch --locked` in the backend checkout to populate Cargo's dependency cache.
 
-Run `cargo update --package nodeye-monitoring` to refresh the lockfile used for local builds.
+For a release, run `cargo update --package nodeye-monitoring` after the tested monitoring changes land on its `main` branch. Commit the updated `Cargo.lock` so `cargo build --locked` and local Docker builds use the same revision.

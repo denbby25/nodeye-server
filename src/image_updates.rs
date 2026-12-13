@@ -1,7 +1,10 @@
 use nodeye_monitoring::docker::{checkable_reference, schedule_slot, scheduled_containers};
+use nodeye_monitoring::docker_alerts::{PRUNE_REMINDER_TIME, UpdateNotice, prune_reminders};
 use nodeye_monitoring::gateway::LiveInventory;
 pub(crate) use nodeye_monitoring::image_checks::RESULT_TTL_SECONDS;
-use nodeye_monitoring::image_checks::{self, CHECK_INTERVAL, Candidate, Checks, MAX_CHECKS};
+use nodeye_monitoring::image_checks::{
+    self, CHECK_INTERVAL, Candidate, Checks, ImageStatus, MAX_CHECKS,
+};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -18,7 +21,7 @@ use tokio::{
 use uuid::{Uuid, fmt::Hyphenated};
 
 use crate::{
-    App, docker, enrollment, logging, monitor, operations,
+    App, docker, docker_alerts, enrollment, logging, monitor, operations,
     settings::{self, AutoUpdates},
 };
 
@@ -55,7 +58,11 @@ pub async fn run(app: App) {
                 }
                 schedule_failed = result.is_err();
             }
-            result = scans.join_next(), if !scans.is_empty() => log_scan_task(result),
+            result = scans.join_next(), if !scans.is_empty() => {
+                if let Some(Err(error)) = result {
+                    log::error!("Docker image scan task failed: {error}");
+                }
+            },
             Some(result) = updates.join_next(), if !updates.is_empty() => {
                 match result {
                     Ok(agent) => { updating.remove(&agent); }
@@ -81,6 +88,7 @@ async fn scan(app: &App, checks: &Arc<Checks>) -> Result<(), sqlx::Error> {
         .await?;
     let inventories = app.gateway.inventories();
     let mut tasks = JoinSet::new();
+    let mut updates = Vec::new();
     for candidate in scan_candidates(&app.db, &inventories).await? {
         if !app.gateway.can_check_images(candidate.agent)
             || !checkable_reference(&candidate.reference)
@@ -88,31 +96,46 @@ async fn scan(app: &App, checks: &Arc<Checks>) -> Result<(), sqlx::Error> {
             continue;
         }
         if tasks.len() == MAX_CHECKS {
-            log_scan_task(tasks.join_next().await);
+            updates.extend(scan_notice(tasks.join_next().await));
         }
         let app = app.clone();
         let checks = checks.clone();
         tasks.spawn(async move {
-            if let Err(error) = check(&app, &checks, &candidate).await {
-                let server = enrollment::label(&app.db, candidate.agent).await;
-                let container =
-                    docker::container_label(&app.gateway, candidate.agent, &candidate.docker_id);
-                log::error!(
-                    "Could not store image check for container {container} on server {server}: {}",
-                    logging::cause(&error)
-                );
+            match check(&app, &checks, &candidate).await {
+                Ok(status) => status
+                    .filter(|status| status.available && status.registry_digest.is_some())
+                    .map(|status| (candidate, status)),
+                Err(error) => {
+                    let server = enrollment::label(&app.db, candidate.agent).await;
+                    let container = docker::container_label(&app.gateway, candidate.agent, &candidate.docker_id);
+                    log::error!(
+                        "Could not store image check for container {container} on server {server}: {}",
+                        logging::cause(&error)
+                    );
+                    None
+                }
             }
         });
     }
     while let Some(result) = tasks.join_next().await {
-        log_scan_task(Some(result));
+        updates.extend(scan_notice(Some(result)));
     }
-    Ok(())
+    let notices: Vec<_> = updates
+        .into_iter()
+        .filter_map(|(candidate, status)| UpdateNotice::from_scan(&app.gateway, candidate, status))
+        .collect();
+    docker_alerts::record_updates(&app.db, &notices).await
 }
 
-fn log_scan_task(result: Option<Result<(), JoinError>>) {
-    if let Some(Err(error)) = result {
-        log::error!("Docker image scan task failed: {error}");
+fn scan_notice(
+    result: Option<Result<Option<(Candidate, ImageStatus)>, JoinError>>,
+) -> Option<(Candidate, ImageStatus)> {
+    match result? {
+        Ok(update) => update,
+        Err(error) => {
+            log::error!("Docker image scan task failed: {error}");
+            None
+        }
     }
 }
 
@@ -132,10 +155,14 @@ async fn scan_candidates(
     Ok(candidates)
 }
 
-async fn check(app: &App, checks: &Checks, candidate: &Candidate) -> Result<bool, sqlx::Error> {
+async fn check(
+    app: &App,
+    checks: &Checks,
+    candidate: &Candidate,
+) -> Result<Option<ImageStatus>, sqlx::Error> {
     let agent = candidate.agent;
     if !app.gateway.can_check_images(agent) || !checkable_reference(&candidate.reference) {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(checked) = checks.available(&app.gateway, candidate).await else {
         if log::log_enabled!(log::Level::Debug) {
@@ -143,14 +170,14 @@ async fn check(app: &App, checks: &Checks, candidate: &Candidate) -> Result<bool
             let container = docker::container_label(&app.gateway, agent, &candidate.docker_id);
             log::debug!("No image check result for container {container} on server {server}");
         }
-        return Ok(false);
+        return Ok(None);
     };
     // The reply must still correspond to a current container on this enrollment.
     let Some(inventory) = app.gateway.inventory(agent) else {
-        return Ok(false);
+        return Ok(None);
     };
     if !candidate.in_inventory(&inventory) {
-        return Ok(false);
+        return Ok(None);
     }
     let mut tx = app.db.begin().await?;
     let checked_at: Option<i64> = sqlx::query_scalar(
@@ -161,9 +188,9 @@ async fn check(app: &App, checks: &Checks, candidate: &Candidate) -> Result<bool
     .fetch_optional(&mut *tx)
     .await?;
     let Some(checked_at) = checked_at else {
-        return Ok(false);
+        return Ok(None);
     };
-    if checked.available {
+    if checked.status.available {
         sqlx::query(
             "INSERT INTO image_update (agent_id,docker_id,reference,checked_at) VALUES (?1,?2,?3,?4)
              ON CONFLICT(agent_id,docker_id) DO UPDATE
@@ -184,7 +211,7 @@ async fn check(app: &App, checks: &Checks, candidate: &Candidate) -> Result<bool
             .await?;
     }
     tx.commit().await?;
-    Ok(checked.available)
+    Ok(Some(checked.status))
 }
 
 async fn schedule(
@@ -244,6 +271,10 @@ async fn schedule(
         });
         updating.insert(agent, task.id());
     }
+    if minute == PRUNE_REMINDER_TIME {
+        docker_alerts::record_prune_reminders(&app.db, &date, &prune_reminders(&app.gateway))
+            .await?;
+    }
     Ok(())
 }
 
@@ -268,7 +299,10 @@ async fn update_server(
         if !unchanged {
             break;
         }
-        if check(app, checks, &candidate).await? {
+        if check(app, checks, &candidate)
+            .await?
+            .is_some_and(|image| image.available)
+        {
             let id = Uuid::new_v4();
             match operations::auto_update(app, id, agent.into_uuid(), candidate.docker_id, &config)
                 .await
