@@ -5,6 +5,7 @@ import {
   ArrowDown,
   ArrowRight,
   Bell,
+  Megaphone,
   RefreshCw,
   Server,
 } from 'lucide-react'
@@ -316,7 +317,12 @@ function NotificationFeed({
       ) : current?.alerts.length ? (
         <ul className='divide-y'>
           {current.alerts.map((alert) => {
-            const Icon = alert.source === 'UPTIME' ? Activity : Server
+            const Icon =
+              alert.details?.kind === 'announcement'
+                ? Megaphone
+                : alert.source === 'UPTIME'
+                  ? Activity
+                  : Server
             const unread = previouslySeen != null && alert.id > previouslySeen
             return (
               <li
@@ -329,7 +335,14 @@ function NotificationFeed({
                   <Icon className='size-4' aria-hidden='true' />
                 </span>
                 <div className='min-w-0 space-y-1'>
-                  <p className='text-sm wrap-anywhere'>{alert.message}</p>
+                  {alert.details?.title && (
+                    <p className='text-sm font-medium wrap-anywhere'>
+                      {alert.details.title}
+                    </p>
+                  )}
+                  <p className='text-sm wrap-anywhere whitespace-pre-line'>
+                    {alert.message}
+                  </p>
                   <time
                     dateTime={alert.created_at}
                     title={formatTime(alert.created_at, timeZone)}

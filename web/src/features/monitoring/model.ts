@@ -151,6 +151,7 @@ export type AlertEntry = {
   timestamp: string
   message: string
   source: AlertSource
+  details?: { kind?: string; title?: string } | null
 }
 export type AlertThreshold = {
   enabled: boolean
