@@ -1,11 +1,7 @@
-## Summary
+## What changed?
 
-<!-- Describe the change, why it is needed, and any related issue. -->
+<!-- Describe the change and why it helps. Link an issue if one exists. -->
 
-## Validation
+## How did you check it?
 
-<!-- List the Rust or web checks you ran and their results. For shared monitoring UI changes, include results from both consoles. -->
-
-## Compatibility and operations
-
-<!-- If relevant, describe changes to configuration, persisted data, or agent compatibility and how you checked existing installations. -->
+<!-- Name the Rust or console checks you ran. For shared UI edits, include the results for both consoles. Mention any changes to configuration, persisted data, or Agent compatibility. -->
