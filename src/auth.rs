@@ -676,10 +676,7 @@ async fn issue(
 
 async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoResponse, Problem> {
     if let Some(hash) = credential(&app, &headers) {
-        sqlx::query("DELETE FROM operator_session WHERE token_hash = ?1")
-            .bind(hash.as_slice())
-            .execute(&app.db)
-            .await?;
+        crate::cloud::notifications::end_session(&app, &hash).await?;
     }
     Ok((
         [(header::SET_COOKIE, cookie(&app, "", 0))],

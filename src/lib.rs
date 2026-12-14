@@ -55,6 +55,7 @@ use url::Url;
 struct App {
     db: SqlitePool,
     config: Arc<Config>,
+    cloud_client: reqwest::Client,
     auth_limits: Arc<auth::RateLimit>,
     grpc_limits: Arc<auth::RateLimit>,
     socket_limits: Arc<auth::RateLimit>,
@@ -187,6 +188,7 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error + Send + S
     let app = App {
         db,
         config: config.clone(),
+        cloud_client: cloud_client.clone(),
         auth_limits: Arc::new(auth::RateLimit::new(8, 45, 60)),
         grpc_limits: Arc::new(auth::RateLimit::new(30, 300, 60)),
         socket_limits: Arc::new(auth::RateLimit::new(30, 300, 60)),
