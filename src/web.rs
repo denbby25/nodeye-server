@@ -705,6 +705,32 @@ async fn execute(
         Command::RemoveProbe { probe } => monitor::remove(&app.db, actor, probe).await,
         Command::AlertSettings => Ok(json!(alerts::settings(&app.db).await?)),
         Command::SaveAlertSettings { settings } => alerts::save(&app.db, actor, settings).await,
+        Command::Vulnerabilities {
+            agent,
+            scope,
+            page,
+            target,
+            search,
+        } if connection.mobile => {
+            super::vulnerabilities::read(
+                app,
+                agent,
+                scope,
+                page,
+                target.as_deref(),
+                search.as_deref(),
+            )
+            .await
+        }
+        Command::SetVulnerabilityChecks { agent, enabled } if connection.mobile => {
+            super::vulnerabilities::set_enabled(app, actor, agent, enabled).await
+        }
+        Command::ScanVulnerabilities { agent } if connection.mobile => {
+            super::vulnerabilities::queue(app, agent).await
+        }
+        Command::Vulnerabilities { .. }
+        | Command::SetVulnerabilityChecks { .. }
+        | Command::ScanVulnerabilities { .. } => Err(Problem::FORBIDDEN),
         Command::TimeZones => Ok(json!(settings::time_zones().collect::<Vec<_>>())),
         Command::SaveAutoUpdates { agent, settings } => {
             settings::save_auto_updates(app, actor, agent, settings).await

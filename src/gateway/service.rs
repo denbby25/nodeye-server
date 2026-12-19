@@ -111,7 +111,10 @@ async fn accept_session(
                 if updated.rows_affected() == 0 {
                     return Err(unauthenticated());
                 }
-                drive(&app, &identity, inbound, &sender, cancel, recovers_prune).await
+                tokio::select! {
+                    result = drive(&app, &identity, inbound, &sender, cancel, recovers_prune) => result,
+                    _ = crate::vulnerabilities::run(&app, agent) => Ok(()),
+                }
             }
             .await;
         app.gateway.remove(agent);
@@ -409,6 +412,9 @@ async fn drive(
                     );
                 }
                 app.gateway.finish_image_check(agent, result);
+            }
+            Some(AgentPayload::VulnerabilityChunk(chunk)) => {
+                app.gateway.accept_vulnerability_chunk(agent, chunk);
             }
             Some(AgentPayload::UptimeResult(result)) if supports_uptime && result.sequence > 0 => {
                 if result.sequence > uptime_ack {
