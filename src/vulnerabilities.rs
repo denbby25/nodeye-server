@@ -4,7 +4,10 @@ use chrono::Utc;
 use nodeye_monitoring::{
     alerts::{Category, Details, Source, State},
     gateway::{CHECKS_DISABLED, Gateway, Problem as GatewayProblem},
-    vulnerabilities::{DAILY_SCAN, RETRY_INTERVAL, Report, SCAN_LEASE, Scope, local_midnight},
+    vulnerabilities::{
+        DAILY_SCAN, RETRY_INTERVAL, Report, SCAN_LEASE, ScanResult, Scope, local_midnight,
+        visible_scan_error,
+    },
 };
 use serde_json::{Value, json};
 use sqlx::{SqlitePool, types::Json};
@@ -16,6 +19,8 @@ use crate::{
     auth::Problem,
 };
 
+mod store;
+
 #[derive(sqlx::FromRow)]
 struct Snapshot {
     enabled: bool,
@@ -24,6 +29,7 @@ struct Snapshot {
     scanned_at: Option<i64>,
     error: Option<String>,
     report: Option<Json<Report>>,
+    report_id: Option<String>,
 }
 
 pub(super) async fn read(
@@ -34,16 +40,27 @@ pub(super) async fn read(
     target: Option<&str>,
     search: Option<&str>,
 ) -> Result<Value, Problem> {
+    let mut tx = app.db.begin().await?;
     let value: Snapshot = sqlx::query_as(
         "SELECT COALESCE(v.enabled,false) AS enabled, COALESCE(v.next_scan,0) AS next_scan,
-                COALESCE(v.lease_until,0) AS lease_until, v.scanned_at, v.error, v.report
+                COALESCE(v.lease_until,0) AS lease_until, v.scanned_at, v.error, v.report, v.report_id
          FROM agent a LEFT JOIN vulnerability_scan v ON v.agent_id=a.id
          WHERE a.id=?1 AND a.ready",
     )
     .bind(agent.hyphenated())
-    .fetch_optional(&app.db)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or(Problem::MISSING)?;
+    let page = page.unwrap_or(1);
+    let results = if let Some(report) = value.report_id {
+        store::page(&mut tx, report, scope, page, target, search).await?
+    } else {
+        value
+            .report
+            .map_or_else(Report::default, |report| report.0)
+            .page(scope, page, target, search)
+    };
+    tx.commit().await?;
     let now = Utc::now().timestamp();
     let online = app.gateway.online().contains(&agent);
     Ok(json!({
@@ -55,10 +72,8 @@ pub(super) async fn read(
         "running": value.enabled && value.lease_until > now,
         "progress": app.gateway.vulnerability_progress(agent),
         "scanned_at": value.scanned_at,
-        "error": value.error,
-        "results": value.report.map_or_else(Report::default, |report| report.0).page(
-            scope, page.unwrap_or(1), target, search
-        ),
+        "error": value.error.as_deref().filter(|message| visible_scan_error(message)),
+        "results": results,
     }))
 }
 
@@ -85,7 +100,7 @@ pub(super) async fn set_enabled(
         .await?
     } else {
         sqlx::query(
-            "UPDATE vulnerability_scan SET enabled=false, lease_until=0
+            "UPDATE vulnerability_scan SET enabled=false, lease_until=0, pending_report_id=NULL
              WHERE agent_id=?1 AND enabled",
         )
         .bind(agent.hyphenated())
@@ -93,6 +108,9 @@ pub(super) async fn set_enabled(
         .await?
     };
     if changed.rows_affected() > 0 {
+        if !enabled {
+            store::discard_stale(&mut tx, agent).await?;
+        }
         let action = if enabled {
             "Enabled vulnerability checks"
         } else {
@@ -185,8 +203,10 @@ async fn scan_due(db: &SqlitePool, gateway: &Gateway, agent: Uuid) -> Result<(),
     let midnight = local_midnight(now, &crate::settings::time_zone(db).await?);
     let now = now.timestamp();
     let lease = now + SCAN_LEASE;
+    let pending = Uuid::new_v4();
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let claimed = sqlx::query(
-        "UPDATE vulnerability_scan SET lease_until=?3, next_scan=?3
+        "UPDATE vulnerability_scan SET lease_until=?3, next_scan=?3, pending_report_id=?6
          WHERE agent_id=?1 AND enabled AND lease_until<=?2
            AND ((next_scan>=0 AND next_scan<=?2) OR (next_scan=?4 AND scanned_at<?5))
            AND EXISTS (SELECT 1 FROM agent a WHERE a.id=?1 AND a.ready AND a.enabled)",
@@ -196,75 +216,160 @@ async fn scan_due(db: &SqlitePool, gateway: &Gateway, agent: Uuid) -> Result<(),
     .bind(lease)
     .bind(DAILY_SCAN)
     .bind(midnight)
-    .execute(db)
+    .bind(pending.hyphenated())
+    .execute(&mut *tx)
     .await?;
     if claimed.rows_affected() == 0 {
+        tx.commit().await?;
         return Ok(());
     }
-    let report = gateway.scan_vulnerabilities(agent).await;
-    complete(db, agent, lease, report).await
+    // The report ID marks staging rows until completion makes this snapshot visible.
+    store::discard_stale(&mut tx, agent).await?;
+    store::create(&mut tx, agent, pending).await?;
+    tx.commit().await?;
+    let result = gateway
+        .scan_vulnerabilities(agent, pending, |batch| {
+            store::store(db, agent, pending, batch)
+        })
+        .await;
+    match result {
+        Ok(report) => complete(db, agent, lease, Some(pending), report).await,
+        Err(error) => {
+            complete(db, agent, lease, Some(pending), None).await?;
+            Err(error)
+        }
+    }
+}
+
+pub(crate) async fn expire_staging(db: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let expired: Vec<(String, String)> = sqlx::query_as(
+        "SELECT agent_id,pending_report_id FROM vulnerability_scan
+         WHERE pending_report_id IS NOT NULL AND lease_until<=?1
+         ORDER BY lease_until,agent_id LIMIT 4",
+    )
+    .bind(Utc::now().timestamp())
+    .fetch_all(&mut *tx)
+    .await?;
+    for (agent, report) in &expired {
+        sqlx::query(
+            "UPDATE vulnerability_scan SET lease_until=0,pending_report_id=NULL
+             WHERE agent_id=?1 AND pending_report_id=?2",
+        )
+        .bind(agent)
+        .bind(report)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM vulnerability_report WHERE agent_id=?1 AND id=?2
+               AND NOT EXISTS (SELECT 1 FROM vulnerability_scan s
+                   WHERE s.agent_id=?1 AND s.report_id=vulnerability_report.id)",
+        )
+        .bind(agent)
+        .bind(report)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    if !expired.is_empty() {
+        log::debug!(
+            "Removed {} expired vulnerability scan reports",
+            expired.len()
+        );
+    }
+    Ok(())
 }
 
 async fn complete(
     db: &SqlitePool,
     agent: Uuid,
     lease: i64,
-    report: Option<Report>,
+    pending: Option<Uuid>,
+    result: Option<ScanResult>,
 ) -> Result<(), sqlx::Error> {
     let now = Utc::now().timestamp();
-    let error = report.as_ref().map_or(
-        Some("The agent did not return a scan result. Scan again to retry."),
-        |report| report.error.as_deref(),
-    );
+    let (legacy, batched, error) = match result {
+        Some(ScanResult::Legacy(ref report)) => (
+            report.error.is_none().then_some(report),
+            None,
+            report.error.as_deref(),
+        ),
+        Some(ScanResult::Batched(ref status)) => (
+            None,
+            status.error.is_none().then_some(status),
+            status.error.as_deref(),
+        ),
+        None => (
+            None,
+            None,
+            Some("The agent did not return a scan result. Scan again to retry."),
+        ),
+    };
     let success = error.is_none();
-    let partial = report.as_ref().is_some_and(Report::partial);
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let current: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM vulnerability_scan
+         WHERE agent_id=?1 AND enabled AND lease_until=?2
+           AND pending_report_id IS ?3)",
+    )
+    .bind(agent.hyphenated())
+    .bind(lease)
+    .bind(pending.map(|id| id.to_string()))
+    .fetch_one(&mut *tx)
+    .await?;
+    if !current {
+        return Ok(());
+    }
+    let active = pending.filter(|_| batched.is_some());
+    let partial = if let Some((id, status)) = active.zip(batched) {
+        store::finalize(&mut tx, id, status).await?
+    } else {
+        legacy.is_some_and(Report::partial)
+    };
     let next = if success && !partial {
         DAILY_SCAN
     } else {
         now + RETRY_INTERVAL
     };
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let changed = sqlx::query(
-        "UPDATE vulnerability_scan SET lease_until=0, next_scan=CASE WHEN next_scan=0 THEN 0 ELSE ?3 END,
-                scanned_at=COALESCE(?4,scanned_at), report=COALESCE(?5,report), error=?6
+        "UPDATE vulnerability_scan
+         SET lease_until=0, pending_report_id=NULL, next_scan=CASE WHEN next_scan=0 THEN 0 ELSE ?3 END,
+             scanned_at=COALESCE(?4,scanned_at),
+             report=CASE WHEN ?4 IS NULL THEN report ELSE ?5 END,
+             report_id=CASE WHEN ?4 IS NULL THEN report_id ELSE ?6 END,
+             error=?7
          WHERE agent_id=?1 AND enabled AND lease_until=?2
+           AND pending_report_id IS ?8
            AND EXISTS (SELECT 1 FROM agent a WHERE a.id=?1 AND a.ready AND a.enabled)",
-    ).bind(agent.hyphenated()).bind(lease).bind(next)
-        .bind(success.then_some(now)).bind(report.as_ref().filter(|_| success).map(Json)).bind(error)
-        .execute(&mut * tx).await?;
+    ).bind(agent.hyphenated()).bind(lease).bind(next).bind(success.then_some(now)).bind(legacy.map(Json))
+        .bind(active.map(|id| id.to_string())).bind(error).bind(pending.map(|id| id.to_string())).execute(&mut *tx).await?;
     if changed.rows_affected() == 0 {
         return Ok(());
     }
-    if let Some(report) = report.as_ref().filter(|_| success) {
+    store::discard_stale(&mut tx, agent).await?;
+    if success {
         let settings: Option<Json<nodeye_monitoring::alerts::Settings>> =
             sqlx::query_scalar("SELECT alert_settings FROM local_instance")
                 .fetch_optional(&mut *tx)
                 .await?;
         if settings.is_some_and(|settings| settings.0.vulnerabilities_enabled()) {
-            for (key, target, id) in report.critical() {
-                let inserted = sqlx::query(
-                    "INSERT INTO vulnerability_notice (agent_id,target,vulnerability)
-                     VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",
-                )
-                .bind(agent.hyphenated())
-                .bind(key)
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-                if inserted.rows_affected() > 0 {
-                    alerts::record(
-                        &mut tx,
-                        Source::Server,
-                        Some(&agent.to_string()),
-                        &format!("{} is affected by {id}.", target.name),
-                        Some(Details {
-                            kind: Category::Vulnerability,
-                            state: State::Critical,
-                            target_id: Some(agent),
-                            monitor_kind: None,
-                        }),
-                    )
-                    .await?;
+            if let Some(report) = legacy {
+                for (key, target, id) in report.critical() {
+                    notify(&mut tx, agent, &key, &target.name, id).await?;
+                }
+            }
+            if let Some(report) = active {
+                let mut after = (String::new(), String::new(), String::new());
+                loop {
+                    let batch =
+                        store::critical(&mut tx, report, (&after.0, &after.1, &after.2)).await?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    for (source, key, id, name) in batch {
+                        notify(&mut tx, agent, &format!("{source}:{key}"), &name, &id).await?;
+                        after = (source, key, id);
+                    }
                 }
             }
         }
@@ -274,6 +379,40 @@ async fn complete(
         log::warn!("Vulnerability scan for agent {agent} completed with errors");
     } else {
         log::debug!("Completed vulnerability scan for agent {agent}");
+    }
+    Ok(())
+}
+
+async fn notify(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    agent: Uuid,
+    key: &str,
+    name: &str,
+    id: &str,
+) -> Result<(), sqlx::Error> {
+    let inserted = sqlx::query(
+        "INSERT INTO vulnerability_notice (agent_id,target,vulnerability)
+         VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",
+    )
+    .bind(agent.hyphenated())
+    .bind(key)
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
+    if inserted.rows_affected() > 0 {
+        alerts::record(
+            tx,
+            Source::Server,
+            Some(&agent.to_string()),
+            &format!("{name} is affected by {id}."),
+            Some(Details {
+                kind: Category::Vulnerability,
+                state: State::Critical,
+                target_id: Some(agent),
+                monitor_kind: None,
+            }),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -294,6 +433,240 @@ mod tests {
             }]},
             "host": {"targets": []}
         })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn large_batched_report_is_staged_and_an_interrupted_retry_keeps_it() {
+        use crate::protocol::{self as wire, server_frame::Payload};
+        use nodeye_monitoring::vulnerabilities::{
+            BatchFinding, BatchTarget, CHUNK_BYTES, Finding, LEGACY_MAX_REPORT, ReportBatch,
+            ReportSource, ReportStatus, Severity,
+        };
+        use tokio::sync::{mpsc, watch};
+
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+        let agent = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent (id,name,token_hash,ready) VALUES (?1,'Host',X'01',true)")
+            .bind(agent.hyphenated())
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO vulnerability_scan (agent_id,enabled) VALUES (?1,true)")
+            .bind(agent.hyphenated())
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let gateway = Gateway::default();
+        let (sender, mut commands) = mpsc::channel(2);
+        gateway
+            .register(
+                agent,
+                &wire::AgentHello {
+                    capabilities: vec![wire::Capability::VulnerabilityScan.into()],
+                    ..Default::default()
+                },
+                sender,
+                watch::channel(false).0,
+                Default::default(),
+            )
+            .unwrap();
+        let target = |key: &str| BatchTarget {
+            source: ReportSource::Docker,
+            group_key: "shared-image".into(),
+            key: key.into(),
+            name: key.into(),
+            version: "latest".into(),
+            container: Some(format!("container-{key}")),
+            error: None,
+        };
+        let send_batch = async |request: &wire::ScanVulnerabilities, batch: ReportBatch| {
+            let done = matches!(batch, ReportBatch::Complete(_));
+            let data = serde_json::to_vec(&batch).unwrap();
+            assert!(data.len() <= CHUNK_BYTES);
+            let size = data.len();
+            gateway
+                .accept_vulnerability_chunk(
+                    agent,
+                    wire::VulnerabilityChunk {
+                        request_id: request.request_id.clone(),
+                        data,
+                        done,
+                        batched_report: true,
+                        progress: None,
+                    },
+                )
+                .await;
+            size
+        };
+        let respond = async {
+            let Some(Payload::ScanVulnerabilities(request)) =
+                commands.recv().await.unwrap().unwrap().payload
+            else {
+                panic!("expected vulnerability request");
+            };
+            assert!(request.batched_report);
+            send_batch(
+                &request,
+                ReportBatch::Targets(vec![target("web"), target("worker")]),
+            )
+            .await;
+            let padding = "a".repeat(180);
+            let mut bytes = 0;
+            for batch in 0..110 {
+                bytes += send_batch(
+                    &request,
+                    ReportBatch::Findings(
+                        (0..128)
+                            .map(|row| BatchFinding {
+                                source: ReportSource::Docker,
+                                group_key: "shared-image".into(),
+                                finding: Finding {
+                                    id: format!("CVE-fixture-{batch:03}-{row:03}"),
+                                    severity: Severity::High,
+                                    package: padding.clone(),
+                                    installed: padding.clone(),
+                                    fixed: padding.clone(),
+                                },
+                            })
+                            .collect(),
+                    ),
+                )
+                .await;
+            }
+            assert!(bytes > LEGACY_MAX_REPORT);
+            let staged: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM vulnerability_report_finding")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert!(staged > 0);
+            let active: Option<String> =
+                sqlx::query_scalar("SELECT report_id FROM vulnerability_scan")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert!(active.is_none());
+            send_batch(&request, ReportBatch::Complete(ReportStatus::default())).await;
+        };
+        let (completed, ()) = tokio::join!(scan_due(&db, &gateway, agent), respond);
+        completed.unwrap();
+        let active: String = sqlx::query_scalar("SELECT report_id FROM vulnerability_scan")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        let mut conn = db.acquire().await.unwrap();
+        let list = store::page(
+            &mut conn,
+            active.clone(),
+            Scope::All,
+            1,
+            None,
+            Some("cve-fixture-109-127"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(list["total"], 2);
+        assert_eq!(list["rows"][0]["findings"], 14080);
+        let detail = store::page(
+            &mut conn,
+            active.clone(),
+            Scope::Docker,
+            470,
+            Some("worker"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail["total"], 14080);
+        assert_eq!(detail["findings"].as_array().unwrap().len(), 10);
+        assert_eq!(detail["more"], false);
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vulnerability_report_finding")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(rows, 14080);
+        drop(conn);
+
+        queue(&db, &gateway, agent).await.unwrap();
+        let interrupted = async {
+            let Some(Payload::ScanVulnerabilities(request)) =
+                commands.recv().await.unwrap().unwrap().payload
+            else {
+                panic!("expected queued vulnerability request");
+            };
+            send_batch(&request, ReportBatch::Targets(vec![target("unpublished")])).await;
+            gateway
+                .accept_vulnerability_chunk(
+                    agent,
+                    wire::VulnerabilityChunk {
+                        request_id: request.request_id,
+                        data: vec![0],
+                        done: true,
+                        batched_report: true,
+                        progress: None,
+                    },
+                )
+                .await;
+        };
+        let (completed, ()) = tokio::join!(scan_due(&db, &gateway, agent), interrupted);
+        completed.unwrap();
+        let (still_active, pending): (String, Option<String>) =
+            sqlx::query_as("SELECT report_id,pending_report_id FROM vulnerability_scan")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(still_active, active);
+        assert!(pending.is_none());
+        let reports: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vulnerability_report")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(reports, 1);
+
+        // A disconnected agent can leave an unfinished report behind until its lease expires.
+        let abandoned = Uuid::new_v4();
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        store::create(&mut tx, agent, abandoned).await.unwrap();
+        sqlx::query(
+            "UPDATE vulnerability_scan SET pending_report_id=?1,lease_until=?2 WHERE agent_id=?3",
+        )
+        .bind(abandoned.hyphenated())
+        .bind(Utc::now().timestamp() + SCAN_LEASE)
+        .bind(agent.hyphenated())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        expire_staging(&db).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM vulnerability_report")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            2
+        );
+        sqlx::query("UPDATE vulnerability_scan SET lease_until=0 WHERE agent_id=?1")
+            .bind(agent.hyphenated())
+            .execute(&db)
+            .await
+            .unwrap();
+        expire_staging(&db).await.unwrap();
+        let (published, pending): (String, Option<String>) =
+            sqlx::query_as("SELECT report_id,pending_report_id FROM vulnerability_scan")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(published, active);
+        assert!(pending.is_none());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM vulnerability_report")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -342,42 +715,48 @@ mod tests {
             );
             let encoded = serde_json::to_vec(&report("CVE-fixture", "1")).unwrap();
             // A response for another request must not be appended to the report.
-            gateway.accept_vulnerability_chunk(
-                agent,
-                wire::VulnerabilityChunk {
-                    request_id: Uuid::new_v4().to_string(),
-                    data: vec![0],
-                    done: true,
-                    ..Default::default()
-                },
-            );
+            gateway
+                .accept_vulnerability_chunk(
+                    agent,
+                    wire::VulnerabilityChunk {
+                        request_id: Uuid::new_v4().to_string(),
+                        data: vec![0],
+                        done: true,
+                        ..Default::default()
+                    },
+                )
+                .await;
             assert!(gateway.vulnerability_progress(agent).is_none());
-            gateway.accept_vulnerability_chunk(
-                agent,
-                wire::VulnerabilityChunk {
-                    request_id: request.request_id.clone(),
-                    progress: Some(wire::VulnerabilityProgress {
-                        phase: wire::vulnerability_progress::Phase::DockerImages.into(),
-                        image: 2,
-                        images: 7,
-                    }),
-                    ..Default::default()
-                },
-            );
+            gateway
+                .accept_vulnerability_chunk(
+                    agent,
+                    wire::VulnerabilityChunk {
+                        request_id: request.request_id.clone(),
+                        progress: Some(wire::VulnerabilityProgress {
+                            phase: wire::vulnerability_progress::Phase::DockerImages.into(),
+                            image: 2,
+                            images: 7,
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await;
             assert_eq!(
                 gateway.vulnerability_progress(agent),
                 Some(json!({"phase": "docker_images", "image": 2, "images": 7}))
             );
             for (index, bytes) in encoded.chunks(100).enumerate() {
-                gateway.accept_vulnerability_chunk(
-                    agent,
-                    wire::VulnerabilityChunk {
-                        request_id: request.request_id.clone(),
-                        data: bytes.to_vec(),
-                        done: (index + 1) * 100 >= encoded.len(),
-                        ..Default::default()
-                    },
-                );
+                gateway
+                    .accept_vulnerability_chunk(
+                        agent,
+                        wire::VulnerabilityChunk {
+                            request_id: request.request_id.clone(),
+                            data: bytes.to_vec(),
+                            done: (index + 1) * 100 >= encoded.len(),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
             }
         };
         let (result, _) = tokio::join!(scan_due(&db, &gateway, agent), respond());
@@ -487,9 +866,15 @@ mod tests {
                 .execute(&db)
                 .await
                 .unwrap();
-            complete(&db, agent, lease, Some(report(finding, version)))
-                .await
-                .unwrap();
+            complete(
+                &db,
+                agent,
+                lease,
+                None,
+                Some(ScanResult::Legacy(report(finding, version))),
+            )
+            .await
+            .unwrap();
         }
         let queued: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT a.message, a.details ->> '$.state', a.details ->> '$.target_id'

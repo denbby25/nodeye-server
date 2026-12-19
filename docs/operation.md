@@ -24,6 +24,22 @@ Open **Docker** to select a server and see its resource overview and container, 
 
 The image update checker runs every hour. The audit log and alert retention settings default to 90 days. Change the searchable time zone and retention in **Settings → General**.
 
+## Vulnerability monitoring
+
+Open a server’s settings in the mobile app, turn on **Enable vulnerability checks**, and save. Checks are off by default. The [agent runs Trivy](https://github.com/denbby25/nodeye-agent/blob/main/docs/operation.md#vulnerability-monitoring) on the host’s packages and the local images used by Docker containers, including stopped containers.
+
+Open **Vulnerability** to follow the scan or choose **Scan now**. The badge counts critical findings across all sources. Filter by **Docker** or **Host** and select a result to see affected packages and available fixes.
+
+The server requests a scan when you enable checks and daily at midnight in the installation time zone. Failed or incomplete scans retry after 30 minutes. The server stores the latest report and can alert you about critical findings. See the [Trivy notices](third-party.md#vulnerability-scanning).
+
+<img src="screenshots/vulnerability.webp" width="360" alt="Mobile Vulnerability tab showing critical findings for Docker images and host packages">
+
+## Disk usage
+
+In the mobile app, select **Storage** and choose a mounted filesystem. Open a folder to see which files and subfolders use the most space. The Linux agent calculates folder totals recursively within the selected filesystem.
+
+<img src="screenshots/disk-usage.webp" width="360" alt="Storage details with disk capacity and files and folders listed largest first">
+
 ## Uptime monitoring
 
 Choose an agent for each monitor in **Uptime**. The agent runs HTTP, DNS, network, service, and other checks from its own network and keeps its latest assignments during a connection interruption. A monitor assigned to a disconnected agent appears Offline.

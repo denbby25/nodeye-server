@@ -560,6 +560,9 @@ pub async fn run(app: App) {
             if let Err(error) = crate::prune::expire(&app.db).await {
                 log::error!("Docker prune journal cleanup failed: {error}");
             }
+            if let Err(error) = crate::vulnerabilities::expire_staging(&app.db).await {
+                log::error!("Vulnerability report cleanup failed: {error}");
+            }
         }
     }
 }

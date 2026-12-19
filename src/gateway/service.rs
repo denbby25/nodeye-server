@@ -414,7 +414,7 @@ async fn drive(
                 app.gateway.finish_image_check(agent, result);
             }
             Some(AgentPayload::VulnerabilityChunk(chunk)) => {
-                app.gateway.accept_vulnerability_chunk(agent, chunk);
+                app.gateway.accept_vulnerability_chunk(agent, chunk).await;
             }
             Some(AgentPayload::UptimeResult(result)) if supports_uptime && result.sequence > 0 => {
                 if result.sequence > uptime_ack {
