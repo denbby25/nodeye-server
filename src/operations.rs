@@ -305,7 +305,7 @@ pub(crate) async fn record_result(
                     .as_ref()
                     .map(|error| error.message.chars().take(512).collect::<String>()),
             )
-            .bind(replacement)
+            .bind(&replacement)
             .fetch_optional(&mut *tx)
             .await?;
             if let Some((actor, action, target, false, ip)) =
@@ -317,6 +317,20 @@ pub(crate) async fn record_result(
                     ip_address: ip.as_deref().and_then(|value| value.parse().ok()),
                 };
                 audit::record(&mut tx, actor, Module::Docker, description, target).await?;
+            }
+            // A confirmed replacement needs a new report, even if the phone disconnected.
+            if state == "succeeded"
+                && replacement.is_some()
+                && updated
+                    .as_ref()
+                    .is_some_and(|(_, action, _, _, _)| action == "recreate")
+            {
+                sqlx::query(
+                    "UPDATE vulnerability_scan SET next_scan=0 WHERE agent_id=?1 AND enabled",
+                )
+                .bind(agent.hyphenated())
+                .execute(&mut *tx)
+                .await?;
             }
             tx.commit().await?;
             if let Some((actor, action, target, _, _)) = updated {

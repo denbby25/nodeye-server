@@ -20,6 +20,7 @@ mod time_zone;
 mod uptime_heartbeat;
 mod uptime_history;
 use nodeye_monitoring::uptime_settings;
+mod vulnerabilities;
 mod web;
 
 pub use nodeye_monitoring::protocol;
