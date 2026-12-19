@@ -53,6 +53,7 @@ pub(super) async fn read(
         "can_update": app.gateway.recreate(agent),
         "queued": value.enabled && value.next_scan == 0 && value.lease_until <= now,
         "running": value.enabled && value.lease_until > now,
+        "progress": app.gateway.vulnerability_progress(agent),
         "scanned_at": value.scanned_at,
         "error": value.error,
         "results": value.report.map_or_else(Report::default, |report| report.0).page(
@@ -107,22 +108,28 @@ pub(super) async fn set_enabled(
     Ok(json!({"enabled": enabled}))
 }
 
-pub(super) async fn queue(app: &App, agent: Uuid) -> Result<Value, Problem> {
-    if !app.gateway.can_scan_vulnerabilities(agent) {
+pub(super) async fn queue(
+    db: &SqlitePool,
+    gateway: &Gateway,
+    agent: Uuid,
+) -> Result<Value, Problem> {
+    if !gateway.can_scan_vulnerabilities(agent) {
         return Err(GatewayProblem::OFFLINE.into());
     }
-    let enabled: Option<bool> = sqlx::query_scalar(
-        "UPDATE vulnerability_scan SET next_scan=0, error=NULL
+    let now = Utc::now().timestamp();
+    let running: bool = sqlx::query_scalar(
+        "UPDATE vulnerability_scan
+         SET next_scan=CASE WHEN lease_until>?2 THEN next_scan ELSE 0 END,
+             error=CASE WHEN lease_until>?2 THEN error ELSE NULL END
          WHERE agent_id=?1 AND enabled
-         RETURNING enabled",
+         RETURNING lease_until>?2",
     )
     .bind(agent.hyphenated())
-    .fetch_optional(&app.db)
-    .await?;
-    if enabled.is_none() {
-        return Err(CHECKS_DISABLED.into());
-    }
-    Ok(json!({"queued": true}))
+    .bind(now)
+    .fetch_optional(db)
+    .await?
+    .ok_or(CHECKS_DISABLED)?;
+    Ok(json!({"queued": !running, "running": running}))
 }
 
 pub(super) async fn run(app: &App, agent: Uuid) {
@@ -329,6 +336,10 @@ mod tests {
             else {
                 panic!("expected vulnerability request");
             };
+            assert_eq!(
+                queue(&db, &gateway, agent).await.unwrap(),
+                json!({"queued": false, "running": true})
+            );
             let encoded = serde_json::to_vec(&report("CVE-fixture", "1")).unwrap();
             // A response for another request must not be appended to the report.
             gateway.accept_vulnerability_chunk(
@@ -337,7 +348,25 @@ mod tests {
                     request_id: Uuid::new_v4().to_string(),
                     data: vec![0],
                     done: true,
+                    ..Default::default()
                 },
+            );
+            assert!(gateway.vulnerability_progress(agent).is_none());
+            gateway.accept_vulnerability_chunk(
+                agent,
+                wire::VulnerabilityChunk {
+                    request_id: request.request_id.clone(),
+                    progress: Some(wire::VulnerabilityProgress {
+                        phase: wire::vulnerability_progress::Phase::DockerImages.into(),
+                        image: 2,
+                        images: 7,
+                    }),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                gateway.vulnerability_progress(agent),
+                Some(json!({"phase": "docker_images", "image": 2, "images": 7}))
             );
             for (index, bytes) in encoded.chunks(100).enumerate() {
                 gateway.accept_vulnerability_chunk(
@@ -346,12 +375,14 @@ mod tests {
                         request_id: request.request_id.clone(),
                         data: bytes.to_vec(),
                         done: (index + 1) * 100 >= encoded.len(),
+                        ..Default::default()
                     },
                 );
             }
         };
         let (result, _) = tokio::join!(scan_due(&db, &gateway, agent), respond());
         result.unwrap();
+        assert!(gateway.vulnerability_progress(agent).is_none());
         let (next, lease, stored): (i64, i64, Json<Report>) = sqlx::query_as(
             "SELECT next_scan, lease_until, report FROM vulnerability_scan WHERE agent_id=?1",
         )
