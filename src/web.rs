@@ -726,7 +726,7 @@ async fn execute(
             super::vulnerabilities::set_enabled(app, actor, agent, enabled).await
         }
         Command::ScanVulnerabilities { agent } if connection.mobile => {
-            super::vulnerabilities::queue(app, agent).await
+            super::vulnerabilities::queue(&app.db, &app.gateway, agent).await
         }
         Command::Vulnerabilities { .. }
         | Command::SetVulnerabilityChecks { .. }
