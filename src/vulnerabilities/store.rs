@@ -1,4 +1,4 @@
-use nodeye_monitoring::vulnerabilities::{PAGE_SIZE, ReportBatch, ReportStatus, Scope};
+use nodeye_monitoring::vulnerabilities::{PAGE_SIZE, Report, ReportBatch, ReportStatus, Scope};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -249,23 +249,48 @@ pub(super) async fn page(
     )
 }
 
-pub(super) async fn critical(
+pub(super) async fn record_legacy_critical(
     conn: &mut SqliteConnection,
+    agent: Uuid,
+    report: &Report,
+) -> Result<u64, sqlx::Error> {
+    let rows: Vec<_> = report.critical().collect();
+    let mut inserted = 0;
+    for batch in rows.chunks(256) {
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO vulnerability_notice (agent_id, target, vulnerability) ",
+        );
+        query.push_values(batch, |mut row, (key, _, id)| {
+            row.push_bind(agent.hyphenated())
+                .push_bind(key)
+                .push_bind(*id);
+        });
+        inserted += query
+            .push(" ON CONFLICT DO NOTHING")
+            .build()
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+    }
+    Ok(inserted)
+}
+
+pub(super) async fn record_new_critical(
+    conn: &mut SqliteConnection,
+    agent: Uuid,
     report: Uuid,
-    after: (&str, &str, &str),
-) -> Result<Vec<(String, String, String, String)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT DISTINCT t.source, t.target_key, f.vulnerability, t.name
+) -> Result<u64, sqlx::Error> {
+    let inserted = sqlx::query(
+        "INSERT INTO vulnerability_notice (agent_id, target, vulnerability)
+         SELECT DISTINCT ?1, t.source || ':' || t.target_key, f.vulnerability
          FROM vulnerability_report_target t JOIN vulnerability_report_finding f
            ON f.report_id=t.report_id AND f.source=t.source AND f.group_key=t.group_key
-         WHERE t.report_id=?1 AND t.critical>0 AND f.severity_rank=0
-           AND (t.source, t.target_key, f.vulnerability)>(?2,?3,?4)
-         ORDER BY t.source, t.target_key, f.vulnerability LIMIT 100",
+         WHERE t.report_id=?2 AND t.critical>0 AND f.severity_rank=0
+         ON CONFLICT DO NOTHING",
     )
+    .bind(agent.hyphenated())
     .bind(report.hyphenated())
-    .bind(after.0)
-    .bind(after.1)
-    .bind(after.2)
-    .fetch_all(conn)
-    .await
+    .execute(conn)
+    .await?;
+    Ok(inserted.rows_affected())
 }

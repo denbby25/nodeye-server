@@ -353,24 +353,27 @@ async fn complete(
                 .fetch_optional(&mut *tx)
                 .await?;
         if settings.is_some_and(|settings| settings.0.vulnerabilities_enabled()) {
+            let mut new_critical = 0;
             if let Some(report) = legacy {
-                for (key, target, id) in report.critical() {
-                    notify(&mut tx, agent, &key, &target.name, id).await?;
-                }
+                new_critical += store::record_legacy_critical(&mut tx, agent, report).await?;
             }
             if let Some(report) = active {
-                let mut after = (String::new(), String::new(), String::new());
-                loop {
-                    let batch =
-                        store::critical(&mut tx, report, (&after.0, &after.1, &after.2)).await?;
-                    if batch.is_empty() {
-                        break;
-                    }
-                    for (source, key, id, name) in batch {
-                        notify(&mut tx, agent, &format!("{source}:{key}"), &name, &id).await?;
-                        after = (source, key, id);
-                    }
-                }
+                new_critical += store::record_new_critical(&mut tx, agent, report).await?;
+            }
+            if new_critical > 0 {
+                alerts::record(
+                    &mut tx,
+                    Source::Server,
+                    Some(&agent.to_string()),
+                    &format!("New critical vulnerability findings ({new_critical})."),
+                    Some(Details {
+                        kind: Category::Vulnerability,
+                        state: State::Critical,
+                        target_id: Some(agent),
+                        monitor_kind: None,
+                    }),
+                )
+                .await?;
             }
         }
     }
@@ -379,40 +382,6 @@ async fn complete(
         log::warn!("Vulnerability scan for agent {agent} completed with errors");
     } else {
         log::debug!("Completed vulnerability scan for agent {agent}");
-    }
-    Ok(())
-}
-
-async fn notify(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    agent: Uuid,
-    key: &str,
-    name: &str,
-    id: &str,
-) -> Result<(), sqlx::Error> {
-    let inserted = sqlx::query(
-        "INSERT INTO vulnerability_notice (agent_id,target,vulnerability)
-         VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",
-    )
-    .bind(agent.hyphenated())
-    .bind(key)
-    .bind(id)
-    .execute(&mut **tx)
-    .await?;
-    if inserted.rows_affected() > 0 {
-        alerts::record(
-            tx,
-            Source::Server,
-            Some(&agent.to_string()),
-            &format!("{name} is affected by {id}."),
-            Some(Details {
-                kind: Category::Vulnerability,
-                state: State::Critical,
-                target_id: Some(agent),
-                monitor_kind: None,
-            }),
-        )
-        .await?;
     }
     Ok(())
 }
@@ -446,6 +415,8 @@ mod tests {
 
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!().run(&db).await.unwrap();
+        sqlx::query("INSERT INTO local_instance (id,name,password_hash) VALUES ('test','Operator','unused')")
+            .execute(&db).await.unwrap();
         let agent = Uuid::new_v4();
         sqlx::query("INSERT INTO agent (id,name,token_hash,ready) VALUES (?1,'Host',X'01',true)")
             .bind(agent.hyphenated())
@@ -524,7 +495,11 @@ mod tests {
                                 group_key: "shared-image".into(),
                                 finding: Finding {
                                     id: format!("CVE-fixture-{batch:03}-{row:03}"),
-                                    severity: Severity::High,
+                                    severity: if batch == 0 && row < 2 {
+                                        Severity::Critical
+                                    } else {
+                                        Severity::High
+                                    },
                                     package: padding.clone(),
                                     installed: padding.clone(),
                                     fixed: padding.clone(),
@@ -587,6 +562,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, 14080);
+        let alerts: Vec<String> = sqlx::query_scalar("SELECT message FROM alert_event")
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(alerts, ["New critical vulnerability findings (4)."]);
         drop(conn);
 
         queue(&db, &gateway, agent).await.unwrap();
@@ -866,15 +846,13 @@ mod tests {
                 .execute(&db)
                 .await
                 .unwrap();
-            complete(
-                &db,
-                agent,
-                lease,
-                None,
-                Some(ScanResult::Legacy(report(finding, version))),
-            )
-            .await
-            .unwrap();
+            let mut scanned = report(finding, version);
+            let mut additional = scanned.docker.targets[0].findings[0].clone();
+            additional.id = "CVE-other".into();
+            scanned.docker.targets[0].findings.push(additional);
+            complete(&db, agent, lease, None, Some(ScanResult::Legacy(scanned)))
+                .await
+                .unwrap();
         }
         let queued: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT a.message, a.details ->> '$.state', a.details ->> '$.target_id'
@@ -886,7 +864,7 @@ mod tests {
         assert_eq!(
             queued,
             [(
-                "web is affected by CVE-fixture-1.".into(),
+                "New critical vulnerability findings (2).".into(),
                 "critical".into(),
                 agent.to_string(),
             )]
