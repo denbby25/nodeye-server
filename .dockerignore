@@ -10,6 +10,7 @@
 !src/*.rs
 !src/cloud/*.rs
 !src/gateway/*.rs
+!src/vulnerabilities/store.rs
 !src/web/*.rs
 !src/cloudflare-cidrs.txt
 !web/package.json
