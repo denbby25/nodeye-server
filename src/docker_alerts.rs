@@ -19,21 +19,21 @@ pub(crate) async fn record_updates(
         return Ok(());
     }
     // Claim each version and enqueue the combined alert in the same transaction.
-    let fresh: Vec<(Hyphenated, String)> = sqlx::query_as(
+    let fresh: Vec<(Hyphenated, String, String)> = sqlx::query_as(
         "INSERT INTO container_update_notice (agent_id,container,digest)
          SELECT a.id,u.value->>'container',u.value->>'digest'
          FROM json_each(?1) u JOIN agent a ON a.id=u.value->>'agent_id'
          WHERE a.ready AND a.enabled
-         ON CONFLICT DO NOTHING RETURNING agent_id,container",
+         ON CONFLICT DO NOTHING RETURNING agent_id,container,digest",
     )
     .bind(Json(updates))
     .fetch_all(&mut *tx)
     .await?;
     let fresh: Vec<_> = fresh
         .into_iter()
-        .map(|(id, name)| (id.into_uuid(), name))
+        .map(|(id, name, digest)| (id.into_uuid(), name, digest))
         .collect();
-    if let Some((details, message)) = docker_alerts::update_alert(&fresh) {
+    if let Some((details, message)) = docker_alerts::update_alert(updates, &fresh) {
         let agent = details.target_id.map(|id| id.to_string());
         alerts::record(
             &mut tx,
@@ -47,6 +47,27 @@ pub(crate) async fn record_updates(
         log::info!("Recorded Docker updates for {} containers", fresh.len());
     }
     Ok(())
+}
+
+pub(super) async fn record_auto_updates(
+    db: &SqlitePool,
+    agent: Hyphenated,
+    names: &[String],
+) -> Result<(), sqlx::Error> {
+    let Some((details, message)) = docker_alerts::auto_update_alert(agent.into_uuid(), names)
+    else {
+        return Ok(());
+    };
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    alerts::record(
+        &mut tx,
+        Source::Server,
+        Some(&agent.to_string()),
+        &message,
+        Some(details),
+    )
+    .await?;
+    tx.commit().await
 }
 
 pub(crate) async fn record_prune_reminders(
@@ -167,7 +188,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(notifications.len(), 4);
-        assert_eq!(notifications[0].0, "2 containers have updates");
+        assert_eq!(
+            notifications[0].0,
+            "postgres and 1 other container have updates"
+        );
         assert!(notifications[0].1["target_id"].is_null());
         assert_eq!(notifications[1].0, "redis has an update");
         assert_eq!(notifications[1].1["target_id"], first.to_string());

@@ -6,13 +6,13 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     routing::put,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use reqwest::Client;
 use ring::signature::Ed25519KeyPair;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use url::Url;
-use uuid::Uuid;
+use uuid::{Uuid, fmt::Hyphenated};
 
 use crate::{
     App,
@@ -66,9 +66,6 @@ async fn set_device(
     enabled: bool,
 ) -> Result<(StatusCode, HeaderMap), Problem> {
     let session = auth::credential(app, headers).ok_or(Problem::UNAUTHORIZED)?;
-    auth::operator(&app.db, &session)
-        .await?
-        .ok_or(Problem::UNAUTHORIZED)?;
     let ip = client_ip::resolve(peer.ip(), headers, &app.config.cloudflare_ranges);
     if !app.auth_limits.allow(ip) {
         return Err(Problem::LIMITED);
@@ -91,31 +88,20 @@ async fn set_device(
         Problem::UNAVAILABLE.with_cause("Initialize the push device signing key", error.to_string())
     })?;
     let id = identity.instance_id.into_uuid();
-    let timestamp = Utc::now().timestamp();
-    let nonce = Uuid::new_v4();
-    let token = input.token;
-    let message =
-        format!("nodeye-instance-push-device-v1\n{id}\n{timestamp}\n{nonce}\n{enabled}\n{token}");
-    let endpoint = origin
-        .join("/api/instances/notification-devices")
-        .map_err(|error| {
-            Problem::UNAVAILABLE.with_cause("Build the hosted push device URL", error)
-        })?;
-    let response = client
-        .post(endpoint)
-        .json(&serde_json::json!({
-            "id": id, "timestamp": timestamp, "nonce": nonce, "enabled": enabled,
-            "token": token, "signature": signature(&key, &message)
-        }))
-        .send()
+    let session: PushSession = sqlx::query_as(
+        "UPDATE operator_session SET push_session_id = coalesce(push_session_id, ?2)
+         WHERE token_hash = ?1 AND expires_at > strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')
+         RETURNING push_session_id AS session_id, expires_at",
+    )
+    .bind(session.as_slice())
+    .bind(Uuid::new_v4().hyphenated())
+    .fetch_optional(&app.db)
+    .await?
+    .ok_or(Problem::UNAUTHORIZED)?;
+    let status = session
+        .send(client, origin, id, &key, Some(&input.token), enabled)
         .await
-        .map_err(|error| {
-            Problem::UNAVAILABLE.with_cause(
-                "Send push device update to the hosted API",
-                error.without_url(),
-            )
-        })?;
-    let status = response.status();
+        .map_err(|error| Problem::UNAVAILABLE.with_cause("Update the hosted push device", error))?;
     match status {
         StatusCode::NO_CONTENT => {
             let mut headers = HeaderMap::new();
@@ -133,6 +119,7 @@ async fn set_device(
         StatusCode::TOO_MANY_REQUESTS => {
             Err(Problem::LIMITED.with_cause("Hosted push device update", status.to_string()))
         }
+        StatusCode::UNAUTHORIZED => Err(Problem::UNAUTHORIZED),
         StatusCode::GONE => {
             Err(Problem::FORBIDDEN.with_cause("Hosted push device update", status.to_string()))
         }
@@ -143,6 +130,132 @@ async fn set_device(
         )
         .with_cause("Hosted push device update", status.to_string())),
         _ => Err(Problem::UNAVAILABLE.with_cause("Hosted push device update", status.to_string())),
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct PushSession {
+    session_id: Hyphenated,
+    expires_at: DateTime<Utc>,
+}
+
+pub(crate) async fn end_session(app: &App, hash: &[u8; 32]) -> Result<(), Problem> {
+    let deleted: Option<(Option<Hyphenated>, DateTime<Utc>)> = sqlx::query_as(
+        "DELETE FROM operator_session WHERE token_hash = ?1 RETURNING push_session_id, expires_at",
+    )
+    .bind(hash.as_slice())
+    .fetch_optional(&app.db)
+    .await?;
+    if let Some((Some(session_id), expires_at)) = deleted
+        && expires_at > Utc::now()
+    {
+        // The delete has already queued the revocation. Try once before replying to
+        // logout and let the relay retry when the hosted API cannot be reached.
+        let session = PushSession {
+            session_id,
+            expires_at,
+        };
+        let origin = &app.config.cloud_origin;
+        let send = async {
+            let Some(identity) =
+                load_identity(&app.db, origin.as_str())
+                    .await
+                    .map_err(|error| {
+                        RelayError::Local(Failure::new("Read the push relay identity", error))
+                    })?
+            else {
+                return Ok(());
+            };
+            let key = Ed25519KeyPair::from_seed_unchecked(&identity.seed).map_err(|error| {
+                RelayError::Local(Failure::new(
+                    "Initialize the push device signing key",
+                    error.to_string(),
+                ))
+            })?;
+            session
+                .revoke(
+                    &app.db,
+                    &app.cloud_client,
+                    origin,
+                    identity.instance_id.into_uuid(),
+                    &key,
+                )
+                .await
+        };
+        match tokio::time::timeout(Duration::from_secs(3), send).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log::debug!("Push logout revocation will retry: {error:?}"),
+            Err(_) => log::debug!("Push logout revocation timed out and will retry"),
+        }
+    }
+    Ok(())
+}
+
+impl PushSession {
+    async fn send(
+        &self,
+        client: &Client,
+        origin: &Url,
+        id: Uuid,
+        key: &Ed25519KeyPair,
+        token: Option<&str>,
+        enabled: bool,
+    ) -> Result<StatusCode, Failure> {
+        let session_id = self.session_id;
+        let expires_at = self.expires_at.timestamp_millis();
+        let timestamp = Utc::now().timestamp();
+        let nonce = Uuid::new_v4();
+        let message = format!(
+            "nodeye-instance-push-device-v2\n{id}\n{timestamp}\n{nonce}\n{session_id}\n{expires_at}\n{enabled}\n{}",
+            token.unwrap_or_default()
+        );
+        let endpoint = origin
+            .join("/api/instances/notification-devices")
+            .map_err(|error| Failure::new("Build the hosted push device URL", error))?;
+        let response = client
+            .post(endpoint)
+            .json(&serde_json::json!({
+                "id": id, "timestamp": timestamp, "nonce": nonce, "enabled": enabled,
+                "token": token, "sessionId": session_id, "expiresAt": expires_at,
+                "signature": signature(key, &message)
+            }))
+            .send()
+            .await
+            .map_err(|error| {
+                Failure::new(
+                    "Send push device update to the hosted API",
+                    error.without_url(),
+                )
+            })?;
+        Ok(response.status())
+    }
+
+    async fn revoke(
+        &self,
+        db: &SqlitePool,
+        client: &Client,
+        origin: &Url,
+        id: Uuid,
+        key: &Ed25519KeyPair,
+    ) -> Result<(), RelayError> {
+        let status = self
+            .send(client, origin, id, key, None, false)
+            .await
+            .map_err(RelayError::Local)?;
+        if status != StatusCode::NO_CONTENT {
+            return Err(RelayError::Status(status));
+        }
+        sqlx::query("DELETE FROM push_session_revocation WHERE session_id = ?1")
+            .bind(self.session_id)
+            .execute(db)
+            .await
+            .map_err(|error| {
+                RelayError::Local(Failure::new(
+                    "Remove an acknowledged push revocation",
+                    error,
+                ))
+            })?;
+        Ok(())
     }
 }
 
@@ -195,7 +308,7 @@ pub(crate) async fn relay(db: SqlitePool, client: Client, origin: Url) {
     let mut delay = 3;
     let mut failure = None;
     loop {
-        match relay_batch(&db, &client, &endpoint, id, &key).await {
+        match relay_pending(&db, &client, &origin, &endpoint, id, &key).await {
             Ok(count) => {
                 if failure.take().is_some() {
                     log::info!("Cloud alert relay resumed for instance {id}");
@@ -212,7 +325,7 @@ pub(crate) async fn relay(db: SqlitePool, client: Client, origin: Url) {
             Err(error) => {
                 let diagnostic = match error {
                     RelayError::Status(status) => {
-                        format!("Hosted alerts endpoint returned HTTP {status}")
+                        format!("Hosted notification relay returned HTTP {status}")
                     }
                     RelayError::Local(error) => logging::cause(&error).to_string(),
                 };
@@ -231,6 +344,35 @@ pub(crate) async fn relay(db: SqlitePool, client: Client, origin: Url) {
 enum RelayError {
     Status(StatusCode),
     Local(Failure),
+}
+
+async fn relay_pending(
+    db: &SqlitePool,
+    client: &Client,
+    origin: &Url,
+    alerts_endpoint: &Url,
+    id: Uuid,
+    key: &Ed25519KeyPair,
+) -> Result<usize, RelayError> {
+    sqlx::query(
+        "DELETE FROM push_session_revocation WHERE expires_at <= strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')",
+    )
+    .execute(db)
+    .await
+    .map_err(|error| RelayError::Local(Failure::new("Remove expired push revocations", error)))?;
+    let sessions: Vec<PushSession> = sqlx::query_as(
+        "SELECT session_id, expires_at FROM push_session_revocation ORDER BY rowid LIMIT 25",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(|error| RelayError::Local(Failure::new("Read pending push revocations", error)))?;
+    for session in &sessions {
+        session.revoke(db, client, origin, id, key).await?;
+    }
+    if sessions.len() == 25 {
+        return Ok(0);
+    }
+    relay_batch(db, client, alerts_endpoint, id, key).await
 }
 
 async fn relay_batch(
@@ -312,6 +454,74 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[tokio::test]
+    async fn deleted_sessions_relay_revocation_until_acknowledged() {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+        let session = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO operator_session (token_hash, push_session_id) VALUES (X'01', ?1)",
+        )
+        .bind(session.hyphenated())
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM operator_session WHERE token_hash = X'01'")
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let instance = Uuid::new_v4();
+        let key = Arc::new(Ed25519KeyPair::from_seed_unchecked(&[24; 32]).unwrap());
+        let state = (key.clone(), Arc::new(AtomicBool::new(false)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let alerts_endpoint = origin.join("/api/instances/alerts").unwrap();
+        let api = Router::new()
+            .route(
+                "/api/instances/notification-devices",
+                post(
+                    move |State((key, accepted)): State<(Arc<Ed25519KeyPair>, Arc<AtomicBool>)>,
+                          Json(body): Json<Value>| async move {
+                        assert_eq!(body["id"], instance.to_string());
+                        assert_eq!(body["sessionId"], session.to_string());
+                        assert!(body["token"].is_null());
+                        assert_eq!(body["enabled"], false);
+                        let timestamp = body["timestamp"].as_i64().unwrap();
+                        let expires_at = body["expiresAt"].as_i64().unwrap();
+                        let nonce = body["nonce"].as_str().unwrap();
+                        let message = format!(
+                            "nodeye-instance-push-device-v2\n{instance}\n{timestamp}\n{nonce}\n{session}\n{expires_at}\nfalse\n"
+                        );
+                        assert_eq!(body["signature"], signature(&key, &message));
+                        if accepted.swap(true, Ordering::Relaxed) {
+                            StatusCode::NO_CONTENT
+                        } else {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        }
+                    },
+                ),
+            )
+            .with_state(state);
+        let mock = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let client = Client::new();
+        assert!(matches!(
+            relay_pending(&db, &client, &origin, &alerts_endpoint, instance, &key).await,
+            Err(RelayError::Status(StatusCode::SERVICE_UNAVAILABLE))
+        ));
+        assert!(
+            relay_pending(&db, &client, &origin, &alerts_endpoint, instance, &key)
+                .await
+                .is_ok()
+        );
+        let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM push_session_revocation")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(pending, 0);
+        mock.abort();
+    }
 
     #[tokio::test]
     async fn relay_keeps_alerts_until_the_hosted_api_acknowledges_the_batch() {

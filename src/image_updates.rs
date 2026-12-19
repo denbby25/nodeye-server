@@ -240,6 +240,7 @@ async fn schedule(
         if updating.contains_key(&agent)
             || !app.gateway.can_check_images(agent.into_uuid())
             || !app.gateway.recreate(agent.into_uuid())
+            || app.gateway.inventory(agent.into_uuid()).is_none()
         {
             continue;
         }
@@ -287,11 +288,15 @@ async fn update_server(
     let Some(inventory) = app.gateway.inventory(agent.into_uuid()) else {
         return Ok(());
     };
-    let items = scheduled_containers(&inventory.data, &config);
-    for candidate in items
-        .into_iter()
-        .filter_map(|item| Candidate::from_container(agent.into_uuid(), item))
-    {
+    let mut updated = Vec::new();
+    for item in scheduled_containers(&inventory.data, &config) {
+        let Some(candidate) = Candidate::from_container(agent.into_uuid(), item) else {
+            continue;
+        };
+        let name = item["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&candidate.docker_id);
         let unchanged: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM agent WHERE id=?1 AND enabled AND ready AND auto_updates=json(?2))",
         )
@@ -304,10 +309,20 @@ async fn update_server(
             .is_some_and(|image| image.available)
         {
             let id = Uuid::new_v4();
-            match operations::auto_update(app, id, agent.into_uuid(), candidate.docker_id, &config)
-                .await
+            match operations::auto_update(
+                app,
+                id,
+                agent.into_uuid(),
+                candidate.docker_id.clone(),
+                &config,
+            )
+            .await
             {
-                Ok(_) => wait_for_operation(app, id).await?,
+                Ok(_) => {
+                    if wait_for_operation(app, id).await? {
+                        updated.push(name.to_owned());
+                    }
+                }
                 Err(error) => log::log!(
                     error.log_level(),
                     "Scheduled Docker operation {id} on agent {agent} could not start ({}): {}",
@@ -317,20 +332,24 @@ async fn update_server(
             }
         }
     }
-    Ok(())
+    docker_alerts::record_auto_updates(&app.db, agent, &updated).await
 }
 
-async fn wait_for_operation(app: &App, id: Uuid) -> Result<(), sqlx::Error> {
+async fn wait_for_operation(app: &App, id: Uuid) -> Result<bool, sqlx::Error> {
     let deadline = Instant::now() + Duration::from_secs(305);
     loop {
-        let pending: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM container_operation WHERE id=?1 AND state='pending')",
-        )
-        .bind(id.hyphenated())
-        .fetch_one(&app.db)
-        .await?;
-        if !pending {
-            break;
+        let operation: Option<(String, bool)> =
+            sqlx::query_as("SELECT state, COALESCE(replacement_id <> docker_id, false) FROM container_operation WHERE id=?1")
+                .bind(id.hyphenated())
+                .fetch_optional(&app.db)
+                .await?;
+        match operation
+            .as_ref()
+            .map(|(state, replaced)| (state.as_str(), *replaced))
+        {
+            Some(("succeeded", replaced)) => return Ok(replaced),
+            Some(("pending" | "unknown", _)) => {}
+            _ => return Ok(false),
         }
         if Instant::now() >= deadline {
             let updated = sqlx::query(
@@ -345,11 +364,10 @@ async fn wait_for_operation(app: &App, id: Uuid) -> Result<(), sqlx::Error> {
                     "Scheduled Docker operation {id} did not report a result before the deadline"
                 );
             }
-            break;
+            return Ok(false);
         }
         time::sleep(Duration::from_secs(2)).await;
     }
-    Ok(())
 }
 
 #[cfg(test)]

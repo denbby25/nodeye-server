@@ -1,6 +1,6 @@
 use crate::auth::Problem;
 use nodeye_monitoring::docker::ProcessSort as Sort;
-use nodeye_monitoring::docker::process_page;
+use nodeye_monitoring::docker::{MAX_PROCESS_SEARCH_BYTES, process_page};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -10,14 +10,19 @@ pub(crate) async fn list(
     sort: Sort,
     page: u32,
     refresh: bool,
+    search: Option<String>,
 ) -> Result<Value, Problem> {
-    if page == 0 {
+    if page == 0
+        || search
+            .as_deref()
+            .is_some_and(|search| search.trim().len() > MAX_PROCESS_SEARCH_BYTES)
+    {
         return Err(Problem::INVALID);
     }
     require_enabled(app, agent).await?;
     let (page, name_sort_available) = app
         .gateway
-        .read_host_processes(agent, sort, page, refresh)
+        .read_host_processes(agent, sort, page, refresh, search)
         .await?;
     Ok(process_page(page, name_sort_available))
 }

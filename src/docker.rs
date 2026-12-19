@@ -1,4 +1,4 @@
-use nodeye_monitoring::docker::reference_key;
+use nodeye_monitoring::docker::{InventoryPage, reference_key};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -24,8 +24,11 @@ pub async fn inventory(
     agent: Uuid,
     kind: Inventory,
     mobile: bool,
+    search: Option<&str>,
+    pagination: Option<InventoryPage>,
 ) -> Result<Value, Problem> {
     let key = match kind {
+        Inventory::Containers => return Err(Problem::INVALID),
         Inventory::Volumes => "volumes",
         Inventory::Images => "images",
         Inventory::Networks => "networks",
@@ -44,10 +47,25 @@ pub async fn inventory(
         };
     };
     let mut data = inventory.data["resources"][key].clone();
+    let mut page_info = None;
     if matches!(kind, Inventory::Images)
         && let Some(items) = data.get_mut("items").and_then(Value::as_array_mut)
     {
-        let updates = image_updates(app, agent, &inventory.data["containers"]).await?;
+        let search = search.unwrap_or_default().trim().to_lowercase();
+        items.retain(|item| {
+            nodeye_monitoring::views::inventory_item_matches(item, &["id", "name"], &search)
+        });
+        if let Some(pagination) = pagination {
+            let (range, page, more) = pagination.rows(items.len());
+            items.truncate(range.end);
+            items.drain(..range.start);
+            page_info = Some((page, more));
+        }
+        let updates = if items.is_empty() {
+            Vec::new()
+        } else {
+            image_updates(app, agent, &inventory.data["containers"]).await?
+        };
         for item in items {
             if let Some((id, tag)) = item["id"].as_str().zip(item["name"].as_str()) {
                 item["update_available"] = json!(updates.iter().any(|(_, image, reference)| {
@@ -55,6 +73,10 @@ pub async fn inventory(
                 }));
             }
         }
+    }
+    if let Some((page, more)) = page_info {
+        data["page"] = json!(page);
+        data["has_more"] = json!(more);
     }
     Ok(if mobile {
         nodeye_monitoring::views::mobile_docker_inventory(data, &kind)

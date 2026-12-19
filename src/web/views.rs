@@ -412,20 +412,38 @@ async fn docker(app: &App, requested: Option<Uuid>, mobile: bool) -> Result<Valu
     Ok(data)
 }
 
+pub(super) async fn docker_container_inventory(
+    app: &App,
+    agent: Uuid,
+    mobile: bool,
+    search: Option<&str>,
+    pagination: Option<nodeye_monitoring::docker::InventoryPage>,
+    container: Option<&str>,
+) -> Result<Value, Problem> {
+    let search = search.unwrap_or_default().trim().to_lowercase();
+    let servers = container_servers(&app.db, &[agent]).await?;
+    let server = servers.first().ok_or(Problem::MISSING)?;
+    let inventory = app.gateway.inventory(agent);
+    Ok(views::docker_container_page(
+        server.view(),
+        inventory.as_deref(),
+        mobile,
+        &search,
+        pagination,
+        container,
+    ))
+}
+
 async fn docker_detail(app: &App, agent: Uuid, mobile: bool) -> Result<Value, Problem> {
     let inventory = app.gateway.inventory(agent);
     let mut servers = container_servers(&app.db, &[agent]).await?;
     let server = servers.pop();
-    let mut containers = views::project_container_rows(
-        server
-            .iter()
-            .map(ContainerServer::view)
-            .zip(inventory.as_deref()),
-        None,
+    let (containers, limited) = views::docker_container_inventory(
+        server.as_ref().map(ContainerServer::view),
+        inventory.as_deref(),
         mobile,
+        "",
     );
-    let limited = containers.len() > 500;
-    containers.truncate(500);
     let summary = views::docker_summary(
         server.as_ref().map(ContainerServer::view),
         inventory.as_deref(),
@@ -444,9 +462,9 @@ async fn docker_detail(app: &App, agent: Uuid, mobile: bool) -> Result<Value, Pr
     } else {
         data["docker_summary"] = summary;
         data["remove"] = json!(app.gateway.remove_containers(agent));
-        data["auto_updates"] = json!(settings::auto_updates(&app.db, agent).await?);
-        data["docker_inventory_revision"] = json!(inventory.map(|value| value.resource_revision));
     }
+    data["auto_updates"] = json!(settings::auto_updates(&app.db, agent).await?);
+    data["docker_inventory_revision"] = json!(inventory.map(|value| value.resource_revision));
     Ok(data)
 }
 
@@ -731,6 +749,17 @@ mod tests {
         assert_eq!(rows[0]["image_update"], true);
         assert_eq!(rows[1]["image_update"], false);
         assert_eq!(rows[2]["image_update"], false);
+        let pagination = serde_json::from_value(json!({"page":1})).unwrap();
+        let filtered = views::docker_container_page(
+            servers[0].view(),
+            Some(&inventory),
+            true,
+            "redis1",
+            Some(pagination),
+            None,
+        );
+        assert_eq!(filtered["items"][0]["image_update"], true);
+        assert_eq!(filtered["items"].as_array().unwrap().len(), 1);
         let summary = views::docker_summary(
             servers.first().map(ContainerServer::view),
             Some(&inventory),
