@@ -49,6 +49,27 @@ pub(crate) async fn record_updates(
     Ok(())
 }
 
+pub(super) async fn record_auto_updates(
+    db: &SqlitePool,
+    agent: Hyphenated,
+    names: &[String],
+) -> Result<(), sqlx::Error> {
+    let Some((details, message)) = docker_alerts::auto_update_alert(agent.into_uuid(), names)
+    else {
+        return Ok(());
+    };
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    alerts::record(
+        &mut tx,
+        Source::Server,
+        Some(&agent.to_string()),
+        &message,
+        Some(details),
+    )
+    .await?;
+    tx.commit().await
+}
+
 pub(crate) async fn record_prune_reminders(
     db: &SqlitePool,
     date: &str,

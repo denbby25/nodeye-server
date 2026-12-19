@@ -381,11 +381,11 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
                                             continue;
                                         }
                                         command_reply(command, Err(Problem::LIMITED))
-                                    } else if let Operation::Monitoring(Command::HostProcesses { agent, sort, page, refresh }) = request.command {
+                                    } else if let Operation::Monitoring(Command::HostProcesses { agent, sort, page, refresh, search }) = request.command {
                                         if processes.is_empty() {
                                             let app = app.clone();
                                             processes.spawn(async move {
-                                                let result = crate::gateway::processes::list(&app, agent, sort, page, refresh).await;
+                                                let result = crate::gateway::processes::list(&app, agent, sort, page, refresh, search).await;
                                                 command.log(result.as_ref().err());
                                                 (id, result)
                                             });
@@ -453,7 +453,7 @@ impl CommandLog {
         } = self;
         let polling = matches!(
             *name,
-            "host_processes" | "operation_status" | "chart_history"
+            "host_processes" | "operation_status" | "chart_history" | "docker_inventory"
         );
         let Some(problem) = problem else {
             if !polling {
@@ -577,6 +577,7 @@ async fn execute(
             if mobile {
                 data[HISTORY_PROGRESS_CAPABILITY] = json!(true);
                 data[HISTORY_SERIES_CAPABILITY] = json!(true);
+                data[commands::INVENTORY_SEARCH_CAPABILITY] = json!(true);
             }
             connection.view = Some((request.id, app.live_snapshots.subscribe(view, mobile)));
             Ok(data)
@@ -621,9 +622,35 @@ async fn execute(
             sort,
             page,
             refresh,
-        } => crate::gateway::processes::list(app, agent, sort, page, refresh).await,
-        Command::DockerInventory { agent, kind } => {
-            docker::inventory(app, agent, kind, connection.mobile).await
+            search,
+        } => crate::gateway::processes::list(app, agent, sort, page, refresh, search).await,
+        Command::DockerInventory {
+            agent,
+            kind,
+            search,
+            pagination,
+            container,
+        } => {
+            if matches!(kind, docker::Inventory::Containers) {
+                return views::docker_container_inventory(
+                    app,
+                    agent,
+                    connection.mobile,
+                    search.as_deref(),
+                    pagination,
+                    container.as_deref(),
+                )
+                .await;
+            }
+            docker::inventory(
+                app,
+                agent,
+                kind,
+                connection.mobile,
+                search.as_deref(),
+                pagination,
+            )
+            .await
         }
         Command::PruneDocker { agent, options } => {
             prune::run(app, actor, agent, request.id, options).await
@@ -747,5 +774,174 @@ async fn execute(
             )
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    use crate::{Config, gateway::Gateway, protocol as wire};
+    use chrono_tz::Tz;
+    use tokio::sync::{Mutex, Semaphore, watch};
+
+    #[tokio::test]
+    async fn older_mobile_requests_keep_their_list_response_formats() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO local_instance (id,name,password_hash) VALUES ('fixture','Operator','unused')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let agent = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO agent (id,name,token_hash,ready) VALUES (?1,'Fixture',X'01',true)",
+        )
+        .bind(agent.hyphenated())
+        .execute(&db)
+        .await
+        .unwrap();
+        let app = App {
+            db,
+            config: Arc::new(Config {
+                default_server_url: "http://127.0.0.1:4100".into(),
+                cloud_origin: "http://127.0.0.1:4000".parse().unwrap(),
+                cloudflare_ranges: Vec::new(),
+                addr: "127.0.0.1:4100".parse().unwrap(),
+                tls: None,
+                ui: Default::default(),
+            }),
+            cloud_client: reqwest::Client::new(),
+            auth_limits: Arc::new(auth::RateLimit::new(8, 45, 60)),
+            grpc_limits: Arc::new(auth::RateLimit::new(30, 300, 60)),
+            socket_limits: Arc::new(auth::RateLimit::new(30, 300, 60)),
+            passwords: Arc::new(Semaphore::new(4)),
+            sockets: Arc::new(Semaphore::new(64)),
+            gateway: Arc::new(Gateway::default()),
+            live_snapshots: Arc::default(),
+            log_zone: watch::channel(Tz::UTC).0,
+            general_settings: Arc::new(Mutex::new(())),
+        };
+        let (sender, mut agent_requests) = mpsc::channel(4);
+        app.gateway
+            .register(
+                agent,
+                &wire::AgentHello {
+                    capabilities: vec![wire::Capability::HostProcesses.into()],
+                    ..Default::default()
+                },
+                sender,
+                watch::channel(false).0,
+                Arc::default(),
+            )
+            .unwrap();
+        app.gateway.record(agent, json!({"docker_available":true}));
+        app.gateway.record_inventory(
+            agent,
+            wire::InventorySnapshot {
+                containers: vec![wire::ContainerRecord {
+                    docker_id: "container-id".into(),
+                    name: "legacy-container".into(),
+                    ..Default::default()
+                }],
+                resources: Some(wire::DockerResources {
+                    images: Some(wire::DockerResourceList {
+                        items: (0..30)
+                            .map(|id| wire::DockerResource {
+                                id: format!("image-{id}"),
+                                name: format!("image-{id}:latest"),
+                                ..Default::default()
+                            })
+                            .collect(),
+                        limited: false,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let socket = Uuid::new_v4();
+        let mut connection = Connection {
+            view: None,
+            mobile: true,
+            subscriptions: SocketSubscriptions::new(
+                app.gateway.clone(),
+                socket,
+                mpsc::channel(4).0,
+            ),
+        };
+        let actor = Actor::new("Fixture", "127.0.0.1".parse().unwrap());
+        let request = |mut input: Value| {
+            input["id"] = json!(Uuid::new_v4());
+            decode_command(socket, &input.to_string()).unwrap()
+        };
+
+        let docker = execute(
+            &app,
+            actor,
+            &mut connection,
+            request(json!({
+                "op":"subscribe", "view":{"page":"docker", "agent":agent}
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(docker["containers"][0]["name"], "legacy-container");
+        assert_eq!(docker[commands::INVENTORY_SEARCH_CAPABILITY], true);
+
+        let images = execute(
+            &app,
+            actor,
+            &mut connection,
+            request(json!({
+                "op":"docker_inventory", "agent":agent, "kind":"images"
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(images["items"].as_array().unwrap().len(), 30);
+        assert!(images.get("page").is_none());
+
+        let (processes, ()) = tokio::join!(
+            execute(
+                &app,
+                actor,
+                &mut connection,
+                request(json!({
+                    "op":"host_processes", "agent":agent, "sort":"cpu", "page":2
+                }))
+            ),
+            async {
+                let frame = tokio::time::timeout(Duration::from_secs(3), agent_requests.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let Some(wire::server_frame::Payload::ReadHostProcesses(read)) = frame.payload
+                else {
+                    panic!("expected a process page request");
+                };
+                assert!(read.search.is_empty());
+                app.gateway.finish_host_processes(
+                    agent,
+                    wire::HostProcessPage {
+                        request_id: read.request_id,
+                        page: read.page,
+                        page_count: 3,
+                        processes: vec![wire::HostProcess {
+                            pid: 42,
+                            name: "fixture".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                );
+            },
+        );
+        let processes = processes.unwrap();
+        assert_eq!(processes["page"], 2);
+        assert_eq!(processes["page_count"], 3);
+        assert_eq!(processes["processes"][0]["pid"], 42);
     }
 }
