@@ -889,6 +889,7 @@ mod compatibility_tests {
             passwords: Arc::new(Semaphore::new(4)),
             sockets: Arc::new(Semaphore::new(64)),
             gateway: Arc::new(Gateway::default()),
+            storage_cache: Arc::default(),
             live_snapshots: Arc::default(),
             log_zone: watch::channel(Tz::UTC).0,
             general_settings: Arc::new(Mutex::new(())),

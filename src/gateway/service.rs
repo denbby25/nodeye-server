@@ -280,12 +280,18 @@ async fn drive(
             }
             result = inbound.receive(4) => result?,
         };
-        // A requested history response can send all 120 samples and its terminator at once.
+        // Correlated history and storage responses can arrive in bursts.
         let history_sender = match &payload {
             Some(AgentPayload::MetricHistory(chunk)) => app.gateway.history_sender(agent, chunk),
             _ => None,
         };
-        budget.receive(history_sender.is_some())?;
+        let requested_storage = match &payload {
+            Some(AgentPayload::ActivityHistory(history)) => {
+                app.gateway.requested_storage(agent, history)
+            }
+            _ => false,
+        };
+        budget.receive(history_sender.is_some() || requested_storage)?;
         match payload {
             Some(AgentPayload::Metrics(batch)) => {
                 let sequence = session::sequence(boot, &batch.boot_id, batch.sequence)
