@@ -263,7 +263,12 @@ export function ServerDetailPage({
             )}
           </TabsContent>
           <TabsContent value='storage' className={panelClass}>
-            <ServerStorage filesystems={metrics?.filesystems} />
+            <ServerStorage
+              agent={item.id}
+              online={item.online}
+              live={live}
+              filesystems={metrics?.filesystems}
+            />
           </TabsContent>
           <TabsContent value='temperatures' className={panelClass}>
             {tab === 'temperatures' && (

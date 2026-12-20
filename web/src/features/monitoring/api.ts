@@ -39,6 +39,7 @@ type Pending = {
   timeout: ReturnType<typeof setTimeout>
   resolve: (value: unknown) => void
   reject: (reason: Error) => void
+  onChunk?: (data: unknown) => void
 }
 
 type LiveEvent =
@@ -115,6 +116,8 @@ export class LiveClient {
         )
         if (event.ok) request.resolve(event.data)
         else request.reject(new ApiError(event.message, event.code))
+      } else if (event.type === 'storage.chunk') {
+        this.pending.get(event.id)?.onChunk?.(event.data)
       } else {
         this.events.dispatchEvent(
           new CustomEvent<LiveEvent>('live', { detail: event })
@@ -126,7 +129,8 @@ export class LiveClient {
   request<T>(
     command: object,
     id = createRequestId(),
-    timeoutMs = 10_000
+    timeoutMs = 10_000,
+    onChunk?: (data: unknown) => void
   ): Promise<T> {
     const name =
       'op' in command &&
@@ -143,20 +147,39 @@ export class LiveClient {
       return Promise.reject(new Error('The live connection is unavailable.'))
     }
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        this.pending.delete(id)
-        diagnostic(`${operation} timed out after ${timeoutMs} ms`, 'warn')
-        reject(new Error('The server did not reply.'))
-      }, timeoutMs)
-      this.pending.set(id, {
+      const timeout = () =>
+        setTimeout(() => {
+          this.pending.delete(id)
+          diagnostic(`${operation} timed out after ${timeoutMs} ms`, 'warn')
+          reject(new Error('The server did not reply.'))
+        }, timeoutMs)
+      const pending: Pending = {
         operation,
         started: performance.now(),
-        timeout,
+        timeout: timeout(),
         resolve: resolve as Pending['resolve'],
         reject,
-      })
+        onChunk:
+          onChunk &&
+          ((data) => {
+            clearTimeout(pending.timeout)
+            pending.timeout = timeout()
+            onChunk(data)
+          }),
+      }
+      this.pending.set(id, pending)
       this.socket.send(JSON.stringify({ id, ...command }))
     })
+  }
+
+  cancelStorage(id: string) {
+    const pending = this.pending.get(id)
+    if (pending) {
+      this.pending.delete(id)
+      clearTimeout(pending.timeout)
+      pending.reject(new Error('Storage read cancelled.'))
+    }
+    return this.request({ op: 'cancel_storage', request: id })
   }
 
   listen(listener: (event: LiveEvent) => void) {
