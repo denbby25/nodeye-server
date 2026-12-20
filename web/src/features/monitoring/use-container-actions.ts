@@ -45,7 +45,11 @@ export function useContainerActions(
   const [tasks, setTasks] = useState<Record<string, Task>>({})
   const finishActivity = activity.finish
 
-  async function run(container: Container, action: ContainerAction) {
+  async function run(
+    container: Container,
+    action: ContainerAction,
+    repull = true
+  ) {
     if (
       !live ||
       Object.values(tasks).some(
@@ -84,7 +88,7 @@ export function useContainerActions(
           op: 'container_action',
           agent: container.agent,
           container: container.id,
-          action,
+          action: action === 'recreate' && !repull ? 'recreate_local' : action,
         },
         id
       )

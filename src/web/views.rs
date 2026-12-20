@@ -455,7 +455,7 @@ async fn docker_detail(app: &App, agent: Uuid, mobile: bool) -> Result<Value, Pr
     );
     let mut data = json!({
         "containers":containers,"limited":limited,"controls":app.gateway.controls(agent),
-        "recreate":app.gateway.recreate(agent),"prune":app.gateway.can_prune(agent),
+        "recreate":app.gateway.recreate(agent),"recreate_local":app.gateway.recreate_local(agent),"prune":app.gateway.can_prune(agent),
     });
     if mobile {
         data["docker_summary"] = views::mobile_docker_summary(&summary);

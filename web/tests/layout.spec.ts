@@ -803,6 +803,7 @@ test('server details fit long names, addresses, charts, and the time range on na
                   origin: 'http://127.0.0.1:44100',
                   controls: true,
                   recreate: true,
+                  recreate_local: true,
                   prune: true,
                   containers: [
                     {
@@ -1185,7 +1186,25 @@ test('server details fit long names, addresses, charts, and the time range on na
   const menu = await page.getByRole('menu').boundingBox()
   expect(menu?.x).toBeGreaterThanOrEqual(0)
   expect((menu?.x || 0) + (menu?.width || 0)).toBeLessThanOrEqual(321)
-  await page.keyboard.press('Escape')
+  await page.getByRole('menuitem', { name: 'Recreate' }).click()
+  const recreate = page.getByRole('alertdialog')
+  const repull = recreate.getByRole('switch', { name: 'Re-pull image' })
+  await repull.scrollIntoViewIfNeeded()
+  await expect(repull).toBeInViewport()
+  expect(
+    await recreate.evaluate(
+      (element) => element.scrollWidth <= element.clientWidth + 1
+    )
+  ).toBe(true)
+  await documentFits(page)
+  await repull.click()
+  await expect(repull).toBeInViewport()
+  expect(
+    await recreate.evaluate(
+      (element) => element.scrollWidth <= element.clientWidth + 1
+    )
+  ).toBe(true)
+  await recreate.getByRole('button', { name: 'Cancel' }).click()
 
   async function paginationFits(
     label: string,
