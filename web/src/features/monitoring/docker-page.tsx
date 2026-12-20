@@ -21,6 +21,7 @@ import type { LiveClient } from './api'
 import { Title } from './components'
 import { panelClass, tabClass, tabListClass } from './detail-tabs'
 import { DockerInventory } from './docker-inventory'
+import { DockerRegistry } from './docker-registry'
 import type { Page, Selection, Server, Snapshot } from './model'
 import { PruneDockerSection } from './prune-docker'
 import { ServerContainers } from './server-containers'
@@ -38,6 +39,7 @@ const tabs = [
   ['overview', 'Overview'],
   ['containers', 'Containers'],
   ...inventoryTabs,
+  ['registry', 'Registry'],
   ['settings', 'Settings'],
 ] as const
 
@@ -167,9 +169,9 @@ export function DockerPage({
           </CardContent>
         </Card>
       )}
-      {item ? (
+      {item || servers ? (
         <DockerDetails
-          key={item.id}
+          key={item?.id}
           item={item}
           snapshot={snapshot}
           selection={selection}
@@ -177,8 +179,6 @@ export function DockerPage({
           containerActions={containerActions}
           navigate={navigate}
         />
-      ) : servers?.length ? (
-        <Skeleton className='h-44' aria-label='Loading Docker metrics' />
       ) : null}
       {item && (
         <footer className='min-w-0 border-t pt-4 text-sm text-muted-foreground'>
@@ -199,7 +199,7 @@ function DockerDetails({
   live,
   containerActions,
   navigate,
-}: DockerProps & { item: Server }) {
+}: DockerProps & { item?: Server }) {
   const tab = tabs.find(([value]) => value === selection.tab)?.[0] ?? 'overview'
 
   return (
@@ -216,13 +216,18 @@ function DockerDetails({
     >
       <TabsList aria-label='Docker resources' className={tabListClass}>
         {tabs.map(([value, label]) => (
-          <TabsTrigger key={value} value={value} className={tabClass}>
+          <TabsTrigger
+            key={value}
+            value={value}
+            className={tabClass}
+            disabled={!item && value !== 'registry'}
+          >
             {label}
           </TabsTrigger>
         ))}
       </TabsList>
       <TabsContent value='overview' className={panelClass}>
-        {tab === 'overview' && (
+        {tab === 'overview' && item && (
           <ServerDashboard
             view='docker'
             item={item}
@@ -236,7 +241,7 @@ function DockerDetails({
         )}
       </TabsContent>
       <TabsContent value='containers' className={panelClass}>
-        {tab === 'containers' && (
+        {tab === 'containers' && item && (
           <ServerContainers
             snapshot={snapshot}
             serverOnline={item.online}
@@ -252,7 +257,7 @@ function DockerDetails({
       </TabsContent>
       {inventoryTabs.map(([kind]) => (
         <TabsContent key={kind} value={kind} className={panelClass}>
-          {tab === kind && (
+          {tab === kind && item && (
             <DockerInventory
               kind={kind}
               agent={item.id}
@@ -268,11 +273,19 @@ function DockerDetails({
           )}
         </TabsContent>
       ))}
+      <TabsContent value='registry' className={panelClass}>
+        {tab === 'registry' && <DockerRegistry live={live} />}
+      </TabsContent>
       <TabsContent value='settings' className={panelClass}>
-        {tab === 'settings' && (
+        {tab === 'settings' && item && (
           <DockerSettings item={item} snapshot={snapshot} live={live} />
         )}
       </TabsContent>
+      {!item &&
+        tab !== 'registry' &&
+        Boolean(snapshot?.server_options?.length) && (
+          <Skeleton className='h-44' aria-label='Loading Docker metrics' />
+        )}
     </Tabs>
   )
 }
