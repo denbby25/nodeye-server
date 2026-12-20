@@ -11,6 +11,7 @@
 !src/cloud/*.rs
 !src/gateway/*.rs
 !src/vulnerabilities/store.rs
+!src/vulnerabilities/refresh.rs
 !src/web/*.rs
 !src/cloudflare-cidrs.txt
 !web/package.json
