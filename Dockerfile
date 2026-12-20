@@ -19,7 +19,12 @@ RUN cargo build --locked --release \
     && install -s target/release/nodeye-server /usr/local/bin/nodeye-server \
     && rm -rf target /usr/local/cargo/registry
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim AS runtime
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM runtime
 COPY --from=server /usr/local/bin/nodeye-server /usr/local/bin/nodeye-server
 COPY --from=web /build/web/dist /usr/local/share/nodeye/console
 COPY LICENSE docs/licenses/shadcn-admin.txt /usr/share/doc/nodeye-server/
