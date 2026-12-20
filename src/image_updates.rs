@@ -37,8 +37,14 @@ pub async fn run(app: App) {
     schedule_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut schedule_failed = false;
     loop {
+        let idle = scans.is_empty();
         tokio::select! {
-            _ = scan_ticks.tick() => {
+            _ = async {
+                tokio::select! {
+                    _ = scan_ticks.tick() => {}
+                    _ = app.registry_changed.notified(), if idle => {}
+                }
+            } => {
                 if scans.is_empty() {
                     let app = app.clone();
                     let checks = checks.clone();
@@ -164,7 +170,17 @@ async fn check(
     if !app.gateway.can_check_images(agent) || !checkable_reference(&candidate.reference) {
         return Ok(None);
     }
-    let Some(checked) = checks.available(&app.gateway, candidate).await else {
+    let credential =
+        match crate::registry_credentials::for_image(app, &app.db, &candidate.reference).await {
+            Ok(credential) => credential,
+            Err(_) => {
+                log::warn!(
+                    "Could not load saved Docker credentials for an image check on agent {agent}"
+                );
+                return Ok(None);
+            }
+        };
+    let Some(checked) = checks.available(&app.gateway, candidate, credential).await else {
         if log::log_enabled!(log::Level::Debug) {
             let server = enrollment::label(&app.db, agent).await;
             let container = docker::container_label(&app.gateway, agent, &candidate.docker_id);

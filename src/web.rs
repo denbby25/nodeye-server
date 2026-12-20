@@ -607,6 +607,14 @@ async fn execute(
             }
             Ok(page)
         }
+        Command::DockerCredentials => crate::registry_credentials::list(app).await,
+        Command::SaveDockerCredential {
+            credential,
+            replace,
+        } => crate::registry_credentials::save(app, actor, credential, replace).await,
+        Command::RemoveDockerCredential { registry } => {
+            crate::registry_credentials::remove(app, actor, &registry).await
+        }
         Command::SaveDockerFavorite { agent, favorite } => {
             settings::save_docker_favorite(&app.db, actor, agent, favorite).await
         }
@@ -829,6 +837,7 @@ mod compatibility_tests {
         .await
         .unwrap();
         let app = App {
+            registry_key: Arc::new(crate::registry_credentials::Key::new(&[7; 32])),
             db,
             config: Arc::new(Config {
                 default_server_url: "http://127.0.0.1:4100".into(),
@@ -848,6 +857,7 @@ mod compatibility_tests {
             live_snapshots: Arc::default(),
             log_zone: watch::channel(Tz::UTC).0,
             general_settings: Arc::new(Mutex::new(())),
+            registry_changed: Arc::default(),
         };
         let (sender, mut agent_requests) = mpsc::channel(4);
         app.gateway
