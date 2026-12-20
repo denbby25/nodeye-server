@@ -5,8 +5,8 @@ use nodeye_monitoring::{
     alerts::{Category, Details, Source, State},
     gateway::{CHECKS_DISABLED, Gateway, Problem as GatewayProblem},
     vulnerabilities::{
-        DAILY_SCAN, RETRY_INTERVAL, Report, SCAN_LEASE, ScanResult, Scope, local_midnight,
-        visible_scan_error,
+        DAILY_SCAN, MAX_RETRIES, RETRY_INTERVAL, Report, SCAN_LEASE, ScanResult, Scope,
+        local_midnight, visible_scan_error,
     },
 };
 use serde_json::{Value, json};
@@ -205,10 +205,15 @@ async fn scan_due(db: &SqlitePool, gateway: &Gateway, agent: Uuid) -> Result<(),
     let lease = now + SCAN_LEASE;
     let pending = Uuid::new_v4();
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    // A new local day takes priority over a pending retry. Reserve the next retry
+    // at claim time in case the scan is interrupted.
     let claimed = sqlx::query(
-        "UPDATE vulnerability_scan SET lease_until=?3, next_scan=?3, pending_report_id=?6
+        "UPDATE vulnerability_scan SET lease_until=?3,
+             next_scan=CASE WHEN next_scan>0 AND COALESCE(last_attempt_at,scanned_at,0)>=?5 AND retry_count+1>=?7 THEN ?4 ELSE ?3+?8 END,
+             retry_count=CASE WHEN next_scan>0 AND COALESCE(last_attempt_at,scanned_at,0)>=?5 THEN retry_count+1 ELSE 0 END,
+             last_attempt_at=?2, pending_report_id=?6
          WHERE agent_id=?1 AND enabled AND lease_until<=?2
-           AND ((next_scan>=0 AND next_scan<=?2) OR (next_scan=?4 AND scanned_at<?5))
+           AND ((next_scan>=0 AND next_scan<=?2) OR COALESCE(last_attempt_at,scanned_at,0)<?5)
            AND EXISTS (SELECT 1 FROM agent a WHERE a.id=?1 AND a.ready AND a.enabled)",
     )
     .bind(agent.hyphenated())
@@ -217,6 +222,8 @@ async fn scan_due(db: &SqlitePool, gateway: &Gateway, agent: Uuid) -> Result<(),
     .bind(DAILY_SCAN)
     .bind(midnight)
     .bind(pending.hyphenated())
+    .bind(MAX_RETRIES)
+    .bind(RETRY_INTERVAL)
     .execute(&mut *tx)
     .await?;
     if claimed.rows_affected() == 0 {
@@ -333,7 +340,8 @@ async fn complete(
     };
     let changed = sqlx::query(
         "UPDATE vulnerability_scan
-         SET lease_until=0, pending_report_id=NULL, next_scan=CASE WHEN next_scan=0 THEN 0 ELSE ?3 END,
+         SET lease_until=0, pending_report_id=NULL, next_scan=CASE WHEN next_scan=0 THEN 0 WHEN retry_count>=?10 THEN ?11 ELSE ?3 END,
+             last_attempt_at=CASE WHEN retry_count=0 THEN ?9 ELSE COALESCE(last_attempt_at,?9) END,
              scanned_at=COALESCE(?4,scanned_at),
              report=CASE WHEN ?4 IS NULL THEN report ELSE ?5 END,
              report_id=CASE WHEN ?4 IS NULL THEN report_id ELSE ?6 END,
@@ -342,7 +350,7 @@ async fn complete(
            AND pending_report_id IS ?8
            AND EXISTS (SELECT 1 FROM agent a WHERE a.id=?1 AND a.ready AND a.enabled)",
     ).bind(agent.hyphenated()).bind(lease).bind(next).bind(success.then_some(now)).bind(legacy.map(Json))
-        .bind(active.map(|id| id.to_string())).bind(error).bind(pending.map(|id| id.to_string())).execute(&mut *tx).await?;
+        .bind(active.map(|id| id.to_string())).bind(error).bind(pending.map(|id| id.to_string())).bind(now).bind(MAX_RETRIES).bind(DAILY_SCAN).execute(&mut *tx).await?;
     if changed.rows_affected() == 0 {
         return Ok(());
     }
@@ -533,6 +541,12 @@ mod tests {
         };
         let (completed, ()) = tokio::join!(scan_due(&db, &gateway, agent), respond);
         completed.unwrap();
+        let (next, scanned): (i64, i64) =
+            sqlx::query_as("SELECT next_scan, scanned_at FROM vulnerability_scan")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(next, scanned + RETRY_INTERVAL);
         let active: String = sqlx::query_scalar("SELECT report_id FROM vulnerability_scan")
             .fetch_one(&db)
             .await
@@ -818,7 +832,7 @@ mod tests {
         sqlx::query("INSERT INTO local_instance (id,name,password_hash,time_zone) VALUES ('test','Operator','unused','Asia/Manila')")
             .execute(&db).await.unwrap();
         let before_midnight = local_midnight(Utc::now(), "Asia/Manila") - 1;
-        sqlx::query("UPDATE vulnerability_scan SET scanned_at=?1")
+        sqlx::query("UPDATE vulnerability_scan SET scanned_at=?1, last_attempt_at=?1")
             .bind(before_midnight)
             .execute(&db)
             .await
@@ -827,6 +841,89 @@ mod tests {
         result.unwrap();
         scan_due(&db, &gateway, agent).await.unwrap();
         assert!(commands.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_scan_retries_hourly_at_most_three_times() {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+        sqlx::query("INSERT INTO local_instance (id,name,password_hash,time_zone) VALUES ('test','Operator','unused','Asia/Manila')")
+            .execute(&db).await.unwrap();
+        let agent = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent (id,name,token_hash,ready) VALUES (?1,'Host',X'01',true)")
+            .bind(agent.hyphenated())
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO vulnerability_scan (agent_id,enabled) VALUES (?1,true)")
+            .bind(agent.hyphenated())
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let gateway = Gateway::default();
+        for retry in 0..=MAX_RETRIES {
+            let started = Utc::now().timestamp();
+            scan_due(&db, &gateway, agent).await.unwrap();
+            let (next, attempts, attempted, scanned): (i64, i32, i64, Option<i64>) =
+                sqlx::query_as("SELECT next_scan, retry_count, last_attempt_at, scanned_at FROM vulnerability_scan")
+                    .fetch_one(&db).await.unwrap();
+            assert_eq!(attempts, retry);
+            assert_eq!(scanned, None);
+            assert!(attempted >= started);
+            if retry == MAX_RETRIES {
+                assert_eq!(next, DAILY_SCAN);
+            } else {
+                assert!(
+                    (started + RETRY_INTERVAL..=Utc::now().timestamp() + RETRY_INTERVAL)
+                        .contains(&next)
+                );
+            }
+            scan_due(&db, &gateway, agent).await.unwrap();
+            let count: i32 = sqlx::query_scalar("SELECT retry_count FROM vulnerability_scan")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            assert_eq!(count, retry);
+
+            if retry < MAX_RETRIES {
+                sqlx::query("UPDATE vulnerability_scan SET next_scan=1")
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            }
+        }
+
+        // A retry that started yesterday can finish, but its next retry must
+        // not block today's scheduled scan.
+        let before_midnight = local_midnight(Utc::now(), "Asia/Manila") - 1;
+        let lease = Utc::now().timestamp() + SCAN_LEASE;
+        sqlx::query("UPDATE vulnerability_scan SET last_attempt_at=?1, lease_until=?2, next_scan=?3, retry_count=2")
+            .bind(before_midnight).bind(lease).bind(lease + RETRY_INTERVAL)
+            .execute(&db).await.unwrap();
+        scan_due(&db, &gateway, agent).await.unwrap();
+        let running: i64 = sqlx::query_scalar("SELECT lease_until FROM vulnerability_scan")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(running, lease);
+        complete(&db, agent, lease, None, None).await.unwrap();
+        let (scheduled, attempted): (i64, i64) =
+            sqlx::query_as("SELECT next_scan, last_attempt_at FROM vulnerability_scan")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert!(scheduled > Utc::now().timestamp());
+        assert_eq!(attempted, before_midnight);
+        scan_due(&db, &gateway, agent).await.unwrap();
+        let (next, retries, attempted): (i64, i32, i64) = sqlx::query_as(
+            "SELECT next_scan, retry_count, last_attempt_at FROM vulnerability_scan",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(retries, 0);
+        assert_eq!(next, attempted + RETRY_INTERVAL);
     }
 
     #[tokio::test]
