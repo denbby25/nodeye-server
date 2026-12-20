@@ -30,7 +30,7 @@ Open a server’s settings in the mobile app, turn on **Enable vulnerability che
 
 Open **Vulnerability** to follow the scan or choose **Scan now**. Reports contain critical findings across both sources. Filter by **Docker** or **Host** and select a result to see affected packages and available fixes.
 
-The server requests a scan when you enable checks and daily at midnight in the installation time zone. Failed or incomplete scans retry after 30 minutes. The server stores the latest report and can send one notification per scan summarizing newly detected critical findings. See the [Trivy notices](third-party.md#vulnerability-scanning).
+The server requests a scan when you enable checks and daily at midnight in the installation time zone. Scans have a 30-minute time limit. Individual failed targets are skipped and the remaining targets are scanned within that time limit. Failed or incomplete scans retry after an hour, up to three times. The next daily scan takes priority over pending retries and starts a new retry cycle. The server stores the latest report and can send one notification per scan summarizing newly detected critical findings. See the [Trivy notices](third-party.md#vulnerability-scanning).
 
 <img src="screenshots/vulnerability.webp" width="360" alt="Mobile Vulnerability tab showing critical findings for Docker images and host packages">
 
