@@ -508,6 +508,7 @@ mod tests {
                                     package: padding.clone(),
                                     installed: padding.clone(),
                                     fixed: padding.clone(),
+                                    title: (row % 2 == 0).then(|| "Example vulnerability".into()),
                                 },
                             })
                             .collect(),
@@ -568,6 +569,8 @@ mod tests {
         .unwrap();
         assert_eq!(detail["total"], 14080);
         assert_eq!(detail["findings"].as_array().unwrap().len(), 10);
+        assert_eq!(detail["findings"][0]["title"], "Example vulnerability");
+        assert_eq!(detail["findings"][1]["title"], Value::Null);
         assert_eq!(detail["more"], false);
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vulnerability_report_finding")
             .fetch_one(&mut *conn)
