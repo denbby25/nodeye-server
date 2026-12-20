@@ -152,6 +152,23 @@ pub(crate) async fn operation(
     } else {
         "+45 seconds"
     };
+    let inventory = app.gateway.inventory(agent);
+    let registry_reference = if action == ContainerAction::PullImage {
+        reference.as_deref()
+    } else if action == ContainerAction::PullAndRecreateRunning {
+        inventory.as_ref().and_then(|inventory| {
+            nodeye_monitoring::registry_credentials::operation_reference(
+                &inventory.data,
+                &container,
+            )
+        })
+    } else {
+        None
+    };
+    let registry_credential = match registry_reference {
+        Some(reference) => crate::registry_credentials::for_image(app, &mut *tx, reference).await?,
+        None => None,
+    };
     let deadline: DateTime<Utc> = sqlx::query_scalar(
         "INSERT INTO container_operation (id,agent_id,docker_id,actor,action,state,deadline_at,automatic,actor_ip,skip_pull)
          VALUES (?1,?2,?3,?4,?5,'pending',strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', ?6),?7,?8,?9)
@@ -174,6 +191,7 @@ pub(crate) async fn operation(
         expected_docker_id: container,
         action: action as i32,
         image_reference: reference,
+        registry_credential,
         automatic,
         deadline: Some(prost_types::Timestamp {
             seconds: deadline.timestamp(),
@@ -185,8 +203,15 @@ pub(crate) async fn operation(
             "Could not dispatch Docker operation {id} ({name}) by {actor:?} for container {container_label} on server {server}: {}",
             error.2
         );
-        sqlx::query("UPDATE container_operation SET state='rejected',message='Agent disconnected before dispatch' WHERE id=?1")
-            .bind(id.hyphenated()).execute(&app.db).await?;
+        sqlx::query("UPDATE container_operation SET state='rejected',message=?2 WHERE id=?1")
+            .bind(id.hyphenated())
+            .bind(if error.1 == "registry_credentials_unavailable" {
+                error.2
+            } else {
+                "Agent disconnected before dispatch"
+            })
+            .execute(&app.db)
+            .await?;
         return Err(error.into());
     }
     log::info!(
@@ -399,6 +424,7 @@ mod tests {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!().run(&db).await.unwrap();
         let app = App {
+            registry_key: Arc::new(crate::registry_credentials::Key::new(&[7; 32])),
             db,
             config: Arc::new(Config {
                 default_server_url: "http://127.0.0.1:4100".into(),
@@ -418,6 +444,7 @@ mod tests {
             live_snapshots: Arc::default(),
             log_zone: watch::channel(Tz::UTC).0,
             general_settings: Arc::new(Mutex::new(())),
+            registry_changed: Arc::default(),
         };
         let agent = Uuid::new_v4();
         let target = "a".repeat(64);
@@ -438,6 +465,7 @@ mod tests {
                         wire::Capability::ContainerLifecycle.into(),
                         wire::Capability::ContainerRecreate.into(),
                         wire::Capability::ContainerRecreateLocal.into(),
+                        wire::Capability::RegistryCredentials.into(),
                     ],
                     ..Default::default()
                 },
@@ -452,11 +480,42 @@ mod tests {
             wire::InventorySnapshot {
                 containers: vec![wire::ContainerRecord {
                     docker_id: target.clone(),
+                    image_reference: "registry.example/team/image:latest".into(),
                     state: wire::ContainerState::Running.into(),
                     ..Default::default()
                 }],
                 ..Default::default()
             },
+        );
+        let credential_actor = Actor {
+            name: "Operator",
+            ip_address: None,
+        };
+        let saved = crate::registry_credentials::save(
+            &app,
+            credential_actor,
+            nodeye_monitoring::registry_credentials::CredentialInput {
+                registry: "registry.example".into(),
+                username: "robot".into(),
+                password: "private-token".into(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            saved,
+            json!({"registry":"registry.example","username":"robot"})
+        );
+        let encrypted: String =
+            sqlx::query_scalar("SELECT encrypted_password FROM docker_credential")
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert!(!encrypted.contains("private-token"));
+        assert_eq!(
+            crate::registry_credentials::list(&app).await.unwrap(),
+            json!([saved])
         );
         let id = Uuid::new_v4();
         let actor = || {
@@ -478,7 +537,7 @@ mod tests {
         assert!(matches!(
             commands.try_recv().unwrap().unwrap().payload,
             Some(Payload::Execute(command)) if command.action() == ContainerAction::RecreateLocal
-                && command.expected_docker_id == target
+                && command.expected_docker_id == target && command.registry_credential.is_none()
         ));
         let stored: (String, bool) =
             sqlx::query_as("SELECT action,skip_pull FROM container_operation WHERE id=?1")
@@ -487,9 +546,40 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(stored, ("recreate".into(), true));
-        let error = operation(&app, actor(), id, agent, target, Action::Recreate)
+        let error = operation(&app, actor(), id, agent, target.clone(), Action::Recreate)
             .await
             .unwrap_err();
         assert_eq!(error.1, "request_conflict");
+        sqlx::query("UPDATE container_operation SET state='succeeded' WHERE id=?1")
+            .bind(id.hyphenated())
+            .execute(&app.db)
+            .await
+            .unwrap();
+        operation(
+            &app,
+            actor(),
+            Uuid::new_v4(),
+            agent,
+            target,
+            Action::Recreate,
+        )
+        .await
+        .unwrap();
+        let Some(Payload::Execute(command)) = commands.try_recv().unwrap().unwrap().payload else {
+            panic!("expected operation");
+        };
+        assert_eq!(
+            command.registry_credential.unwrap().password,
+            "private-token"
+        );
+        crate::registry_credentials::remove(&app, credential_actor, "registry.example")
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::registry_credentials::list(&app).await.unwrap(),
+            json!([])
+        );
+        let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_event WHERE action IN ('Added Docker credential','Removed Docker credential')").fetch_one(&app.db).await.unwrap();
+        assert_eq!(audits, 2);
     }
 }

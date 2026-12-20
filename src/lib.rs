@@ -15,6 +15,7 @@ mod logging;
 mod monitor;
 mod operations;
 mod prune;
+mod registry_credentials;
 mod settings;
 mod time_zone;
 mod uptime_heartbeat;
@@ -55,6 +56,7 @@ use url::Url;
 #[derive(Clone)]
 struct App {
     db: SqlitePool,
+    registry_key: Arc<registry_credentials::Key>,
     config: Arc<Config>,
     cloud_client: reqwest::Client,
     auth_limits: Arc<auth::RateLimit>,
@@ -66,6 +68,7 @@ struct App {
     live_snapshots: Arc<web::LiveSnapshots>,
     log_zone: watch::Sender<Tz>,
     general_settings: Arc<Mutex<()>>,
+    registry_changed: Arc<tokio::sync::Notify>,
 }
 
 struct Config {
@@ -167,7 +170,9 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error + Send + S
         .install_default()
         .map_err(|_| "could not install TLS provider")?;
     let config = Arc::new(Config::load()?);
+    let key_path = database_paths.0.clone();
     let (db, _installation_locks) = database::open(database_paths).await?;
+    let registry_key = Arc::new(registry_credentials::Key::load(&key_path)?);
     load_log_zone(&db, &log_zone).await?;
     log::info!("SQLite ready and migrations checked");
     let interrupted = sqlx::query("UPDATE container_operation SET state = 'unknown', message = 'Server restarted before receiving a result' WHERE state = 'pending'")
@@ -188,6 +193,7 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error + Send + S
         })?;
     let app = App {
         db,
+        registry_key,
         config: config.clone(),
         cloud_client: cloud_client.clone(),
         auth_limits: Arc::new(auth::RateLimit::new(8, 45, 60)),
@@ -199,6 +205,7 @@ async fn run(log_zone: watch::Sender<Tz>) -> Result<(), Box<dyn Error + Send + S
         live_snapshots: Arc::default(),
         log_zone,
         general_settings: Arc::new(Mutex::new(())),
+        registry_changed: Arc::default(),
     };
     let workers = tokio::spawn(monitor::run(app.clone()));
     let audit_retention = tokio::spawn(audit::run_retention(app.db.clone()));
