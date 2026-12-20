@@ -250,6 +250,9 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
         subscriptions: SocketSubscriptions::new(app.gateway.clone(), socket_id, sender),
     };
     let mut processes = tokio::task::JoinSet::new();
+    let mut storage = tokio::task::JoinSet::new();
+    let mut storage_id = None;
+    let (storage_chunks, mut storage_events) = mpsc::channel::<Value>(16);
     let mut history = tokio::task::JoinSet::new();
     let mut parallel_history = false;
     let (history_chunks, mut chunks) = mpsc::channel::<Value>(4);
@@ -312,6 +315,18 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
             Some(result) = processes.join_next(), if !processes.is_empty() => {
                 task_reply(socket_id, "process query", result)
             }
+            Some(chunk) = storage_events.recv() => Some(chunk),
+            Some(result) = storage.join_next(), if !storage.is_empty() => {
+                if let Ok((id, result)) = result && storage_id == Some(id) {
+                    storage_id = None;
+                    while let Ok(chunk) = storage_events.try_recv() {
+                        if !write(&mut socket, socket_id, "storage chunk", Message::Text(chunk.to_string().into())).await {
+                            break 'connection;
+                        }
+                    }
+                    task_reply(socket_id, "storage read", Ok((id, result)))
+                } else { None }
+            }
             Some(chunk) = chunks.recv() => Some(chunk),
             Some(result) = history.join_next(), if !history.is_empty() => {
                 // Deliver queued chunks before the reply closes the request on the client.
@@ -370,6 +385,25 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
                                             continue;
                                         }
                                         command_reply(command, Err(Problem::LIMITED))
+                                    } else if let Operation::Monitoring(Command::ReadStorage { agent, mount, directory }) = request.command {
+                                        if storage_id.is_none() {
+                                            storage_id = Some(id);
+                                            let app = app.clone();
+                                            let sender = storage_chunks.clone();
+                                            storage.spawn(async move {
+                                                let result = crate::gateway::processes::storage(&app, agent, mount, directory, id, sender).await;
+                                                command.log(result.as_ref().err());
+                                                (id, result)
+                                            });
+                                            continue;
+                                        }
+                                        command_reply(command, Err(Problem::LIMITED))
+                                    } else if let Operation::Monitoring(Command::CancelStorage { request }) = request.command {
+                                        if storage_id == Some(request) {
+                                            storage_id = None;
+                                            storage.shutdown().await;
+                                        }
+                                        command_reply(command, Ok(json!({})))
                                     } else if let Operation::Monitoring(Command::ActivityHistory { agent, query }) = request.command {
                                         if processes.is_empty() {
                                             let app = app.clone();
@@ -622,6 +656,7 @@ async fn execute(
             let fields = connection.chart_fields(query.chart.is_some());
             charts::history(app, query, fields, None).await
         }
+        Command::ReadStorage { .. } | Command::CancelStorage { .. } => Err(Problem::INVALID),
         Command::ActivityHistory { agent, query } => {
             crate::gateway::processes::activity(app, agent, query).await
         }

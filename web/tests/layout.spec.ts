@@ -2142,3 +2142,99 @@ test('uptime list, detail, and monitor drawers fit narrow viewports', async ({
     ).toBeInViewport()
   }
 })
+
+test('streamed storage rows and breadcrumbs fit narrow enlarged layouts', async ({
+  page,
+}, testInfo) => {
+  const agent = '979ed3da-13f4-448a-b11f-592327debc38'
+  const mount = '/mnt/' + 'long-storage-volume-'.repeat(9)
+  const folder = 'long-folder-name-'.repeat(12)
+  let completeStorage: (() => void) | undefined
+  await page.routeWebSocket('**/api/v1/live', (socket) => {
+    socket.onMessage((raw) => {
+      const { id, op } = JSON.parse(String(raw))
+      if (op === 'read_storage') {
+        const chunk = (rows: object[]) =>
+          socket.send(
+            JSON.stringify({
+              type: 'storage.chunk',
+              id,
+              data: { rows, partial: false },
+            })
+          )
+        chunk([
+          { name: folder, bytes: null, directory: true },
+          { name: 'small.txt', bytes: 512, directory: false },
+        ])
+        completeStorage = () => {
+          chunk([{ name: folder, bytes: 4096, directory: true }])
+          socket.send(
+            JSON.stringify({
+              type: 'reply',
+              id,
+              ok: true,
+              data: { partial: false },
+            })
+          )
+        }
+        return
+      }
+      socket.send(
+        JSON.stringify({
+          type: 'reply',
+          id,
+          ok: true,
+          data: {
+            servers: [
+              {
+                id: agent,
+                name: 'Edge host',
+                enabled: true,
+                online: true,
+                last_seen_at: new Date().toISOString(),
+                containers: 0,
+              },
+            ],
+            detail: {
+              metrics: {
+                filesystems: [
+                  {
+                    path: mount,
+                    capacity: 1e12,
+                    used: 380e9,
+                    available: 600e9,
+                  },
+                ],
+              },
+            },
+            time_zone: 'UTC',
+          },
+        })
+      )
+    })
+  })
+  await page.setViewportSize({ width: 320, height: 740 })
+  await signIn(page)
+  await page.goto(`/servers/${agent}?tab=storage`)
+  await page.addStyleTag({ content: 'html { font-size: 200% !important; }' })
+  await page.getByRole('button', { name: mount, exact: true }).click()
+  const browser = page.getByRole('region', { name: 'Storage details' })
+  await expect(browser.getByText(folder, { exact: true })).toBeVisible()
+  const spinner = browser.getByRole('status', {
+    name: 'Loading storage entries',
+  })
+  await expect(spinner).toBeVisible()
+  await documentFits(page)
+  expect(
+    (await spinner.boundingBox())!.x + (await spinner.boundingBox())!.width
+  ).toBeLessThanOrEqual(321)
+  await browser.screenshot({
+    path: testInfo.outputPath('storage-browser-mobile.png'),
+  })
+  completeStorage?.()
+  await expect(browser.getByText('4.1 KB', { exact: true })).toBeVisible()
+  await documentFits(page)
+  expect(
+    await browser.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)
+  ).toBe(true)
+})

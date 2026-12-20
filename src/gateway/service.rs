@@ -344,7 +344,7 @@ async fn drive(
                         Uuid::parse_str(&history.request_id).ok()
                     );
                 }
-                app.gateway.finish_activity(agent, history);
+                app.gateway.finish_activity(agent, history).await;
             }
             Some(AgentPayload::HostProcessPage(page)) => {
                 if page.failed {

@@ -47,3 +47,23 @@ async fn require_enabled(app: &crate::App, agent: Uuid) -> Result<(), Problem> {
     }
     Ok(())
 }
+
+pub(crate) async fn storage(
+    app: &crate::App,
+    agent: Uuid,
+    mount: String,
+    directory: String,
+    id: Uuid,
+    sender: tokio::sync::mpsc::Sender<Value>,
+) -> Result<Value, Problem> {
+    require_enabled(app, agent).await?;
+    Ok(nodeye_monitoring::activity::stream_storage(
+        &app.gateway,
+        agent,
+        mount,
+        directory,
+        id,
+        sender,
+    )
+    .await?)
+}
