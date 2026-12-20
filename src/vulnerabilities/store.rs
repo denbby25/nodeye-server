@@ -81,7 +81,7 @@ pub(super) async fn store(
             let mut query = QueryBuilder::<Sqlite>::new(
                 "INSERT INTO vulnerability_report_finding
                  (report_id, source, group_key, fingerprint, severity, severity_rank,
-                  search_id, package, installed, fixed, vulnerability) ",
+                  search_id, package, installed, fixed, vulnerability, title) ",
             );
             query.push_values(rows, |mut row, entry| {
                 let finding = entry.finding;
@@ -98,7 +98,8 @@ pub(super) async fn store(
                     .push_bind(finding.package)
                     .push_bind(finding.installed)
                     .push_bind(finding.fixed)
-                    .push_bind(finding.id);
+                    .push_bind(finding.id)
+                    .push_bind(finding.title);
             });
             query
                 .push(" ON CONFLICT DO NOTHING")
@@ -164,6 +165,7 @@ struct FindingRow {
     package: String,
     installed: String,
     fixed: String,
+    title: Option<String>,
 }
 
 pub(super) async fn page(
@@ -204,9 +206,9 @@ pub(super) async fn page(
             row.as_ref().filter(|row| row.finding_count > 0)
         {
             sqlx::query_as(
-                "SELECT vulnerability, severity, package, installed, fixed FROM vulnerability_report_finding
+                "SELECT vulnerability, severity, package, installed, fixed, title FROM vulnerability_report_finding
                  WHERE report_id=?1 AND source=?2 AND group_key=?3
-                 ORDER BY severity_rank, vulnerability, package, installed, fixed LIMIT ?4 OFFSET ?5",
+                 ORDER BY severity_rank, vulnerability, package, installed, fixed, title LIMIT ?4 OFFSET ?5",
             ).bind(&report).bind(&row.source).bind(&row.group_key).bind(limit).bind(offset).fetch_all(&mut *conn).await?
         } else {
             Vec::new()
