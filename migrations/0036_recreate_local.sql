@@ -1,0 +1,1 @@
+ALTER TABLE container_operation ADD COLUMN skip_pull BOOLEAN NOT NULL DEFAULT FALSE;

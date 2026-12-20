@@ -71,17 +71,21 @@ pub(crate) async fn operation(
         None
     };
     let action = wire_action;
+    let skip_pull = action == ContainerAction::RecreateLocal;
     let automatic = matches!(actor, OperationActor::Scheduled(_));
     let mut tx = app.db.begin_with("BEGIN IMMEDIATE").await?;
-    if let Some((prior_agent, prior_container, prior_action)) =
-        sqlx::query_as::<_, (Hyphenated, String, String)>(
-            "SELECT agent_id,docker_id,action FROM container_operation WHERE id=?1",
+    if let Some((prior_agent, prior_container, prior_action, prior_skip_pull)) =
+        sqlx::query_as::<_, (Hyphenated, String, String, bool)>(
+            "SELECT agent_id,docker_id,action,skip_pull FROM container_operation WHERE id=?1",
         )
         .bind(id.hyphenated())
         .fetch_optional(&mut *tx)
         .await?
     {
-        if prior_agent.into_uuid() == agent && prior_container == container && prior_action == name
+        if prior_agent.into_uuid() == agent
+            && prior_container == container
+            && prior_action == name
+            && prior_skip_pull == skip_pull
         {
             return Ok(json!({"id":id}));
         }
@@ -131,8 +135,11 @@ pub(crate) async fn operation(
         .bind(agent.hyphenated()).bind(&container).fetch_one(&mut *tx).await? {
         return Err(Problem::new(axum::http::StatusCode::CONFLICT, "operation_pending", "Wait for the current action to complete."));
     }
-    let lifetime = if action == ContainerAction::PullAndRecreateRunning {
-        if !app.gateway.recreate(agent) {
+    let lifetime = if matches!(
+        action,
+        ContainerAction::PullAndRecreateRunning | ContainerAction::RecreateLocal
+    ) {
+        if !app.gateway.recreate(agent) || (skip_pull && !app.gateway.recreate_local(agent)) {
             return Err(Problem::new(
                 axum::http::StatusCode::CONFLICT,
                 "agent_upgrade_required",
@@ -146,8 +153,8 @@ pub(crate) async fn operation(
         "+45 seconds"
     };
     let deadline: DateTime<Utc> = sqlx::query_scalar(
-        "INSERT INTO container_operation (id,agent_id,docker_id,actor,action,state,deadline_at,automatic,actor_ip)
-         VALUES (?1,?2,?3,?4,?5,'pending',strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', ?6),?7,?8)
+        "INSERT INTO container_operation (id,agent_id,docker_id,actor,action,state,deadline_at,automatic,actor_ip,skip_pull)
+         VALUES (?1,?2,?3,?4,?5,'pending',strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', ?6),?7,?8,?9)
          RETURNING deadline_at",
     )
     .bind(id.hyphenated())
@@ -158,6 +165,7 @@ pub(crate) async fn operation(
     .bind(lifetime)
     .bind(automatic)
     .bind(actor_ip)
+    .bind(skip_pull)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -375,5 +383,113 @@ pub(crate) async fn watching(app: &App, id: Uuid) -> Result<(), Problem> {
             "operation_not_found",
             "The operation could not be found.",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+    use chrono_tz::Tz;
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, Semaphore, mpsc, watch};
+
+    #[tokio::test]
+    async fn cached_recreate_is_dispatched_and_cannot_reuse_the_id_for_a_pull() {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+        let app = App {
+            db,
+            config: Arc::new(Config {
+                default_server_url: "http://127.0.0.1:4100".into(),
+                cloud_origin: "http://127.0.0.1:4000".parse().unwrap(),
+                cloudflare_ranges: Vec::new(),
+                addr: "127.0.0.1:4100".parse().unwrap(),
+                tls: None,
+                ui: Default::default(),
+            }),
+            cloud_client: reqwest::Client::new(),
+            auth_limits: Arc::new(crate::auth::RateLimit::new(8, 45, 60)),
+            grpc_limits: Arc::new(crate::auth::RateLimit::new(30, 300, 60)),
+            socket_limits: Arc::new(crate::auth::RateLimit::new(30, 300, 60)),
+            passwords: Arc::new(Semaphore::new(4)),
+            sockets: Arc::new(Semaphore::new(64)),
+            gateway: Arc::new(Gateway::default()),
+            live_snapshots: Arc::default(),
+            log_zone: watch::channel(Tz::UTC).0,
+            general_settings: Arc::new(Mutex::new(())),
+        };
+        let agent = Uuid::new_v4();
+        let target = "a".repeat(64);
+        sqlx::query(
+            "INSERT INTO agent (id,name,token_hash,ready,last_seen_at)
+             VALUES (?1,'Fixture',X'01',true,strftime('%Y-%m-%dT%H:%M:%f000Z','now'))",
+        )
+        .bind(agent.hyphenated())
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let (sender, mut commands) = mpsc::channel(4);
+        app.gateway
+            .register(
+                agent,
+                &wire::AgentHello {
+                    capabilities: vec![
+                        wire::Capability::ContainerLifecycle.into(),
+                        wire::Capability::ContainerRecreate.into(),
+                        wire::Capability::ContainerRecreateLocal.into(),
+                    ],
+                    ..Default::default()
+                },
+                sender,
+                watch::channel(false).0,
+                Arc::default(),
+            )
+            .unwrap();
+        app.gateway.record(agent, json!({"docker_available": true}));
+        app.gateway.record_inventory(
+            agent,
+            wire::InventorySnapshot {
+                containers: vec![wire::ContainerRecord {
+                    docker_id: target.clone(),
+                    state: wire::ContainerState::Running.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let id = Uuid::new_v4();
+        let actor = || {
+            OperationActor::Operator(Actor {
+                name: "Operator",
+                ip_address: None,
+            })
+        };
+        operation(
+            &app,
+            actor(),
+            id,
+            agent,
+            target.clone(),
+            Action::RecreateLocal,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            commands.try_recv().unwrap().unwrap().payload,
+            Some(Payload::Execute(command)) if command.action() == ContainerAction::RecreateLocal
+                && command.expected_docker_id == target
+        ));
+        let stored: (String, bool) =
+            sqlx::query_as("SELECT action,skip_pull FROM container_operation WHERE id=?1")
+                .bind(id.hyphenated())
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(stored, ("recreate".into(), true));
+        let error = operation(&app, actor(), id, agent, target, Action::Recreate)
+            .await
+            .unwrap_err();
+        assert_eq!(error.1, "request_conflict");
     }
 }

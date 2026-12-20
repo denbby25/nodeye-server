@@ -243,6 +243,7 @@ export type Snapshot = {
   chart_history_end?: number
   controls?: boolean
   recreate?: boolean
+  recreate_local?: boolean
   remove?: boolean
   prune?: boolean
   probes?: Probe[]

@@ -17,6 +17,8 @@ import {
   DropdownMenuLabel,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { Label } from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
 import {
   Table,
   TableBody,
@@ -73,7 +75,7 @@ const actions = {
     label: 'Recreate',
     icon: RefreshCw,
     description:
-      'Docker will pull the configured image and replace the container. Mounted volumes are kept. Changes in the container’s writable layer will be lost.',
+      'Docker will replace the container using its configured image. Mounted volumes are kept. Changes in the container’s writable layer will be lost.',
   },
   remove: {
     label: 'Remove',
@@ -122,6 +124,7 @@ export function ServerContainers({
   const [selected, setSelected] = useState<{
     container: Container
     action: ContainerAction
+    repull: boolean
   }>()
   const actionTrigger = useRef<HTMLButtonElement | null>(null)
   const sorted = snapshot?.containers
@@ -367,7 +370,11 @@ export function ServerContainers({
                                 onSelect={() =>
                                   action === 'start'
                                     ? void controls.run(container, action)
-                                    : setSelected({ container, action })
+                                    : setSelected({
+                                        container,
+                                        action,
+                                        repull: true,
+                                      })
                                 }
                               >
                                 <Icon aria-hidden='true' />
@@ -429,18 +436,47 @@ export function ServerContainers({
             ? `${confirmation?.label} ${selected.container.name || 'container'}?`
             : 'Container action'
         }
-        description={confirmation?.description ?? ''}
+        description={
+          selected?.action === 'recreate' && selected.repull
+            ? 'Docker will pull the configured image and replace the container. Mounted volumes are kept. Changes in the container’s writable layer will be lost.'
+            : (confirmation?.description ?? '')
+        }
+        contentClassName={
+          selected?.action === 'recreate'
+            ? 'max-w-[calc(100%-1rem)] grid-cols-[minmax(0,1fr)] p-4 sm:max-w-lg sm:p-6'
+            : undefined
+        }
         confirmText={confirmation?.label}
         destructive={
           selected?.action === 'remove' || selected?.action === 'recreate'
         }
+        confirmDisabled={
+          selected?.action === 'recreate' &&
+          !selected.repull &&
+          !snapshot?.recreate_local
+        }
         icon={confirmation?.icon}
         onConfirm={() => {
           if (!selected) return
-          void controls.run(selected.container, selected.action)
+          void controls.run(
+            selected.container,
+            selected.action,
+            selected.repull
+          )
           setSelected(undefined)
         }}
-      />
+      >
+        {selected?.action === 'recreate' && snapshot?.recreate_local && (
+          <div className='flex items-center justify-between gap-3'>
+            <Label htmlFor='container-repull'>Re-pull image</Label>
+            <Switch
+              id='container-repull'
+              checked={selected.repull}
+              onCheckedChange={(repull) => setSelected({ ...selected, repull })}
+            />
+          </div>
+        )}
+      </ConfirmDialog>
     </section>
   )
 }
