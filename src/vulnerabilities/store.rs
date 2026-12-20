@@ -1,4 +1,6 @@
-use nodeye_monitoring::vulnerabilities::{PAGE_SIZE, Report, ReportBatch, ReportStatus, Scope};
+use nodeye_monitoring::vulnerabilities::{
+    PAGE_SIZE, Report, ReportBatch, ReportStatus, Scope, scan_errors,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -180,15 +182,14 @@ pub(super) async fn page(
         .fetch_one(&mut *conn)
         .await?;
     let source = scope.filter();
-    let error = [
-        docker_error.filter(|_| source != Some("host")),
-        host_error.filter(|_| source != Some("docker")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join("\n");
-    let error = (!error.is_empty()).then_some(error);
+    let error = scan_errors(
+        [
+            docker_error.filter(|_| source != Some("host")),
+            host_error.filter(|_| source != Some("docker")),
+        ]
+        .iter()
+        .filter_map(Option::as_deref),
+    );
     let offset = i64::from(page.saturating_sub(1)) * PAGE_SIZE as i64;
     let limit = PAGE_SIZE as i64;
     if let Some(target) = target {
@@ -224,7 +225,7 @@ pub(super) async fn page(
         .to_lowercase();
     macro_rules! target_filter {
         () => { " FROM vulnerability_report_target t
-        WHERE t.report_id=?1 AND (?2 IS NULL OR t.source=?2)
+        WHERE t.report_id=?1 AND (?2 IS NULL OR t.source=?2) AND (t.finding_count>0 OR t.error IS NOT NULL)
           AND (?3='' OR instr(t.search_name, ?3)>0 OR instr(t.search_version, ?3)>0 OR (t.finding_count>0 AND EXISTS (
             SELECT 1 FROM vulnerability_report_finding f
             WHERE f.report_id=t.report_id AND f.source=t.source AND f.group_key=t.group_key

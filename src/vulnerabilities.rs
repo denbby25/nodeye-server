@@ -478,9 +478,14 @@ mod tests {
                 panic!("expected vulnerability request");
             };
             assert!(request.batched_report);
+            let mut clean = target("clean");
+            clean.group_key = "clean-image".into();
+            let mut failed = target("failed");
+            failed.group_key = "failed-image".into();
+            failed.error = Some("Trivy timed out.".into());
             send_batch(
                 &request,
-                ReportBatch::Targets(vec![target("web"), target("worker")]),
+                ReportBatch::Targets(vec![target("web"), target("worker"), clean, failed]),
             )
             .await;
             let padding = "a".repeat(180);
@@ -532,6 +537,13 @@ mod tests {
             .await
             .unwrap();
         let mut conn = db.acquire().await.unwrap();
+        let all = store::page(&mut conn, active.clone(), Scope::All, 1, None, None)
+            .await
+            .unwrap();
+        assert_eq!(all["total"], 3);
+        assert_eq!(all["rows"][2]["key"], "failed");
+        assert_eq!(all["rows"][2]["error"], "Trivy timed out.");
+        assert_eq!(all["error"], Value::Null);
         let list = store::page(
             &mut conn,
             active.clone(),
