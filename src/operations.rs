@@ -351,19 +351,27 @@ pub(crate) async fn record_result(
                 };
                 audit::record(&mut tx, actor, Module::Docker, description, target).await?;
             }
-            // A confirmed replacement needs a new report, even if the phone disconnected.
-            if state == "succeeded"
-                && replacement.is_some()
-                && updated
-                    .as_ref()
-                    .is_some_and(|(_, action, _, _, _)| action == "recreate")
+            // Refresh only the replacement container's image after updating it.
+            if let (Some(replacement), Some((_, action, previous, _, _))) =
+                (&replacement, updated.as_ref())
+                && state == "succeeded"
+                && action == "recreate"
             {
                 sqlx::query(
-                    "UPDATE vulnerability_scan SET next_scan=0 WHERE agent_id=?1 AND enabled",
+                    "INSERT INTO vulnerability_refresh (agent_id, container_id, previous_id)
+                     SELECT agent_id, ?2, COALESCE((SELECT previous_id FROM vulnerability_refresh
+                         WHERE agent_id=?1 AND container_id=?3), ?3)
+                     FROM vulnerability_scan WHERE agent_id=?1 AND enabled
+                     ON CONFLICT DO NOTHING",
                 )
                 .bind(agent.hyphenated())
+                .bind(replacement)
+                .bind(previous)
                 .execute(&mut *tx)
                 .await?;
+                sqlx::query("DELETE FROM vulnerability_refresh WHERE agent_id=?1 AND container_id=?2 AND container_id<>?3")
+                    .bind(agent.hyphenated()).bind(previous).bind(replacement)
+                    .execute(&mut *tx).await?;
             }
             tx.commit().await?;
             if let Some((actor, action, target, _, _)) = updated {

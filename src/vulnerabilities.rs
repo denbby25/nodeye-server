@@ -19,12 +19,14 @@ use crate::{
     auth::Problem,
 };
 
+mod refresh;
 mod store;
 
 #[derive(sqlx::FromRow)]
 struct Snapshot {
     enabled: bool,
     next_scan: i64,
+    refresh_queued: bool,
     lease_until: i64,
     scanned_at: Option<i64>,
     error: Option<String>,
@@ -43,6 +45,7 @@ pub(super) async fn read(
     let mut tx = app.db.begin().await?;
     let value: Snapshot = sqlx::query_as(
         "SELECT COALESCE(v.enabled,false) AS enabled, COALESCE(v.next_scan,0) AS next_scan,
+                EXISTS(SELECT 1 FROM vulnerability_refresh r WHERE r.agent_id=a.id AND r.next_scan=0 AND v.report_id IS NOT NULL) AS refresh_queued,
                 COALESCE(v.lease_until,0) AS lease_until, v.scanned_at, v.error, v.report, v.report_id
          FROM agent a LEFT JOIN vulnerability_scan v ON v.agent_id=a.id
          WHERE a.id=?1 AND a.ready",
@@ -68,7 +71,7 @@ pub(super) async fn read(
         "online": online,
         "supported": app.gateway.can_scan_vulnerabilities(agent),
         "can_update": app.gateway.recreate(agent),
-        "queued": value.enabled && value.next_scan == 0 && value.lease_until <= now,
+        "queued": value.enabled && (value.next_scan == 0 || (value.refresh_queued && app.gateway.can_scan_container_vulnerabilities(agent))) && value.lease_until <= now,
         "running": value.enabled && value.lease_until > now,
         "progress": app.gateway.vulnerability_progress(agent),
         "scanned_at": value.scanned_at,
@@ -109,6 +112,7 @@ pub(super) async fn set_enabled(
     };
     if changed.rows_affected() > 0 {
         if !enabled {
+            refresh::clear(&mut tx, agent).await?;
             store::discard_stale(&mut tx, agent).await?;
         }
         let action = if enabled {
@@ -226,26 +230,40 @@ async fn scan_due(db: &SqlitePool, gateway: &Gateway, agent: Uuid) -> Result<(),
     .bind(RETRY_INTERVAL)
     .execute(&mut *tx)
     .await?;
-    if claimed.rows_affected() == 0 {
-        tx.commit().await?;
-        return Ok(());
-    }
+    let target = if claimed.rows_affected() > 0 {
+        refresh::cover(&mut tx, agent, pending).await?;
+        None
+    } else {
+        if !gateway.can_scan_container_vulnerabilities(agent) {
+            return Ok(());
+        }
+        let Some(target) = refresh::claim(&mut tx, agent, now, lease, pending).await? else {
+            return Ok(());
+        };
+        Some(target)
+    };
     // The report ID marks staging rows until completion makes this snapshot visible.
     store::discard_stale(&mut tx, agent).await?;
     store::create(&mut tx, agent, pending).await?;
     tx.commit().await?;
     let result = gateway
-        .scan_vulnerabilities(agent, pending, |batch| {
-            store::store(db, agent, pending, batch)
-        })
+        .scan_vulnerabilities(
+            agent,
+            pending,
+            target.as_ref().map(|refresh| refresh.container_id.as_str()),
+            |batch| store::store(db, agent, pending, batch),
+        )
         .await;
-    match result {
-        Ok(report) => complete(db, agent, lease, Some(pending), report).await,
-        Err(error) => {
-            complete(db, agent, lease, Some(pending), None).await?;
-            Err(error)
-        }
+    let (report, failure) = match result {
+        Ok(report) => (report, None),
+        Err(error) => (None, Some(error)),
+    };
+    if let Some(target) = target {
+        refresh::complete(db, agent, lease, pending, target, report).await?;
+    } else {
+        complete(db, agent, lease, Some(pending), report).await?;
     }
+    failure.map_or(Ok(()), Err)
 }
 
 pub(crate) async fn expire_staging(db: &SqlitePool) -> Result<(), sqlx::Error> {
@@ -354,42 +372,58 @@ async fn complete(
     if changed.rows_affected() == 0 {
         return Ok(());
     }
+    if success
+        && !partial
+        && let Some(report) = pending
+    {
+        refresh::finish_full(&mut tx, agent, report).await?;
+    }
     store::discard_stale(&mut tx, agent).await?;
     if success {
-        let settings: Option<Json<nodeye_monitoring::alerts::Settings>> =
-            sqlx::query_scalar("SELECT alert_settings FROM local_instance")
-                .fetch_optional(&mut *tx)
-                .await?;
-        if settings.is_some_and(|settings| settings.0.vulnerabilities_enabled()) {
-            let mut new_critical = 0;
-            if let Some(report) = legacy {
-                new_critical += store::record_legacy_critical(&mut tx, agent, report).await?;
-            }
-            if let Some(report) = active {
-                new_critical += store::record_new_critical(&mut tx, agent, report).await?;
-            }
-            if new_critical > 0 {
-                alerts::record(
-                    &mut tx,
-                    Source::Server,
-                    Some(&agent.to_string()),
-                    &format!("New critical vulnerability findings ({new_critical})."),
-                    Some(Details {
-                        kind: Category::Vulnerability,
-                        state: State::Critical,
-                        target_id: Some(agent),
-                        monitor_kind: None,
-                    }),
-                )
-                .await?;
-            }
-        }
+        notify_critical(&mut tx, agent, legacy, active).await?;
     }
     tx.commit().await?;
     if !success || partial {
         log::warn!("Vulnerability scan for agent {agent} completed with errors");
     } else {
         log::debug!("Completed vulnerability scan for agent {agent}");
+    }
+    Ok(())
+}
+
+async fn notify_critical(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    agent: Uuid,
+    legacy: Option<&Report>,
+    active: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    let settings: Option<Json<nodeye_monitoring::alerts::Settings>> =
+        sqlx::query_scalar("SELECT alert_settings FROM local_instance")
+            .fetch_optional(&mut **tx)
+            .await?;
+    if settings.is_some_and(|settings| settings.0.vulnerabilities_enabled()) {
+        let mut new_critical = 0;
+        if let Some(report) = legacy {
+            new_critical += store::record_legacy_critical(tx, agent, report).await?;
+        }
+        if let Some(report) = active {
+            new_critical += store::record_new_critical(tx, agent, report).await?;
+        }
+        if new_critical > 0 {
+            alerts::record(
+                tx,
+                Source::Server,
+                Some(&agent.to_string()),
+                &format!("New critical vulnerability findings ({new_critical})."),
+                Some(Details {
+                    kind: Category::Vulnerability,
+                    state: State::Critical,
+                    target_id: Some(agent),
+                    monitor_kind: None,
+                }),
+            )
+            .await?;
+        }
     }
     Ok(())
 }
@@ -443,7 +477,10 @@ mod tests {
             .register(
                 agent,
                 &wire::AgentHello {
-                    capabilities: vec![wire::Capability::VulnerabilityScan.into()],
+                    capabilities: vec![
+                        wire::Capability::VulnerabilityScan.into(),
+                        wire::Capability::TargetedVulnerabilityScan.into(),
+                    ],
                     ..Default::default()
                 },
                 sender,
@@ -596,6 +633,129 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(alerts, ["New critical vulnerability findings (4)."]);
+        drop(conn);
+
+        // Refresh just the replaced container. Its previous image remains in use by the worker.
+        sqlx::query("INSERT INTO vulnerability_refresh (agent_id, container_id, previous_id) VALUES (?1,'new-web','container-web')")
+            .bind(agent.hyphenated()).execute(&db).await.unwrap();
+        let failed_refresh = async {
+            let Some(Payload::ScanVulnerabilities(request)) =
+                commands.recv().await.unwrap().unwrap().payload
+            else {
+                panic!("expected targeted scan request");
+            };
+            assert_eq!(request.container_id, "new-web");
+            let mut replacement = target("web");
+            replacement.container = Some("new-web".into());
+            replacement.group_key = "new-image".into();
+            replacement.error = Some("Trivy timed out.".into());
+            send_batch(&request, ReportBatch::Targets(vec![replacement])).await;
+            send_batch(&request, ReportBatch::Complete(ReportStatus::default())).await;
+        };
+        let (completed, ()) = tokio::join!(scan_due(&db, &gateway, agent), failed_refresh);
+        completed.unwrap();
+        let mut conn = db.acquire().await.unwrap();
+        let (attempts, retry_at): (i32, i64) =
+            sqlx::query_as("SELECT attempts,next_scan FROM vulnerability_refresh")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(retry_at > Utc::now().timestamp());
+        let worker = store::page(
+            &mut conn,
+            active.clone(),
+            Scope::Docker,
+            1,
+            Some("worker"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(worker["total"], 14080);
+        let failed = store::page(
+            &mut conn,
+            active.clone(),
+            Scope::Docker,
+            1,
+            Some("web"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(failed["target"]["error"], "Trivy timed out.");
+        drop(conn);
+        sqlx::query("UPDATE vulnerability_refresh SET next_scan=1")
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let respond = async {
+            let Some(Payload::ScanVulnerabilities(request)) =
+                commands.recv().await.unwrap().unwrap().payload
+            else {
+                panic!("expected targeted scan request");
+            };
+            assert_eq!(request.container_id, "new-web");
+            let mut replacement = target("web");
+            replacement.container = Some("new-web".into());
+            replacement.group_key = "new-image".into();
+            send_batch(&request, ReportBatch::Targets(vec![replacement])).await;
+            send_batch(
+                &request,
+                ReportBatch::Findings(vec![BatchFinding {
+                    source: ReportSource::Docker,
+                    group_key: "new-image".into(),
+                    finding: Finding {
+                        id: "CVE-replacement".into(),
+                        package: "package".into(),
+                        installed: "1".into(),
+                        fixed: "2".into(),
+                        severity: Severity::High,
+                        title: None,
+                    },
+                }]),
+            )
+            .await;
+            send_batch(&request, ReportBatch::Complete(ReportStatus::default())).await;
+        };
+        let (completed, ()) = tokio::join!(scan_due(&db, &gateway, agent), respond);
+        completed.unwrap();
+        let mut conn = db.acquire().await.unwrap();
+        let current = store::page(
+            &mut conn,
+            active.clone(),
+            Scope::Docker,
+            1,
+            Some("web"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(current["total"], 1);
+        assert_eq!(current["target"]["container"], "new-web");
+        assert_eq!(current["findings"][0]["id"], "CVE-replacement");
+        let worker = store::page(
+            &mut conn,
+            active.clone(),
+            Scope::Docker,
+            1,
+            Some("worker"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(worker["total"], 14080);
+        let scheduled: i64 = sqlx::query_scalar("SELECT next_scan FROM vulnerability_scan")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(scheduled, next);
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vulnerability_refresh")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(queued, 0);
         drop(conn);
 
         queue(&db, &gateway, agent).await.unwrap();
@@ -812,12 +972,13 @@ mod tests {
             .fetch_one(&db)
             .await
             .unwrap();
-        assert_eq!(queued, 0);
-        sqlx::query("UPDATE vulnerability_scan SET next_scan=?1")
-            .bind(next)
-            .execute(&db)
-            .await
-            .unwrap();
+        assert_eq!(queued, next);
+        let refresh: (String, String) =
+            sqlx::query_as("SELECT previous_id,container_id FROM vulnerability_refresh")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(refresh, ("a".repeat(64), "b".repeat(64)));
         crate::operations::record_result(&db, &gateway, agent, "Host", result)
             .await
             .unwrap();
@@ -826,6 +987,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(scheduled, next);
+        let refreshes: i64 = sqlx::query_scalar("SELECT count(*) FROM vulnerability_refresh")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(refreshes, 1);
+
+        // A second replacement supersedes the queued refresh for the intermediate container.
+        let operation = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO container_operation (id,agent_id,docker_id,actor,action,state)
+             VALUES (?1,?2,?3,'Operator','recreate','pending')",
+        )
+        .bind(operation.hyphenated())
+        .bind(agent.hyphenated())
+        .bind("b".repeat(64))
+        .execute(&db)
+        .await
+        .unwrap();
+        crate::operations::record_result(
+            &db,
+            &gateway,
+            agent,
+            "Host",
+            wire::ContainerOperationEvent {
+                operation_id: operation.to_string(),
+                sequence: 1,
+                event: Some(wire::container_operation_event::Event::Result(
+                    wire::OperationResult {
+                        outcome: wire::OperationOutcome::Succeeded.into(),
+                        replacement_docker_id: Some("c".repeat(64)),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let refreshes: Vec<(String, String)> =
+            sqlx::query_as("SELECT previous_id,container_id FROM vulnerability_refresh")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(refreshes, [("a".repeat(64), "c".repeat(64))]);
 
         // A report from before the configured local midnight is due immediately,
         // even if the previous scan was less than 24 hours ago.
