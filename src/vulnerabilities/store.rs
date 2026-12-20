@@ -140,6 +140,80 @@ pub(super) async fn finalize(
     Ok(target_errors || status.docker_error.is_some() || status.host_error.is_some())
 }
 
+/// Merge only the scanned image and the containers that currently use it.
+pub(super) async fn merge_image(
+    conn: &mut SqliteConnection,
+    active: &str,
+    staged: Uuid,
+    container: &str,
+    previous: &str,
+    status: &ReportStatus,
+) -> Result<Option<bool>, sqlx::Error> {
+    let image: Option<String> = sqlx::query_scalar(
+        "SELECT group_key FROM vulnerability_report_target
+         WHERE report_id=?1 AND source='docker' AND container=?2",
+    )
+    .bind(staged.hyphenated())
+    .bind(container)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(image) = image else { return Ok(None) };
+    let invalid: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM vulnerability_report_target WHERE report_id=?1 AND (source<>'docker' OR group_key<>?2))
+             OR EXISTS(SELECT 1 FROM vulnerability_report_finding WHERE report_id=?1 AND (source<>'docker' OR group_key<>?2))",
+    ).bind(staged.hyphenated()).bind(&image).fetch_one(&mut *conn).await?;
+    if invalid {
+        return Ok(None);
+    }
+    let partial = finalize(conn, staged, status).await?;
+
+    sqlx::query(
+        "DELETE FROM vulnerability_report_target WHERE report_id=?1 AND source='docker'
+           AND (group_key=?2 OR container=?3 OR target_key IN (
+               SELECT target_key FROM vulnerability_report_target WHERE report_id=?4
+           ))",
+    )
+    .bind(active)
+    .bind(&image)
+    .bind(previous)
+    .bind(staged.hyphenated())
+    .execute(&mut *conn)
+    .await?;
+    // Keep findings for the old image when another container still uses it.
+    sqlx::query(
+        "DELETE FROM vulnerability_report_finding AS f WHERE f.report_id=?1 AND f.source='docker'
+           AND (f.group_key=?2 OR NOT EXISTS (
+               SELECT 1 FROM vulnerability_report_target t
+               WHERE t.report_id=f.report_id AND t.source=f.source AND t.group_key=f.group_key
+           ))",
+    )
+    .bind(active)
+    .bind(&image)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO vulnerability_report_target
+            (report_id,source,target_key,group_key,name,version,search_name,search_version,container,error,finding_count,critical,severity_rank)
+         SELECT ?1,source,target_key,group_key,name,version,search_name,search_version,container,error,finding_count,critical,severity_rank
+         FROM vulnerability_report_target WHERE report_id=?2",
+    ).bind(active).bind(staged.hyphenated()).execute(&mut *conn).await?;
+    sqlx::query(
+        "INSERT INTO vulnerability_report_finding
+            (report_id,source,group_key,fingerprint,severity,severity_rank,vulnerability,search_id,package,installed,fixed,title)
+         SELECT ?1,source,group_key,fingerprint,severity,severity_rank,vulnerability,search_id,package,installed,fixed,title
+         FROM vulnerability_report_finding WHERE report_id=?2",
+    ).bind(active).bind(staged.hyphenated()).execute(&mut *conn).await?;
+    sqlx::query(
+        "UPDATE vulnerability_report SET critical_total=COALESCE((
+            SELECT SUM(critical) FROM vulnerability_report_target WHERE report_id=?1
+         ),0) WHERE id=?1",
+    )
+    .bind(active)
+    .execute(conn)
+    .await?;
+    Ok(Some(partial))
+}
+
 #[derive(sqlx::FromRow, Serialize)]
 struct TargetRow {
     #[serde(rename = "scope")]
