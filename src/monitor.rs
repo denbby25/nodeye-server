@@ -551,7 +551,6 @@ pub async fn run(app: App) {
         );
         if cleanup.elapsed() >= Duration::from_secs(60) {
             cleanup = Instant::now();
-            app.storage_cache.expire();
             if let Err(error) = prune(&app).await {
                 log::error!("Monitoring cleanup failed: {error}");
             }
