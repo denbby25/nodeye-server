@@ -18,6 +18,7 @@ const agentMounts = [
   '/proc:/host/proc:ro',
   '/sys:/host/sys:ro',
   'nodeye-agent-data:/var/lib/nodeye',
+  '"${HOME}/.docker:/var/lib/nodeye/docker:ro"',
 ]
 
 function shellQuote(text: string) {
