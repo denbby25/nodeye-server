@@ -2217,7 +2217,12 @@ test('streamed storage rows and breadcrumbs fit narrow enlarged layouts', async 
   await signIn(page)
   await page.goto(`/servers/${agent}?tab=storage`)
   await page.addStyleTag({ content: 'html { font-size: 200% !important; }' })
-  await page.getByRole('button', { name: mount, exact: true }).click()
+  await page
+    .getByRole('row')
+    .filter({ hasText: mount })
+    .getByRole('cell')
+    .nth(1)
+    .click()
   const browser = page.getByRole('region', { name: 'Storage details' })
   await expect(browser.getByText(folder, { exact: true })).toBeVisible()
   const spinner = browser.getByRole('status', {
