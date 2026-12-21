@@ -44,6 +44,7 @@ export function ServerStorage({
   filesystems?: Filesystem[]
 }) {
   const [selected, setSelected] = useState<string>()
+  const pointerStart = useRef<{ x: number; y: number } | null>(null)
   const disk = filesystems?.find((disk) => disk.path === selected)
   const rows = filesystems?.map((disk, index) => ({
     key: `${disk.path}-${index}`,
@@ -78,19 +79,48 @@ export function ServerStorage({
           <TableBody>
             {rows?.length ? (
               rows.map(({ key, path, mount, metrics }) => (
-                <TableRow key={key}>
+                <TableRow
+                  key={key}
+                  tabIndex={mount ? 0 : undefined}
+                  className={
+                    mount
+                      ? 'cursor-pointer focus-visible:bg-muted focus-visible:outline-ring'
+                      : undefined
+                  }
+                  onPointerDown={(event) => {
+                    pointerStart.current = {
+                      x: event.clientX,
+                      y: event.clientY,
+                    }
+                  }}
+                  onClick={(event) => {
+                    const start = pointerStart.current
+                    pointerStart.current = null
+                    if (
+                      !mount ||
+                      getSelection()?.toString() ||
+                      (start &&
+                        Math.hypot(
+                          event.clientX - start.x,
+                          event.clientY - start.y
+                        ) > 5)
+                    )
+                      return
+                    setSelected(mount)
+                  }}
+                  onKeyDown={(event) => {
+                    if (
+                      mount &&
+                      event.target === event.currentTarget &&
+                      (event.key === 'Enter' || event.key === ' ')
+                    ) {
+                      event.preventDefault()
+                      setSelected(mount)
+                    }
+                  }}
+                >
                   <TableCell className='wrap-anywhere whitespace-normal'>
-                    {mount ? (
-                      <button
-                        type='button'
-                        className='text-start wrap-anywhere hover:underline focus-visible:outline-ring'
-                        onClick={() => setSelected(mount)}
-                      >
-                        {path}
-                      </button>
-                    ) : (
-                      path
-                    )}
+                    {path}
                   </TableCell>
                   {metrics.map(([label, value]) => (
                     <TableCell key={label} className='text-end tabular-nums'>
