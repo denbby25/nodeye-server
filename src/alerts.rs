@@ -229,6 +229,44 @@ pub async fn recent(db: &SqlitePool, zone: Tz) -> Result<Vec<DisplayEntry>, sqlx
         .collect())
 }
 
+// Only the oldest pending notice is in flight. Commit its ID and the push
+// outbox entry together so a lost acknowledgement is safe.
+pub(crate) async fn login(
+    db: &SqlitePool,
+    agent: Uuid,
+    notice: &nodeye_monitoring::protocol::LoginNotice,
+) -> Result<(), sqlx::Error> {
+    if Uuid::parse_str(&notice.id).is_err() {
+        return Ok(());
+    }
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let name: Option<String> = sqlx::query_scalar(
+        "UPDATE agent SET last_login_notice=?2 WHERE id=?1 AND ready AND enabled
+         AND last_login_notice IS NOT ?2 RETURNING name",
+    )
+    .bind(agent.hyphenated())
+    .bind(&notice.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(name) = name
+        && let Some((message, details)) =
+            nodeye_monitoring::alerts::login_alert(agent, &name, notice)
+        && settings(&mut *tx)
+            .await?
+            .is_some_and(|s| s.successful_login_enabled())
+    {
+        record(
+            &mut tx,
+            Source::Server,
+            Some(&agent.to_string()),
+            &message,
+            Some(details),
+        )
+        .await?;
+    }
+    tx.commit().await
+}
+
 pub(crate) async fn record(
     tx: &mut Transaction<'_, Sqlite>,
     source: Source,
@@ -271,6 +309,7 @@ impl ServerEvaluator {
         db: &SqlitePool,
         gateway: &Gateway,
         now: DateTime<Utc>,
+        check_connection: bool,
     ) -> Result<(), sqlx::Error> {
         let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
         let config: Option<(Json<Settings>, String)> =
@@ -322,10 +361,10 @@ impl ServerEvaluator {
                 ServerReading {
                     name: &server.name,
                     last_seen_at: server.last_seen_at,
-                    has_state: server.has_state,
                     sample,
                     inventory: inventory.map(|inventory| &inventory.data),
                 },
+                check_connection,
             );
             if before != Some(&baseline) {
                 sqlx::query(
@@ -422,6 +461,7 @@ mod tests {
         };
         let update = settings(&db).await.unwrap().unwrap();
         assert_eq!(update.uptime, Some(true));
+        assert!(update.successful_login_enabled());
         assert!(update.docker_updates_enabled());
         assert!(update.docker_prune_reminder_enabled());
 
@@ -441,12 +481,14 @@ mod tests {
         assert_eq!(settings(&db).await.unwrap().unwrap().uptime, Some(false));
 
         let mut update = json!(settings(&db).await.unwrap().unwrap());
+        update["successful_login"] = json!(false);
         update["container_updates"] = json!(false);
         update["container_prune_reminder"] = json!(false);
         save(&db, actor, serde_json::from_value(update).unwrap())
             .await
             .unwrap();
         let mut update = json!(settings(&db).await.unwrap().unwrap());
+        update.as_object_mut().unwrap().remove("successful_login");
         update.as_object_mut().unwrap().remove("container_updates");
         update
             .as_object_mut()
@@ -456,8 +498,39 @@ mod tests {
             .await
             .unwrap();
         let update = settings(&db).await.unwrap().unwrap();
+        assert!(!update.successful_login_enabled());
         assert!(!update.docker_updates_enabled());
         assert!(!update.docker_prune_reminder_enabled());
+    }
+
+    #[tokio::test]
+    async fn login_replay_and_opt_out_do_not_queue_extra_pushes() {
+        let db = database().await;
+        let agent = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent (id,name,token_hash,ready) VALUES (?,'Test',X'11',true)")
+            .bind(agent.hyphenated())
+            .execute(&db)
+            .await
+            .unwrap();
+        let mut notice = nodeye_monitoring::protocol::LoginNotice {
+            id: Uuid::new_v4().to_string(),
+            user: "ana".into(),
+            ip: String::new(),
+            observed_at_millis: Utc::now().timestamp_millis(),
+        };
+        login(&db, agent, &notice).await.unwrap();
+        login(&db, agent, &notice).await.unwrap();
+        sqlx::query("UPDATE local_instance SET alert_settings=json_set(alert_settings,'$.successful_login',json('false'))").execute(&db).await.unwrap();
+        notice.id = Uuid::new_v4().to_string();
+        login(&db, agent, &notice).await.unwrap();
+        let messages: Vec<String> = sqlx::query_scalar(
+            "SELECT message FROM alert_event JOIN notification_outbox ON event_id=alert_event.id",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].starts_with("ana logged in to Test at "));
     }
 
     #[tokio::test]
@@ -613,17 +686,20 @@ mod tests {
             .unwrap();
         let start: DateTime<Utc> = "2026-01-01T15:58:00Z".parse().unwrap();
         let mut evaluator = ServerEvaluator::default();
-        evaluator.evaluate(&db, &gateway, start).await.unwrap();
+        evaluator
+            .evaluate(&db, &gateway, start, false)
+            .await
+            .unwrap();
         assert!(recent(&db, Tz::UTC).await.unwrap().is_empty());
-        for offset in 1..=313 {
+        for offset in 1..=540 {
             let seen = match offset {
-                1..=61 | 122..=180 | 185..=253 => Some(offset),
+                1..=60 | 241..=360 => Some(offset),
                 _ => None,
             };
             let expected = match offset {
-                1..=120 => 0,
-                121..=244 => 1,
-                245..=312 => 2,
+                1..=239 => 0,
+                240..=359 => 1,
+                360..=539 => 2,
                 _ => 3,
             };
             if let Some(seen) = seen {
@@ -635,7 +711,13 @@ mod tests {
                     .unwrap();
             }
             evaluator
-                .evaluate(&db, &gateway, start + TimeDelta::seconds(offset))
+                .evaluate(
+                    &db,
+                    &gateway,
+                    start + TimeDelta::seconds(offset),
+                    offset % nodeye_monitoring::alerts::CONNECTION_CHECK_INTERVAL.as_secs() as i64
+                        == 0,
+                )
                 .await
                 .unwrap();
             let history = recent(&db, Tz::UTC).await.unwrap();
@@ -661,7 +743,7 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        let reconnected = start + TimeDelta::seconds(314);
+        let reconnected = start + TimeDelta::seconds(541);
         sqlx::query(
             "INSERT INTO agent (id,name,token_hash,ready,last_seen_at)
              VALUES (?1,'New enrollment',X'22',true,?2)",
@@ -672,7 +754,7 @@ mod tests {
         .await
         .unwrap();
         evaluator
-            .evaluate(&db, &gateway, reconnected)
+            .evaluate(&db, &gateway, reconnected, true)
             .await
             .unwrap();
         let state: Json<Value> = sqlx::query_scalar("SELECT state FROM agent_alert_state")

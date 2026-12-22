@@ -1,6 +1,6 @@
 use nodeye_monitoring::commands::ProbeEdit;
 use nodeye_monitoring::{
-    alerts::{Category, State},
+    alerts::{CONNECTION_CHECK_INTERVAL, Category, State},
     uptime::{self, AlertReading, PreviousCheck},
 };
 use std::time::{Duration, Instant};
@@ -89,7 +89,13 @@ pub async fn save(
                 .and_then(|value| value.settings.as_ref())
                 .and_then(|value| serde_json::from_str(value).ok())
         })
-        .unwrap_or_else(|| Settings::legacy(&target));
+        .unwrap_or_else(|| {
+            if previous.is_some() {
+                Settings::legacy(&target)
+            } else {
+                Settings::for_target(&target)
+            }
+        });
     settings.normalize();
     if settings.kind == Kind::Push {
         target = previous
@@ -531,17 +537,26 @@ async fn record_alerts(
 pub async fn run(app: App) {
     let mut ticks = tokio::time::interval(Duration::from_secs(1));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut connection_checks = tokio::time::interval_at(
+        tokio::time::Instant::now() + CONNECTION_CHECK_INTERVAL,
+        CONNECTION_CHECK_INTERVAL,
+    );
+    connection_checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut cleanup = Instant::now() - Duration::from_secs(60);
     let mut alert_failure = false;
     let mut operation_failure = false;
     let mut server_alerts = alerts::ServerEvaluator::default();
     loop {
-        ticks.tick().await;
+        let check_connection = tokio::select! {
+            biased;
+            _ = connection_checks.tick() => true,
+            _ = ticks.tick() => false,
+        };
         report_poll(
             "Alert evaluation",
             &mut alert_failure,
             &server_alerts
-                .evaluate(&app.db, &app.gateway, Utc::now())
+                .evaluate(&app.db, &app.gateway, Utc::now(), check_connection)
                 .await,
         );
         report_poll(

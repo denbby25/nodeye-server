@@ -437,7 +437,14 @@ async fn drive(
                     }),
                 )?;
             }
-            Some(AgentPayload::Heartbeat(_)) => {}
+            Some(AgentPayload::Heartbeat(heartbeat)) => {
+                if let Some(notice) = heartbeat.login {
+                    crate::alerts::login(&app.db, agent, &notice)
+                        .await
+                        .map_err(database("Record successful login"))?;
+                    send(sender, ServerPayload::LoginAck(notice.id))?;
+                }
+            }
             Some(_) => return Err(Status::invalid_argument("unsupported frame")),
             None => return Ok(()),
         }
