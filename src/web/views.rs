@@ -1,5 +1,5 @@
 use nodeye_monitoring::{
-    charts::{Fields, HISTORY_CONCURRENCY_FIELD, HISTORY_END_FIELD},
+    charts::{Fields, HISTORY_CONCURRENCY_FIELD, HISTORY_END_FIELD, STATISTICS_CAPABILITY},
     views,
 };
 use std::collections::HashMap;
@@ -49,6 +49,9 @@ pub(super) async fn snapshot(app: &App, view: &View, mobile: bool) -> Result<Val
                     server_detail(app, *agent, interface.as_deref(), *probe, *charts, mobile)
                         .await?;
                 if *charts {
+                    if mobile && app.gateway.chart_statistics(*agent) {
+                        data[STATISTICS_CAPABILITY] = json!(true);
+                    }
                     let concurrency = app.gateway.history_concurrency(*agent, Fields::Host);
                     data[HISTORY_CONCURRENCY_FIELD] = json!(concurrency);
                     if concurrency > 1 {
@@ -398,6 +401,9 @@ async fn docker(app: &App, requested: Option<Uuid>, mobile: bool) -> Result<Valu
     }
     data["server_options"] = json!(options);
     data["docker_agent"] = json!(agent);
+    if mobile && agent.is_some_and(|id| app.gateway.chart_statistics(id)) {
+        data[STATISTICS_CAPABILITY] = json!(true);
+    }
     let concurrency = if mobile {
         agent.map_or(1, |agent| {
             app.gateway.history_concurrency(agent, Fields::Docker)
