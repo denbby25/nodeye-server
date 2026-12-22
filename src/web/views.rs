@@ -1,5 +1,8 @@
 use nodeye_monitoring::{
-    charts::{Fields, HISTORY_CONCURRENCY_FIELD, HISTORY_END_FIELD, STATISTICS_CAPABILITY},
+    charts::{
+        Fields, HISTORY_CONCURRENCY_FIELD, HISTORY_END_FIELD, PROCESS_RANKINGS_CAPABILITY,
+        STATISTICS_CAPABILITY,
+    },
     views,
 };
 use std::collections::HashMap;
@@ -51,6 +54,9 @@ pub(super) async fn snapshot(app: &App, view: &View, mobile: bool) -> Result<Val
                 if *charts {
                     if mobile && app.gateway.chart_statistics(*agent) {
                         data[STATISTICS_CAPABILITY] = json!(true);
+                    }
+                    if mobile && app.gateway.process_chart_rankings(*agent) {
+                        data[PROCESS_RANKINGS_CAPABILITY] = json!(true);
                     }
                     let concurrency = app.gateway.history_concurrency(*agent, Fields::Host);
                     data[HISTORY_CONCURRENCY_FIELD] = json!(concurrency);
