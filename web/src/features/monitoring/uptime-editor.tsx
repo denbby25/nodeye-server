@@ -208,7 +208,8 @@ export function MonitorEditor({
       timeout: Number(value('timeout') || (probe?.settings?.timeout ?? 5)),
       retries: value('retries') ? Number(value('retries')) : 0,
       retry_interval: Number(
-        value('retry_interval') || (probe?.settings?.retry_interval ?? 10)
+        value('retry_interval') ||
+          (probe?.settings?.retry_interval ?? (probe ? 10 : 30))
       ),
       upside_down: form.has('upside_down'),
       ...(isHttp
@@ -654,7 +655,7 @@ export function MonitorEditor({
                   type='number'
                   min={10}
                   max={3600}
-                  defaultValue={probe?.interval_seconds ?? 60}
+                  defaultValue={probe?.interval_seconds ?? 30}
                   required
                 />
                 {!['manual', 'group', 'push'].includes(kind) && (
@@ -676,7 +677,7 @@ export function MonitorEditor({
                       type='number'
                       min={0}
                       max={10}
-                      defaultValue={probe?.settings?.retries ?? 2}
+                      defaultValue={probe?.settings?.retries ?? (probe ? 2 : 3)}
                       required
                     />
                     <Field
@@ -685,7 +686,9 @@ export function MonitorEditor({
                       type='number'
                       min={1}
                       max={3600}
-                      defaultValue={probe?.settings?.retry_interval ?? 10}
+                      defaultValue={
+                        probe?.settings?.retry_interval ?? (probe ? 10 : 30)
+                      }
                       required
                     />
                   </>
