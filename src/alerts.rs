@@ -530,7 +530,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(messages.len(), 1);
-        assert!(messages[0].starts_with("ana logged in to Test at "));
+        assert_eq!(messages[0], "ana logged in to Test.");
     }
 
     #[tokio::test]
