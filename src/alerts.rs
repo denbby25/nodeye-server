@@ -5,7 +5,8 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 pub(crate) use nodeye_monitoring::alerts::{Details, Filters, Settings, Source};
 use nodeye_monitoring::alerts::{
-    ServerObservations, ServerReading, ServerState, is_offline, notification_message,
+    SUCCESSFUL_LOGIN_COOLDOWN, ServerObservations, ServerReading, ServerState, is_offline,
+    notification_message,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -255,14 +256,26 @@ pub(crate) async fn login(
             .await?
             .is_some_and(|s| s.successful_login_enabled())
     {
-        record(
-            &mut tx,
-            Source::Server,
-            Some(&agent.to_string()),
-            &message,
-            Some(details),
+        // The transaction serializes login notices and acknowledges even suppressed notices.
+        let recently_notified: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM alert_event WHERE agent_id=?1 AND source='SERVER'
+             AND created_at>?2 AND message=?3 AND json_extract(details,'$.kind')='successful_login')",
         )
+        .bind(agent.hyphenated())
+        .bind(time_zone::sqlite_instant(Utc::now() - SUCCESSFUL_LOGIN_COOLDOWN))
+        .bind(notification_message(&message))
+        .fetch_one(&mut *tx)
         .await?;
+        if !recently_notified {
+            record(
+                &mut tx,
+                Source::Server,
+                Some(&agent.to_string()),
+                &message,
+                Some(details),
+            )
+            .await?;
+        }
     }
     tx.commit().await
 }
@@ -504,7 +517,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_replay_and_opt_out_do_not_queue_extra_pushes() {
+    async fn login_replay_cooldown_and_opt_out_do_not_queue_extra_pushes() {
         let db = database().await;
         let agent = Uuid::new_v4();
         sqlx::query("INSERT INTO agent (id,name,token_hash,ready) VALUES (?,'Test',X'11',true)")
@@ -515,22 +528,53 @@ mod tests {
         let mut notice = nodeye_monitoring::protocol::LoginNotice {
             id: Uuid::new_v4().to_string(),
             user: "ana".into(),
-            ip: String::new(),
+            ip: "192.0.2.1".into(),
             observed_at_millis: Utc::now().timestamp_millis(),
         };
         login(&db, agent, &notice).await.unwrap();
         login(&db, agent, &notice).await.unwrap();
-        sqlx::query("UPDATE local_instance SET alert_settings=json_set(alert_settings,'$.successful_login',json('false'))").execute(&db).await.unwrap();
         notice.id = Uuid::new_v4().to_string();
         login(&db, agent, &notice).await.unwrap();
+        let last: String = sqlx::query_scalar("SELECT last_login_notice FROM agent WHERE id=?")
+            .bind(agent.hyphenated())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(last, notice.id);
+        notice.id = Uuid::new_v4().to_string();
+        notice.ip = "192.0.2.2".into();
+        login(&db, agent, &notice).await.unwrap();
+        notice.id = Uuid::new_v4().to_string();
+        notice.user = "bob".into();
+        login(&db, agent, &notice).await.unwrap();
+        sqlx::query("UPDATE alert_event SET created_at=?")
+            .bind(time_zone::sqlite_instant(
+                Utc::now() - SUCCESSFUL_LOGIN_COOLDOWN - chrono::TimeDelta::seconds(1),
+            ))
+            .execute(&db)
+            .await
+            .unwrap();
+        notice.id = Uuid::new_v4().to_string();
+        login(&db, agent, &notice).await.unwrap();
+        sqlx::query("UPDATE local_instance SET alert_settings=json_set(alert_settings,'$.successful_login',json('false'))").execute(&db).await.unwrap();
+        notice.id = Uuid::new_v4().to_string();
+        notice.user = "charlie".into();
+        login(&db, agent, &notice).await.unwrap();
         let messages: Vec<String> = sqlx::query_scalar(
-            "SELECT message FROM alert_event JOIN notification_outbox ON event_id=alert_event.id",
+            "SELECT message FROM alert_event JOIN notification_outbox ON event_id=alert_event.id ORDER BY alert_event.id",
         )
         .fetch_all(&db)
         .await
         .unwrap();
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0], "ana logged in to Test.");
+        assert_eq!(
+            messages,
+            [
+                "ana logged in to Test from 192.0.2.1.",
+                "ana logged in to Test from 192.0.2.2.",
+                "bob logged in to Test from 192.0.2.2.",
+                "bob logged in to Test from 192.0.2.2.",
+            ]
+        );
     }
 
     #[tokio::test]
