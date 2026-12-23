@@ -227,11 +227,16 @@ struct Connection {
 
 impl Connection {
     fn chart_fields(&self, selected_series: bool) -> Fields {
-        Fields::for_mobile_view(
+        let fields = Fields::for_mobile_view(
             self.view
                 .as_ref()
                 .and_then(|(_, view)| (view.mobile || selected_series).then_some(&view.view)),
-        )
+        );
+        if self.mobile && fields == Fields::Docker {
+            Fields::MobileDocker
+        } else {
+            fields
+        }
     }
 }
 
@@ -930,7 +935,18 @@ mod compatibility_tests {
                 Arc::default(),
             )
             .unwrap();
-        app.gateway.record(agent, json!({"docker_available":true}));
+        app.gateway.record(
+            agent,
+            json!({
+                "docker_available":true,
+                "observed_at":chrono::Utc::now(),
+                "containers":(1..=40).map(|i| json!({
+                    "id":format!("container-{i:02}"),
+                    "name":format!("worker-{i:02}"),
+                    "host_cpu_percent":i
+                })).collect::<Vec<_>>()
+            }),
+        );
         app.gateway.record_inventory(
             agent,
             wire::InventorySnapshot {
@@ -983,6 +999,38 @@ mod compatibility_tests {
         .unwrap();
         assert_eq!(docker["containers"][0]["name"], "legacy-container");
         assert_eq!(docker[commands::INVENTORY_SEARCH_CAPABILITY], true);
+        let live = execute(
+            &app,
+            actor,
+            &mut connection,
+            request(json!({
+                "op":"chart_history","agent":agent,"range":"live"
+            })),
+        )
+        .await
+        .unwrap();
+        let chart_rows = live["frames"][0]["containers"].as_array().unwrap();
+        assert_eq!(
+            chart_rows.len(),
+            nodeye_monitoring::charts::DOCKER_CHART_LIMIT
+        );
+        assert_eq!(
+            chart_rows[0],
+            json!([
+                "container-21",
+                "worker-21",
+                21.0,
+                null,
+                null,
+                null,
+                null,
+                null
+            ])
+        );
+        assert_eq!(
+            docker["chart"]["containers"],
+            live["frames"][0]["containers"]
+        );
 
         let images = execute(
             &app,

@@ -389,7 +389,11 @@ async fn docker(app: &App, requested: Option<Uuid>, mobile: bool) -> Result<Valu
                 .and_then(|value| u32::try_from(value).ok());
             let sample = app.gateway.latest(agent);
             data = docker_detail(app, agent, mobile).await?;
-            let fields = if mobile { Fields::Docker } else { Fields::Full };
+            let fields = if mobile {
+                Fields::MobileDocker
+            } else {
+                Fields::Full
+            };
             data["chart"] = json!(sample.as_ref().map(|sample| charts::frame(
                 sample,
                 logical_cpus,
