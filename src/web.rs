@@ -756,6 +756,15 @@ async fn execute(
         Command::UptimeChart { probe, range } => {
             crate::uptime_history::chart(&app.db, probe, range).await
         }
+        Command::UptimeEvents { probe, before } => {
+            let zone = settings::time_zone(&app.db)
+                .await?
+                .parse()
+                .unwrap_or(chrono_tz::Tz::UTC);
+            Ok(json!(
+                crate::uptime_history::events(&app.db, probe, zone, before).await?
+            ))
+        }
         Command::ClearUptimeEvents { probe } => {
             crate::uptime_history::clear(&app.db, actor, probe).await
         }
