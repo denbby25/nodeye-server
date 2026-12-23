@@ -34,7 +34,16 @@ pub async fn history(
         .and_then(|cpus| u32::try_from(cpus).ok());
     let Window { start, end, step } = &window;
     let frames = if matches!(range, Range::Live) {
-        window.live_frames(app.gateway.samples(agent), logical_cpus, fields)
+        let frames = window.live_frames(app.gateway.samples(agent), logical_cpus, fields);
+        if let Some(progress) = progress {
+            progress
+                .send_live(&window, frames)
+                .await
+                .ok_or(Problem::UNAVAILABLE)?;
+            Vec::new()
+        } else {
+            frames
+        }
     } else {
         app.gateway
             .history(agent, &window, logical_cpus, fields, progress, chart)
