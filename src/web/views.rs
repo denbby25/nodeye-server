@@ -679,14 +679,14 @@ async fn uptime(app: &App, probe: Option<Uuid>, display_zone: Tz) -> Result<Valu
     for sample in &mut history {
         sample["timestamp"] = views::display_timestamp(&sample["observed_at"], display_zone);
     }
-    let events = crate::uptime_history::events(&app.db, probe, display_zone).await?;
+    let events = crate::uptime_history::events(&app.db, probe, display_zone, None).await?;
     let summary = if let Some(probe) = probe {
         crate::uptime_history::summary(&app.db, probe).await?
     } else {
         Value::Null
     };
     Ok(
-        json!({"probes":probes,"history":history,"heartbeat_slots":heartbeat_slots,"push_url":push_url,"uptime_events":events,"uptime_summary":summary,
+        json!({"probes":probes,"history":history,"heartbeat_slots":heartbeat_slots,"push_url":push_url,"uptime_events":events.events,"uptime_events_next":events.next,"uptime_summary":summary,
             "server_options":server_options(app, Some(&online)).await?}),
     )
 }
