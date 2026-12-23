@@ -440,6 +440,8 @@ async fn drive(
             Some(AgentPayload::Heartbeat(heartbeat)) => {
                 app.gateway
                     .record_events_revision(agent, heartbeat.server_events_revision);
+                app.gateway
+                    .record_connections_revision(agent, heartbeat.connections_revision);
                 if let Some(notice) = heartbeat.login {
                     crate::alerts::login(&app.db, agent, &notice)
                         .await
