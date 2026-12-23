@@ -29,7 +29,7 @@ use axum::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::{
@@ -256,6 +256,7 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
     let mut history = tokio::task::JoinSet::new();
     let mut parallel_history = false;
     let (history_chunks, mut chunks) = mpsc::channel::<Value>(4);
+    let (history_view, _) = watch::channel(());
     let mut prunes = tokio::task::JoinSet::new();
     let mut ticks = tokio::time::interval(Duration::from_secs(1));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -330,7 +331,8 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
             Some(chunk) = chunks.recv() => Some(chunk),
             Some(result) = history.join_next(), if !history.is_empty() => {
                 // Deliver queued chunks before the reply closes the request on the client.
-                while let Ok(chunk) = chunks.try_recv() {
+                for _ in 0..chunks.len() {
+                    let Ok(chunk) = chunks.try_recv() else { break };
                     if !write(&mut socket, socket_id, "history chunk", Message::Text(chunk.to_string().into())).await {
                         break 'connection;
                     }
@@ -366,6 +368,11 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
                             };
                             match authorize().await {
                                 Ok(Some(name)) => {
+                                    if let Operation::Monitoring(Command::Subscribe { view }) = &request.command
+                                        && connection.view.as_ref().is_none_or(|(_, current)| &current.view != view)
+                                    {
+                                        history_view.send_replace(());
+                                    }
                                     if let Operation::Monitoring(Command::ChartHistory(query)) = request.command {
                                         let fields = connection.chart_fields(query.chart.is_some());
                                         let limit = if query.chart.is_some() {
@@ -376,7 +383,14 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
                                         if history.is_empty() || (parallel_history && history.len() < limit) {
                                             parallel_history = limit > 1;
                                             let app = app.clone();
-                                            let progress = query.progress.then(|| HistoryProgress::new(id, history_chunks.clone()));
+                                            let progress = query.progress.then(|| {
+                                                let progress = HistoryProgress::new(id, history_chunks.clone());
+                                                if query.view_scoped_progress() {
+                                                    progress.for_view(history_view.subscribe())
+                                                } else {
+                                                    progress
+                                                }
+                                            });
                                             history.spawn(async move {
                                                 let result = charts::history(&app, query, fields, progress).await;
                                                 command.log(result.as_ref().err());
