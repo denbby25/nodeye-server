@@ -66,6 +66,8 @@ services:
     image: ghcr.io/denbby25/nodeye-agent:latest
     restart: unless-stopped
     network_mode: host
+    cap_add:
+      - NET_ADMIN
     environment:
       NODEYE_AGENT_SERVER_URL: http://localhost:4100
       NODEYE_AGENT_SERVER_KEY: YOUR_TOKEN_HERE
