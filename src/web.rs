@@ -927,7 +927,11 @@ mod compatibility_tests {
             .register(
                 agent,
                 &wire::AgentHello {
-                    capabilities: vec![wire::Capability::HostProcesses.into()],
+                    capabilities: vec![
+                        wire::Capability::HostProcesses.into(),
+                        wire::Capability::ActivityHistory.into(),
+                        wire::Capability::NetworkConnections.into(),
+                    ],
                     ..Default::default()
                 },
                 sender,
@@ -986,6 +990,65 @@ mod compatibility_tests {
             input["id"] = json!(Uuid::new_v4());
             decode_command(socket, &input.to_string()).unwrap()
         };
+
+        app.gateway.record_connections_revision(agent, Some(29));
+        let detail = execute(
+            &app,
+            actor,
+            &mut connection,
+            request(json!({
+                "op":"subscribe","view":{"page":"servers","agent":agent,"charts":true}
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail["servers"][0]["id"], agent.to_string());
+        assert_eq!(detail["connections_revision"], 29);
+        let (page, ()) = tokio::join!(
+            execute(
+                &app,
+                actor,
+                &mut connection,
+                request(json!({
+                    "op":"activity_history","agent":agent,"query":{"kind":"network_connections","seconds":300}
+                }))
+            ),
+            async {
+                let frame = tokio::time::timeout(Duration::from_secs(3), agent_requests.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let Some(wire::server_frame::Payload::ReadActivityHistory(read)) = frame.payload
+                else {
+                    panic!("expected a history request")
+                };
+                assert!(matches!(
+                    read.query,
+                    Some(wire::read_activity_history::Query::NetworkConnections(_))
+                ));
+                app.gateway
+                    .finish_activity(
+                        agent,
+                        wire::ActivityHistory {
+                            request_id: read.request_id,
+                            result: Some(wire::activity_history::Result::NetworkConnections(
+                                wire::NetworkConnections {
+                                    collection: wire::ConnectionCollection::PermissionDenied.into(),
+                                    ..Default::default()
+                                },
+                            )),
+                        },
+                    )
+                    .await;
+            }
+        );
+        assert!(
+            page.unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("NET_ADMIN")
+        );
 
         let docker = execute(
             &app,
