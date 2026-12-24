@@ -445,7 +445,7 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
                                             continue;
                                         }
                                         command_reply(command, Err(Problem::LIMITED))
-                                    } else if let Operation::Monitoring(pruning @ (Command::PruneDocker { agent, .. } | Command::PruneAgentData { agent, .. })) = request.command {
+                                    } else if let Operation::Monitoring(pruning @ (Command::PruneDocker { agent, .. } | Command::PruneAgentData { agent, .. } | Command::ClearAgentData { agent })) = request.command {
                                         if prunes.is_empty() {
                                             let app = app.clone();
                                             prunes.spawn(async move {
@@ -635,6 +635,7 @@ async fn execute(
             connection.view = Some((request.id, app.live_snapshots.subscribe(view, mobile)));
             Ok(data)
         }
+        Command::AgentDataSnapshot => views::agent_data_snapshot(&app.db, &app.gateway).await,
         Command::WidgetSnapshot => widget_snapshot::read(app).await,
         Command::AlertNotifications {
             after,
@@ -714,7 +715,9 @@ async fn execute(
             )
             .await
         }
-        pruning @ (Command::PruneDocker { agent, .. } | Command::PruneAgentData { agent, .. }) => {
+        pruning @ (Command::PruneDocker { agent, .. }
+        | Command::PruneAgentData { agent, .. }
+        | Command::ClearAgentData { agent }) => {
             prune::run(
                 app,
                 actor,
