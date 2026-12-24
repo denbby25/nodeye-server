@@ -300,7 +300,8 @@ mod tests {
             let id = Uuid::new_v4();
             let request = crate::protocol::DockerPrune {
                 request_id: id.to_string(),
-                history_keep_days: Some(7),
+                history_keep_days: rejection.is_empty().then_some(7),
+                clear_agent_data: !rejection.is_empty(),
                 ..Default::default()
             }
             .encode_to_vec();

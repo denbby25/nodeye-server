@@ -84,7 +84,12 @@ async fn accept_session(
         _ => None,
     };
     let (boot, hello) = session::boot_id(agent, hello)?;
-    let identity = SessionIdentity { agent, boot, label };
+    let identity = SessionIdentity {
+        agent,
+        boot,
+        label,
+        token_hash,
+    };
     let (sender, receiver) = mpsc::channel(session::COMMAND_CAPACITY);
     let (cancelled, cancel) = watch::channel(false);
     let traffic = inbound.traffic.clone();
@@ -189,6 +194,7 @@ struct SessionIdentity {
     agent: Uuid,
     boot: Uuid,
     label: String,
+    token_hash: [u8; 32],
 }
 
 async fn drive(
@@ -199,7 +205,12 @@ async fn drive(
     mut cancel: watch::Receiver<bool>,
     recovers_prune: bool,
 ) -> Result<(), Status> {
-    let SessionIdentity { agent, boot, label } = identity;
+    let SessionIdentity {
+        agent,
+        boot,
+        label,
+        token_hash,
+    } = identity;
     let (agent, boot) = (*agent, *boot);
     let mut through = sqlx::query_scalar::<_, i64>(
         "SELECT acknowledged FROM agent_cursor WHERE agent_id=?1 AND boot_id=?2",
@@ -442,6 +453,17 @@ async fn drive(
                     .record_events_revision(agent, heartbeat.server_events_revision);
                 app.gateway
                     .record_connections_revision(agent, heartbeat.connections_revision);
+                if let Some(data) = heartbeat.agent_data
+                    && data.metrics.is_some()
+                    && app.gateway.reports_agent_data(agent)
+                {
+                    let snapshot = nodeye_monitoring::activity::agent_data_snapshot(data);
+                    if let Err(error) =
+                        super::cache_agent_data(&app.db, agent, token_hash, snapshot).await
+                    {
+                        log::warn!("Could not cache data for agent {agent}: {error}");
+                    }
+                }
                 if let Some(notice) = heartbeat.login {
                     crate::alerts::login(&app.db, agent, &notice)
                         .await

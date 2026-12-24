@@ -219,6 +219,22 @@ async fn server_page(app: &App, page: &ServerList) -> Result<Value, Problem> {
     Ok(json!({"servers":server_rows(app, true, Some(&ids)).await?, "next_cursor":next}))
 }
 
+pub(super) async fn agent_data_snapshot(
+    db: &sqlx::SqlitePool,
+    gateway: &nodeye_monitoring::gateway::Gateway,
+) -> Result<Value, Problem> {
+    let servers = sqlx::query_scalar(
+        "SELECT json_object('id',id,'name',name,'last_seen_at',last_seen_at,
+            'enabled',json(iif(enabled,'true','false')),
+            'online',json(iif(enabled AND last_seen_at>strftime('%Y-%m-%dT%H:%M:%f000Z','now','-4 seconds'),'true','false')),
+            'data',json(agent_data))
+         FROM agent WHERE ready ORDER BY -priority,enrolled_at,id"
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(views::agent_data_snapshot(gateway, servers))
+}
+
 pub(super) async fn server_rows(
     app: &App,
     include_storage: bool,
@@ -731,6 +747,52 @@ async fn probe_history(app: &App, probe: Uuid) -> Result<Vec<Value>, sqlx::Error
 mod tests {
     use super::*;
     use nodeye_monitoring::gateway::LiveInventory;
+
+    #[tokio::test]
+    async fn agent_data_snapshot_keeps_offline_totals_for_ready_servers_only() {
+        use nodeye_monitoring::{
+            gateway::Gateway,
+            protocol::{AgentData, DatabaseUsage},
+        };
+        let gateway = Gateway::default();
+        let id = Uuid::new_v4();
+        let snapshot = nodeye_monitoring::activity::agent_data_snapshot(AgentData {
+            metrics: Some(DatabaseUsage {
+                rows: 123,
+                used_bytes: 5_000_000_000,
+                allocated_bytes: 6_000_000_000,
+            }),
+            ..Default::default()
+        });
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO agent(id,name,token_hash,ready)
+            VALUES (?1,'Cached',X'01',true),(?2,'Incomplete',X'02',false)",
+        )
+        .bind(id.hyphenated())
+        .bind(Uuid::new_v4().hyphenated())
+        .execute(&db)
+        .await
+        .unwrap();
+        use crate::gateway::cache_agent_data;
+        cache_agent_data(&db, id, &[1], snapshot.clone())
+            .await
+            .unwrap();
+        // A stale credential must not overwrite the current enrollment's totals.
+        cache_agent_data(&db, id, &[9], json!({})).await.unwrap();
+        let result = agent_data_snapshot(&db, &gateway).await.unwrap();
+        assert_eq!(result["servers"].as_array().unwrap().len(), 1);
+        let server = &result["servers"][0];
+        assert_eq!(server["id"], id.to_string());
+        assert_eq!(server["online"], false);
+        assert_eq!(server["supported"], false);
+        assert_eq!(server["data"], snapshot);
+        assert_eq!(
+            server["data"]["metrics"]["allocated_bytes"],
+            6_000_000_000u64
+        );
+    }
 
     #[tokio::test]
     async fn docker_snapshot_matches_only_current_image_checks() {
