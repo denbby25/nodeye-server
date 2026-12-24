@@ -1173,7 +1173,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 [[package]]
 name = "nodeye-monitoring"
 version = "0.1.2"
-source = "git+https://github.com/denbby25/nodeye-monitoring.git?branch=main#5d409ed8d48cf65b7ed33c8aa370de06910bb718"
+source = "git+https://github.com/denbby25/nodeye-monitoring.git?branch=main#15065437d57b48e9457447d42f68b74178bee441"
 dependencies = [
  "chrono",
  "chrono-tz",
