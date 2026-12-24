@@ -304,6 +304,7 @@ async fn server_detail(
             "chart": latest.as_ref().map(|sample| charts::frame(sample, logical_cpus, Fields::Host)),
             "origin": json!(enrollment::server_url(&app.db, &app.config.default_server_url).await?),
             "connections_revision": app.gateway.connections_revision(agent),
+            "connection_history": app.gateway.connection_history(agent),
             "server_events_revision": app.gateway.events_revision(agent),
             "grpc_traffic": app.gateway.grpc_traffic(agent),
         }));
