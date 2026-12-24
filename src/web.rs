@@ -893,7 +893,8 @@ mod compatibility_tests {
         .unwrap();
         let agent = Uuid::new_v4();
         sqlx::query(
-            "INSERT INTO agent (id,name,token_hash,ready) VALUES (?1,'Fixture',X'01',true)",
+            "INSERT INTO agent (id,name,token_hash,ready,last_seen_at)
+             VALUES (?1,'Fixture',X'01',true,strftime('%Y-%m-%dT%H:%M:%f000Z','now'))",
         )
         .bind(agent.hyphenated())
         .execute(&db)
@@ -955,7 +956,7 @@ mod compatibility_tests {
             agent,
             wire::InventorySnapshot {
                 containers: vec![wire::ContainerRecord {
-                    docker_id: "container-id".into(),
+                    docker_id: "container-01".into(),
                     name: "legacy-container".into(),
                     ..Default::default()
                 }],
@@ -1093,6 +1094,22 @@ mod compatibility_tests {
         assert_eq!(
             docker["chart"]["containers"],
             live["frames"][0]["containers"]
+        );
+
+        let containers = execute(
+            &app,
+            actor,
+            &mut connection,
+            request(json!({
+                "op":"docker_inventory", "agent":agent, "kind":"containers",
+                "pagination":{"page":1}
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            containers["items"][0]["usage"],
+            json!({"cpu":1.0,"memory":null})
         );
 
         let images = execute(

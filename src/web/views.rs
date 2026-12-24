@@ -441,7 +441,12 @@ pub(super) async fn docker_container_inventory(
     let search = search.unwrap_or_default().trim().to_lowercase();
     let servers = container_servers(&app.db, &[agent]).await?;
     let server = servers.first().ok_or(Problem::MISSING)?;
-    let inventory = app.gateway.inventory(agent);
+    let (sample, inventory) = app
+        .gateway
+        .latest_with_inventory(agent)
+        .map_or((None, None), |(sample, inventory)| {
+            (Some(sample), inventory)
+        });
     Ok(views::docker_container_page(
         server.view(),
         inventory.as_deref(),
@@ -449,6 +454,7 @@ pub(super) async fn docker_container_inventory(
         &search,
         pagination,
         container,
+        sample.as_deref(),
     ))
 }
 
@@ -774,6 +780,7 @@ mod tests {
             true,
             "redis1",
             Some(pagination),
+            None,
             None,
         );
         assert_eq!(filtered["items"][0]["image_update"], true);
