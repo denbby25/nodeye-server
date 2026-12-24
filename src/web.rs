@@ -445,11 +445,11 @@ async fn serve(mut socket: WebSocket, app: App, ip: IpAddr, hash: [u8; 32], mobi
                                             continue;
                                         }
                                         command_reply(command, Err(Problem::LIMITED))
-                                    } else if let Operation::Monitoring(Command::PruneDocker { agent, options }) = request.command {
+                                    } else if let Operation::Monitoring(pruning @ (Command::PruneDocker { agent, .. } | Command::PruneAgentData { agent, .. })) = request.command {
                                         if prunes.is_empty() {
                                             let app = app.clone();
                                             prunes.spawn(async move {
-                                                let result = prune::run(&app, Actor::new(&name, ip), agent, id, options).await;
+                                                let result = prune::run(&app, Actor::new(&name, ip), agent, id, pruning.prune_request(id)).await;
                                                 command.log(result.as_ref().err());
                                                 (id, result)
                                             });
@@ -714,8 +714,15 @@ async fn execute(
             )
             .await
         }
-        Command::PruneDocker { agent, options } => {
-            prune::run(app, actor, agent, request.id, options).await
+        pruning @ (Command::PruneDocker { agent, .. } | Command::PruneAgentData { agent, .. }) => {
+            prune::run(
+                app,
+                actor,
+                agent,
+                request.id,
+                pruning.prune_request(request.id),
+            )
+            .await
         }
         Command::PrepareServer => {
             enrollment::create(

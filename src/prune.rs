@@ -16,7 +16,6 @@ use crate::{
 const RECOVERY_BATCH_SIZE: i64 = 8;
 const JOURNAL_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
 
-pub(crate) use nodeye_monitoring::docker::PruneOptions;
 use nodeye_monitoring::docker::{prune_removed_resources, prune_response};
 
 pub(crate) async fn run(
@@ -24,9 +23,9 @@ pub(crate) async fn run(
     actor: Actor<'_>,
     agent: Uuid,
     id: Uuid,
-    options: PruneOptions,
+    request: Option<nodeye_monitoring::protocol::DockerPrune>,
 ) -> Result<Value, Problem> {
-    let request = options.request(id).ok_or(Problem::INVALID)?;
+    let request = request.ok_or(Problem::INVALID)?;
     let bytes = request.encode_to_vec();
     let registered = sqlx::query(
         "INSERT INTO docker_prune (id,agent_id,actor,actor_ip,request)
@@ -48,7 +47,7 @@ pub(crate) async fn run(
         Ok(receiver) => receiver,
         Err(problem) => {
             log::warn!(
-                "Could not dispatch Docker prune {id} by {:?} on server {server}: {}",
+                "Could not dispatch prune {id} by {:?} on server {server}: {}",
                 actor.name,
                 problem.2
             );
@@ -61,7 +60,7 @@ pub(crate) async fn run(
         }
     };
     log::info!(
-        "Operator {:?} dispatched Docker prune {id} on server {server}",
+        "Operator {:?} dispatched prune {id} on server {server}",
         actor.name
     );
     let result = app
@@ -70,10 +69,8 @@ pub(crate) async fn run(
         .await
         .map_err(|problem| {
             let message = problem.2;
-            Problem::from(problem).with_cause(
-                format!("Wait for Docker prune {id} on server {server}"),
-                message,
-            )
+            Problem::from(problem)
+                .with_cause(format!("Wait for prune {id} on server {server}"), message)
         })?;
     Ok(prune_response(result))
 }
@@ -142,8 +139,16 @@ pub(crate) async fn record_result(
         audit::record(
             &mut tx,
             actor,
-            Module::Docker,
-            "Pruned Docker",
+            if result.history_rows_removed.is_some() {
+                Module::Servers
+            } else {
+                Module::Docker
+            },
+            if result.history_rows_removed.is_some() {
+                "Pruned agent history"
+            } else {
+                "Pruned Docker"
+            },
             &agent.to_string(),
         )
         .await?;
@@ -151,6 +156,14 @@ pub(crate) async fn record_result(
     tx.commit().await?;
     if let Some((actor, _, server_name)) = operation {
         let server = logging::resource(agent, server_name.as_deref());
+        if let Some(rows) = result.history_rows_removed {
+            if result.rejection.is_empty() {
+                log::info!("Agent history prune {id} on {agent} removed {rows} rows");
+            } else {
+                log::warn!("Agent history prune {id} on {agent} stopped after {rows} rows");
+            }
+            return Ok(());
+        }
         let completed = result.steps.iter().filter(|step| step.completed).count();
         let total = result.steps.len();
         if result.rejection.is_empty() && completed == total && completed > 0 {
@@ -270,6 +283,54 @@ mod tests {
                 "127.0.0.1".into(),
                 "Pruned Docker".into()
             )]
+        );
+    }
+
+    #[tokio::test]
+    async fn history_prune_audits_only_committed_removals_once() {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+        let agent = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent (id,name,token_hash,ready) VALUES (?,'Host',X'02',true)")
+            .bind(agent.hyphenated())
+            .execute(&db)
+            .await
+            .unwrap();
+        for (rows, rejection) in [(0, ""), (0, "failed"), (23, "interrupted"), (50, "")] {
+            let id = Uuid::new_v4();
+            let request = crate::protocol::DockerPrune {
+                request_id: id.to_string(),
+                history_keep_days: Some(7),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            sqlx::query(
+                "INSERT INTO docker_prune (id,agent_id,actor,request)
+                VALUES (?,?,'Operator',?)",
+            )
+            .bind(id.hyphenated())
+            .bind(agent.hyphenated())
+            .bind(request)
+            .execute(&db)
+            .await
+            .unwrap();
+            let result = DockerPruneResult {
+                request_id: id.to_string(),
+                history_rows_removed: Some(rows),
+                rejection: rejection.into(),
+                ..Default::default()
+            };
+            record_result(&db, agent, &result).await.unwrap();
+            record_result(&db, agent, &result).await.unwrap();
+        }
+        let entries: Vec<(String, String)> =
+            sqlx::query_as("SELECT module,action FROM audit_event")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(
+            entries,
+            vec![("SERVERS".into(), "Pruned agent history".into()); 2]
         );
     }
 }
