@@ -15,6 +15,9 @@ type Entry = {
   created_at: string
   timestamp: string
   action: string
+  actor?: string
+  details?: string | null
+  target?: string
   module: string
   ip_address: string | null
 }
@@ -155,7 +158,20 @@ export default function AuditLog({ live }: { live?: LiveClient }) {
           searchable: entry.action,
           cells: [
             <time dateTime={entry.created_at}>{entry.timestamp}</time>,
-            entry.action,
+            <div>
+              {entry.action}
+              {entry.details ? (
+                <div>{entry.details}</div>
+              ) : (
+                entry.target &&
+                entry.target !== 'installation' && <div>{entry.target}</div>
+              )}
+              {entry.actor && (
+                <div className='text-sm text-muted-foreground'>
+                  {entry.actor}
+                </div>
+              )}
+            </div>,
             <Badge
               variant='secondary'
               className='h-auto [overflow-wrap:normal] whitespace-normal'

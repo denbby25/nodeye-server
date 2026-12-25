@@ -129,14 +129,14 @@ pub(crate) async fn record_result(
     .bind(result.encode_to_vec())
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some((name, ip, _)) = &operation
+    if let Some((name, ip, server_name)) = &operation
         && prune_removed_resources(result)
     {
         let actor = Actor {
             name,
             ip_address: ip.as_deref().and_then(|ip| ip.parse().ok()),
         };
-        audit::record(
+        audit::record_with_details(
             &mut tx,
             actor,
             if result.history_rows_removed.is_some() {
@@ -150,6 +150,7 @@ pub(crate) async fn record_result(
                 "Pruned Docker"
             },
             &agent.to_string(),
+            server_name.as_deref(),
         )
         .await?;
     }

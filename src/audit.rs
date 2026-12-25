@@ -72,11 +72,26 @@ pub async fn record(
     action: &str,
     target: &str,
 ) -> Result<(), sqlx::Error> {
+    record_with_details(tx, actor, module, action, target, None).await
+}
+
+pub(crate) async fn record_with_details(
+    tx: &mut Transaction<'_, Sqlite>,
+    actor: Actor<'_>,
+    module: Module,
+    action: &str,
+    target: &str,
+    details: Option<&str>,
+) -> Result<(), sqlx::Error> {
     let ip = actor.ip_address.map(|ip| ip.to_string());
-    let search = searchable(actor.name, action, module.name(), ip.as_deref());
+    let mut search = searchable(actor.name, action, module.name(), ip.as_deref());
+    if let Some(details) = details {
+        search.push('\n');
+        search.push_str(&details.to_lowercase());
+    }
     sqlx::query(
-        "INSERT INTO audit_event (actor, action, target, module, ip_address, search_text)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO audit_event (actor, action, target, module, ip_address, search_text, details)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )
     .bind(actor.name)
     .bind(action)
@@ -84,6 +99,7 @@ pub async fn record(
     .bind(module.name())
     .bind(ip)
     .bind(search)
+    .bind(details)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -134,6 +150,9 @@ struct Entry {
     id: i64,
     created_at: DateTime<Utc>,
     action: String,
+    actor: String,
+    target: String,
+    details: Option<String>,
     module: String,
     ip_address: Option<String>,
 }
@@ -173,7 +192,7 @@ pub async fn list(db: &SqlitePool, filters: Filters) -> Result<Value, Problem> {
     }
     let cursor = filters.after.as_deref().map(decode_cursor).transpose()?;
     let mut query = QueryBuilder::<Sqlite>::new(
-        "SELECT id, created_at, action, module, ip_address FROM audit_event WHERE 1=1",
+        "SELECT id, created_at, action, module, ip_address, actor, target, details FROM audit_event WHERE 1=1",
     );
     if let Some(module) = filters.module {
         query.push(" AND module=").push_bind(module.name());
@@ -209,10 +228,13 @@ pub async fn list(db: &SqlitePool, filters: Filters) -> Result<Value, Problem> {
             .push(")");
     }
     if !search.is_empty() {
+        let search = search.to_lowercase();
         query
-            .push(" AND instr(search_text,")
-            .push_bind(search.to_lowercase())
-            .push(")>0");
+            .push(" AND (instr(search_text,")
+            .push_bind(&search)
+            .push(")>0 OR instr(lower(target),")
+            .push_bind(search)
+            .push(")>0)");
     }
     query
         .push(" ORDER BY created_at DESC,id DESC LIMIT ")
@@ -231,6 +253,9 @@ pub async fn list(db: &SqlitePool, filters: Filters) -> Result<Value, Problem> {
                 "created_at": entry.created_at,
                 "timestamp": time_zone::display(entry.created_at, parsed_zone),
                 "action": entry.action,
+                "actor": entry.actor,
+                "target": entry.target,
+                "details": entry.details,
                 "module": entry.module,
                 "ip_address": entry.ip_address,
             })

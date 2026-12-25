@@ -113,13 +113,14 @@ pub(crate) async fn create(
             "This request already issued an enrollment token.",
         ));
     }
-    if ready {
-        audit::record(
+    if let Some(name) = name {
+        audit::record_with_details(
             &mut tx,
             actor,
             Module::Servers,
             "Added server",
             &id.to_string(),
+            Some(name.trim()),
         )
         .await?;
     }
@@ -153,12 +154,13 @@ pub(crate) async fn replace_enrollment_token(
             .fetch_optional(&mut *tx)
             .await?
             .ok_or(Problem::MISSING)?;
-    audit::record(
+    audit::record_with_details(
         &mut tx,
         actor,
         Module::Servers,
         "Replaced agent enrollment token",
         &agent.to_string(),
+        Some(&name),
     )
     .await?;
     let origin = server_url(&mut *tx, &app.config.default_server_url).await?;
@@ -222,12 +224,13 @@ pub(crate) async fn activate(
         .bind(name)
         .execute(&mut *tx)
         .await?;
-    audit::record(
+    audit::record_with_details(
         &mut tx,
         actor,
         Module::Servers,
         "Added server",
         &agent.to_string(),
+        Some(name),
     )
     .await?;
     tx.commit().await?;
@@ -263,12 +266,17 @@ pub(crate) async fn update(
     .execute(&mut *tx)
     .await?;
     if changed.rows_affected() > 0 {
-        audit::record(
+        audit::record_with_details(
             &mut tx,
             actor,
             Module::Servers,
             "Updated server",
             &agent.to_string(),
+            Some(&format!(
+                "{} · {}",
+                name.trim(),
+                if enabled { "Enabled" } else { "Disabled" }
+            )),
         )
         .await?;
     }
@@ -297,12 +305,13 @@ pub(crate) async fn remove(app: &App, actor: Actor<'_>, agent: Uuid) -> Result<V
         .bind(agent.hyphenated())
         .execute(&mut *tx)
         .await?;
-    audit::record(
+    audit::record_with_details(
         &mut tx,
         actor,
         Module::Servers,
         "Removed server",
         &agent.to_string(),
+        Some(&name),
     )
     .await?;
     tx.commit().await?;

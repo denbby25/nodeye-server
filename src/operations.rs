@@ -22,7 +22,7 @@ pub(crate) async fn target<'db>(
     db: impl SqliteExecutor<'db>,
     agent: Uuid,
     container: &str,
-) -> Result<(String, String), Problem> {
+) -> Result<(String, String, String), Problem> {
     if !exact_docker_id(container) {
         return Err(Problem::INVALID);
     }
@@ -37,18 +37,22 @@ pub(crate) async fn target<'db>(
     let (server_name, current) = row.ok_or(Problem::OFFLINE)?;
     let server = logging::resource(agent, Some(&server_name));
     let container_label = docker::container_label(&app.gateway, agent, container);
-    let present = app.gateway.inventory(agent).is_some_and(|inventory| {
-        inventory.data["containers"]
-            .as_array()
-            .is_some_and(|containers| containers.iter().any(|item| item["id"] == container))
-    });
-    if !current || !present {
+    let inventory = app.gateway.inventory(agent);
+    let item = inventory
+        .as_ref()
+        .and_then(|inventory| inventory.data["containers"].as_array())
+        .and_then(|items| items.iter().find(|item| item["id"] == container));
+    let Some(item) = item.filter(|_| current) else {
         return Err(Problem::OFFLINE.with_cause(
             format!("Check container {container_label} on server {server}"),
             "Server or live Docker inventory is unavailable for the requested container",
         ));
-    }
-    Ok((server, container_label))
+    };
+    let name = item["name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(container);
+    Ok((server, container_label, format!("{name} on {server_name}")))
 }
 
 pub(crate) enum OperationActor<'a> {
@@ -111,7 +115,11 @@ pub(crate) async fn operation(
             ("Automatic updates", None)
         }
     };
-    let (server, container_label) = target(app, &mut *tx, agent, &container).await?;
+    let (server, container_label, label) = target(app, &mut *tx, agent, &container).await?;
+    let details = (!automatic).then(|| match &reference {
+        Some(image) => format!("{image} via {label}"),
+        None => label,
+    });
     if app.gateway.inventory(agent).is_some_and(|inventory| {
         nodeye_monitoring::docker::protects_agent(action, &inventory.data, &container)
     }) {
@@ -170,8 +178,8 @@ pub(crate) async fn operation(
         None => None,
     };
     let deadline: DateTime<Utc> = sqlx::query_scalar(
-        "INSERT INTO container_operation (id,agent_id,docker_id,actor,action,state,deadline_at,automatic,actor_ip,skip_pull)
-         VALUES (?1,?2,?3,?4,?5,'pending',strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', ?6),?7,?8,?9)
+        "INSERT INTO container_operation (id,agent_id,docker_id,actor,action,state,deadline_at,automatic,actor_ip,skip_pull,audit_details)
+         VALUES (?1,?2,?3,?4,?5,'pending',strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', ?6),?7,?8,?9,?10)
          RETURNING deadline_at",
     )
     .bind(id.hyphenated())
@@ -183,6 +191,7 @@ pub(crate) async fn operation(
     .bind(automatic)
     .bind(actor_ip)
     .bind(skip_pull)
+    .bind(details)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -284,6 +293,16 @@ pub(crate) async fn operation_status(app: &App, ids: Vec<Uuid>) -> Result<Value,
     ))
 }
 
+#[derive(sqlx::FromRow)]
+struct CompletedOperation {
+    actor: String,
+    action: String,
+    docker_id: String,
+    automatic: bool,
+    actor_ip: Option<String>,
+    audit_details: Option<String>,
+}
+
 pub(crate) async fn record_result(
     db: &SqlitePool,
     gateway: &Gateway,
@@ -324,10 +343,10 @@ pub(crate) async fn record_result(
                 .replacement_docker_id
                 .filter(|id| exact_docker_id(id));
             let mut tx = db.begin().await?;
-            let updated: Option<(String, String, String, bool, Option<String>)> = sqlx::query_as(
+            let updated: Option<CompletedOperation> = sqlx::query_as(
                 "UPDATE container_operation SET state=?3,message=?4,replacement_id=?5
                  WHERE agent_id=?1 AND id=?2 AND state IN ('pending','unknown')
-                 RETURNING actor,action,docker_id,automatic,actor_ip",
+                 RETURNING actor,action,docker_id,automatic,actor_ip,audit_details",
             )
             .bind(agent.hyphenated())
             .bind(id.hyphenated())
@@ -341,22 +360,30 @@ pub(crate) async fn record_result(
             .bind(&replacement)
             .fetch_optional(&mut *tx)
             .await?;
-            if let Some((actor, action, target, false, ip)) =
-                updated.as_ref().filter(|_| state == "succeeded")
+            if let Some(op) = &updated
+                && state == "succeeded"
+                && !op.automatic
             {
-                let description = operation_description(action.as_str());
                 let actor = Actor {
-                    name: actor,
-                    ip_address: ip.as_deref().and_then(|value| value.parse().ok()),
+                    name: &op.actor,
+                    ip_address: op.actor_ip.as_deref().and_then(|value| value.parse().ok()),
                 };
-                audit::record(&mut tx, actor, Module::Docker, description, target).await?;
+                audit::record_with_details(
+                    &mut tx,
+                    actor,
+                    Module::Docker,
+                    operation_description(&op.action),
+                    &op.docker_id,
+                    op.audit_details.as_deref(),
+                )
+                .await?;
             }
             // Refresh only the replacement container's image after updating it.
-            if let (Some(replacement), Some((_, action, previous, _, _))) =
-                (&replacement, updated.as_ref())
+            if let (Some(replacement), Some(op)) = (&replacement, &updated)
                 && state == "succeeded"
-                && action == "recreate"
+                && op.action == "recreate"
             {
+                let previous = &op.docker_id;
                 sqlx::query(
                     "INSERT INTO vulnerability_refresh (agent_id, container_id, previous_id)
                      SELECT agent_id, ?2, COALESCE((SELECT previous_id FROM vulnerability_refresh
@@ -374,7 +401,13 @@ pub(crate) async fn record_result(
                     .execute(&mut *tx).await?;
             }
             tx.commit().await?;
-            if let Some((actor, action, target, _, _)) = updated {
+            if let Some(CompletedOperation {
+                actor,
+                action,
+                docker_id: target,
+                ..
+            }) = updated
+            {
                 let container = docker::container_label(gateway, agent, &target);
                 if state == "succeeded" {
                     log::info!(
@@ -488,6 +521,7 @@ mod tests {
             wire::InventorySnapshot {
                 containers: vec![wire::ContainerRecord {
                     docker_id: target.clone(),
+                    name: "checkout".into(),
                     image_reference: "registry.example/team/image:latest".into(),
                     state: wire::ContainerState::Running.into(),
                     ..Default::default()
@@ -558,11 +592,45 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.1, "request_conflict");
-        sqlx::query("UPDATE container_operation SET state='succeeded' WHERE id=?1")
-            .bind(id.hyphenated())
-            .execute(&app.db)
-            .await
-            .unwrap();
+        // The old container has already disappeared when the result arrives.
+        app.gateway
+            .record_inventory(agent, wire::InventorySnapshot::default());
+        let result = wire::ContainerOperationEvent {
+            operation_id: id.to_string(),
+            sequence: 1,
+            event: Some(wire::container_operation_event::Event::Result(
+                wire::OperationResult {
+                    outcome: wire::OperationOutcome::Succeeded.into(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            record_result(&app.db, &app.gateway, agent, "Fixture", result.clone())
+                .await
+                .unwrap();
+        }
+        let events: Vec<(String, String)> = sqlx::query_as(
+            "SELECT target, details FROM audit_event WHERE action='Recreated container'",
+        )
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(events, [(target.clone(), "checkout on Fixture".into())]);
+        app.gateway.record_inventory(
+            agent,
+            wire::InventorySnapshot {
+                containers: vec![wire::ContainerRecord {
+                    docker_id: target.clone(),
+                    name: "checkout".into(),
+                    image_reference: "registry.example/team/image:latest".into(),
+                    state: wire::ContainerState::Running.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
         operation(
             &app,
             actor(),

@@ -72,7 +72,11 @@ pub async fn save_docker_favorite(
         }
     }
     if changed.rows_affected() > 0 {
-        audit::record(
+        let name: String = sqlx::query_scalar("SELECT name FROM agent WHERE id=?1")
+            .bind(agent.hyphenated())
+            .fetch_one(&mut *tx)
+            .await?;
+        audit::record_with_details(
             &mut tx,
             actor,
             Module::Settings,
@@ -82,6 +86,7 @@ pub async fn save_docker_favorite(
                 "Cleared favorite Docker server"
             },
             &agent.to_string(),
+            Some(&name),
         )
         .await?;
     }
@@ -136,12 +141,18 @@ async fn persist_general(
     .execute(&mut *tx)
     .await?;
     if changed.rows_affected() > 0 {
-        audit::record(
+        audit::record_with_details(
             &mut tx,
             actor,
             Module::Settings,
             "Updated general settings",
             "installation",
+            Some(&format!(
+                "{} · Audit retention {} days · Alert retention {} days",
+                zone.name(),
+                value.audit_retention_days,
+                value.alert_retention_days
+            )),
         )
         .await?;
     }
@@ -205,24 +216,28 @@ pub async fn save_auto_updates(
     } else if auto_updates(&mut *tx, agent).await?.is_none() {
         return Err(Problem::MISSING);
     }
-    let changed =
-        sqlx::query("UPDATE agent SET auto_updates=?2 WHERE id=?1 AND ready AND auto_updates<>?2")
+    let name: Option<String> =
+        sqlx::query_scalar("UPDATE agent SET auto_updates=?2 WHERE id=?1 AND ready AND auto_updates<>?2 RETURNING name")
             .bind(agent.hyphenated())
             .bind(sqlx::types::Json(&value))
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
-    if changed.rows_affected() > 0 {
-        audit::record(
+    if let Some(name) = &name {
+        audit::record_with_details(
             &mut tx,
             actor,
             Module::Servers,
             "Updated server settings",
             &agent.to_string(),
+            Some(&format!(
+                "{name} · Automatic Docker updates {}",
+                if value.enabled { "enabled" } else { "disabled" }
+            )),
         )
         .await?;
     }
     tx.commit().await?;
-    if changed.rows_affected() > 0 {
+    if name.is_some() {
         let server = enrollment::label(&app.db, agent).await;
         log::info!(
             "Operator {:?} updated automatic Docker updates for server {server} (enabled: {})",

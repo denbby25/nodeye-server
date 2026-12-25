@@ -204,7 +204,15 @@ pub async fn save(
         .await?;
         "Added uptime check"
     };
-    audit::record(&mut tx, actor, Module::Uptime, action, &id.to_string()).await?;
+    audit::record_with_details(
+        &mut tx,
+        actor,
+        Module::Uptime,
+        action,
+        &id.to_string(),
+        Some(name),
+    )
+    .await?;
     tx.commit().await?;
     log::info!(
         "{action} {} by operator {:?}",
@@ -246,7 +254,15 @@ pub async fn set_enabled(
         sqlx::query("UPDATE uptime_probe SET enabled=?2,version=version+1,status='pending',failures=0,successes=0,
             latency_ms=NULL,last_checked_at=NULL,last_message=NULL,certificate_days=NULL WHERE id=?1")
             .bind(id.hyphenated()).bind(enabled).execute(&mut *tx).await?;
-        audit::record(&mut tx, actor, Module::Uptime, action, &id.to_string()).await?;
+        audit::record_with_details(
+            &mut tx,
+            actor,
+            Module::Uptime,
+            action,
+            &id.to_string(),
+            Some(&name),
+        )
+        .await?;
         changed.push((*id, name));
     }
     tx.commit().await?;
@@ -283,12 +299,13 @@ pub(crate) async fn remove(
         .bind(probe.hyphenated())
         .execute(&mut *tx)
         .await?;
-    audit::record(
+    audit::record_with_details(
         &mut tx,
         actor,
         Module::Uptime,
         "Removed uptime check",
         &probe.to_string(),
+        Some(&name),
     )
     .await?;
     tx.commit().await?;
