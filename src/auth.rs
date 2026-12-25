@@ -509,12 +509,13 @@ async fn update_name(
             .bind(name)
             .fetch_one(&mut *tx)
             .await?;
-        audit::record(
+        audit::record_with_details(
             &mut tx,
             Actor::new(&profile.name, ip),
             Module::Account,
             "Updated display name",
             &id,
+            Some(name),
         )
         .await?;
         profile.name = name.to_owned();

@@ -829,7 +829,7 @@ async fn execute(
                     Ok::<_, Problem>(())
                 })
                 .await?;
-            if let Some((server, container)) = target {
+            if let Some((server, container, _)) = target {
                 log::info!(
                     "Operator {:?} opened Docker logs for container {container} on server {server} (stream {})",
                     actor.name,

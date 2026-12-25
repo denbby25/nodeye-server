@@ -85,12 +85,22 @@ pub async fn clear(
         .rows_affected();
     if count > 0 {
         let target = probe.map_or_else(|| "Uptime events".into(), |id| id.to_string());
-        audit::record(
+        let name: Option<String> = match probe {
+            Some(id) => {
+                sqlx::query_scalar("SELECT name FROM uptime_probe WHERE id=?1")
+                    .bind(id.hyphenated())
+                    .fetch_optional(&mut *tx)
+                    .await?
+            }
+            None => Some("All uptime checks".into()),
+        };
+        audit::record_with_details(
             &mut tx,
             actor,
             Module::Uptime,
             "Cleared uptime events",
             &target,
+            name.as_deref(),
         )
         .await?;
     }
