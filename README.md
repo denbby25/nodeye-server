@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://nodeye.app">nodeye.app</a> ·
-  <a href="#screenshots">Screenshots</a> ·
+  <a href="#demo">Demo</a> ·
   <a href="#quick-start">Try it with Docker</a> ·
   <a href="#documentation">Documentation</a> ·
   <a href="LICENSE">Apache-2.0</a>
@@ -30,23 +30,9 @@ If your dashboard is hard to reach from outside your network, Nodeye Cloud hosts
 
 **Nodeye Mobile** is a paid companion app for push alerts, still in development and unavailable for beta testing.
 
-## Screenshots
+## Demo
 
-### Overview
-
-![Nodeye overview showing server health, uptime checks, recent alerts, and fleet resource usage](docs/screenshots/overview.webp)
-
-### Server dashboard
-
-![Nodeye server dashboard showing host information, storage usage, and CPU, memory, load, and bandwidth charts](docs/screenshots/server-dashboard.webp)
-
-### Docker
-
-![Nodeye Docker page showing a server selector, Docker usage charts, and tabs for containers, images, volumes, and networks](docs/screenshots/docker.webp)
-
-### Uptime
-
-![Nodeye uptime view showing the monitor list, heartbeat history, and a response-time chart](docs/screenshots/uptime.webp)
+https://github.com/user-attachments/assets/b6a7d711-8748-4cbf-a08c-fea9f373a3c7
 
 ## Quick start
 
